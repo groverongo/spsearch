@@ -1,14 +1,17 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba, Role, SharedString,
+    App, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba, Role,
     StatefulInteractiveElement, Styled, Window, div, rgb,
 };
-use jiff::{Timestamp, tz::TimeZone};
-use serde::{Deserialize, Serialize};
+use jiff::tz::TimeZone;
 
 use super::{DATE_TIME_FORMAT, catalog::Catalog, tag::tag_badge};
-use crate::{controls::Icon, theme};
+use crate::{
+    controls::Icon,
+    store::{ItemRecord, Status},
+    theme,
+};
 
 pub const MAX_TAGS: usize = 5;
 
@@ -16,15 +19,6 @@ const ENABLED_ICON: &[u8] = include_bytes!("../../assets/icons/circle-check.svg"
 const DISABLED_ICON: &[u8] = include_bytes!("../../assets/icons/circle-x.svg");
 const ENABLED_ROW_ICON: &[u8] = include_bytes!("../../assets/icons/folder-check.svg");
 const DISABLED_ROW_ICON: &[u8] = include_bytes!("../../assets/icons/folder-x.svg");
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Status {
-    Enabled,
-    /// Enabled, but idle.
-    Idle,
-    Disabled,
-}
 
 impl Status {
     pub fn label(self) -> &'static str {
@@ -60,16 +54,6 @@ impl Status {
         };
         Icon::new(data, self.color())
     }
-}
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct ItemRecord {
-    pub title: SharedString,
-    /// Path of the item's directory, which identifies the item.
-    pub path: SharedString,
-    pub tags: Vec<SharedString>,
-    pub created_at: Timestamp,
-    pub status: Status,
 }
 
 /// A row of the table.

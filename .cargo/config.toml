@@ -1,3 +1,3 @@
 [alias]
-# Runs the app with the items and tags in mock/, and saves changes there.
+# Runs the app with the items and tags in mock/. Changes are lost on exit.
 mock = "run --features mock"

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use gpui::SharedString;
 use jiff::{SignedDuration, Timestamp, civil::DateTime, tz::TimeZone};
 
-use super::item::{ItemRecord, Status};
+use crate::store::{ItemRecord, Status};
 
 const ONE_MINUTE: SignedDuration = SignedDuration::from_mins(1);
 

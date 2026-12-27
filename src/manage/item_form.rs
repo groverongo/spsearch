@@ -7,11 +7,12 @@ use jiff::Timestamp;
 
 use super::{
     catalog::Catalog,
-    item::{ItemRecord, MAX_TAGS, Status},
-    tag::{Tag, TagOption, tag_badge},
+    item::MAX_TAGS,
+    tag::{TagOption, tag_badge},
 };
 use crate::{
     controls::{Icon, Label, TAB_INDEX, action_button, primary_button},
+    store::{ItemRecord, Status, Tag},
     text_input::{Confirm, TextInput},
     theme,
 };

@@ -3,8 +3,6 @@ mod date_range_picker;
 mod filter;
 mod item;
 mod item_form;
-#[cfg(any(test, feature = "mock"))]
-mod mock_store;
 mod tag;
 
 use gpui::{
@@ -16,20 +14,15 @@ use jiff::tz::TimeZone;
 
 use crate::{
     controls::{Icon, Label, action_button, popover, toggle_button},
+    store::{Status, Store},
     theme,
 };
 use catalog::Catalog;
 use date_range_picker::{DateRangePicker, RangeChanged};
 use filter::ItemFilter;
-use item::{Item, Status};
+use item::Item;
 use item_form::{FormClosed, ItemForm};
 use tag::TagOption;
-
-#[cfg(not(feature = "mock"))]
-pub use catalog::MemoryStore;
-pub use catalog::Store;
-#[cfg(feature = "mock")]
-pub use mock_store::MockStore;
 
 const DATE_TIME_FORMAT: &str = "%-d %b %Y, %H:%M";
 const TAG_LIST_WIDTH: f32 = 260.0;

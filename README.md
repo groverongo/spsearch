@@ -1,0 +1,70 @@
+# Indexer
+
+A desktop app for keeping track of directories and organizing them with tags. It's written in Rust with [GPUI](https://gpui.rs).
+
+The app is at an early stage. It has three pages:
+
+- **Manage** lists your directories. You can add directories and tags, and filter the list by status, tag and creation date.
+- **Ask** and **History** are placeholders for now.
+
+## Getting started
+
+You need Rust 1.100 or later and a C compiler, which builds the bundled SQLite.
+
+```sh
+cargo run     # uses your own database, which starts empty
+cargo mock    # uses sample data; nothing is saved
+```
+
+## Where data is kept
+
+The app reads and saves its data through the `Store` trait in `src/store.rs`, which has two providers:
+
+| Provider | Used by | Keeps data in |
+|---|---|---|
+| `SqliteStore` | `cargo run` | `indexer/indexer.sqlite3` in your data folder |
+| `MockStore` | `cargo mock` | Memory, until you close the app. It starts with the sample data in `mock/`. |
+
+On Linux, the data folder is `$XDG_DATA_HOME`, or `~/.local/share` if that isn't set. To try the app with a separate database, set it to another folder:
+
+```sh
+XDG_DATA_HOME=/tmp/indexer-test cargo run
+```
+
+A directory can have up to five tags, and directories can share tags:
+
+```mermaid
+erDiagram
+    directories ||--o{ directory_tags : has
+    tags ||--o{ directory_tags : "is used in"
+```
+
+### Changing the database schema
+
+The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema:
+
+1. Add a file with the next number, such as `migrations/0002_add_notes.sql`.
+2. Add it to the end of `MIGRATIONS` in `src/store/sqlite.rs`.
+
+Never edit a migration that's already committed, because databases that have run it won't run it again.
+
+## Development
+
+```sh
+cargo fmt
+cargo clippy
+cargo clippy --features mock
+cargo test
+```
+
+| Path | Contents |
+|---|---|
+| `src/main.rs` | The window, the pages and the choice of provider |
+| `src/store.rs`, `src/store/` | The data types and the providers, for use by any page |
+| `src/manage.rs`, `src/manage/` | The Manage page |
+| `src/sidebar.rs`, `src/controls.rs`, `src/text_input.rs` | Shared interface components |
+| `src/theme.rs` | Colors |
+| `migrations/` | The database schema |
+| `mock/` | Sample data |
+
+`CLAUDE.md` describes the architecture and conventions in more detail.

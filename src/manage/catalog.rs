@@ -2,37 +2,11 @@ use std::{io, rc::Rc};
 
 use gpui::{Rgba, SharedString, rgb};
 
-use super::{
-    item::{ItemRecord, MAX_TAGS},
-    tag::Tag,
+use super::item::MAX_TAGS;
+use crate::{
+    store::{ItemRecord, Store, Tag},
+    theme,
 };
-use crate::theme;
-
-/// Where a [`Catalog`] is kept.
-pub trait Store {
-    fn load(&self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)>;
-    fn save_items(&self, items: &[Rc<ItemRecord>]) -> io::Result<()>;
-    fn save_tags(&self, tags: &[Tag]) -> io::Result<()>;
-}
-
-/// Starts empty and keeps nothing.
-#[cfg(any(test, not(feature = "mock")))]
-pub struct MemoryStore;
-
-#[cfg(any(test, not(feature = "mock")))]
-impl Store for MemoryStore {
-    fn load(&self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
-        Ok(Default::default())
-    }
-
-    fn save_items(&self, _: &[Rc<ItemRecord>]) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn save_tags(&self, _: &[Tag]) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 /// All items, and all tags they can have.
 ///
@@ -84,11 +58,11 @@ impl Catalog {
             return Err("This directory has already been added".into());
         }
 
+        self.store
+            .add_item(&item)
+            .map_err(|error| format!("Couldn't save the item: {error}"))?;
         self.items.insert(0, Rc::new(item));
-        self.store.save_items(&self.items).map_err(|error| {
-            self.items.remove(0);
-            format!("Couldn't save the item: {error}").into()
-        })
+        Ok(())
     }
 
     pub fn add_tag(&mut self, tag: Tag) -> Result<(), SharedString> {
@@ -100,18 +74,18 @@ impl Catalog {
             return Err("There is already a tag with this name".into());
         }
 
+        self.store
+            .add_tag(&tag)
+            .map_err(|error| format!("Couldn't save the tag: {error}"))?;
         self.tags.push(tag);
-        self.store.save_tags(&self.tags).map_err(|error| {
-            self.tags.pop();
-            format!("Couldn't save the tag: {error}").into()
-        })
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::item::Status;
     use super::*;
+    use crate::store::{SqliteStore, Status};
 
     fn item(title: &'static str, path: &'static str) -> ItemRecord {
         ItemRecord {
@@ -133,7 +107,7 @@ mod tests {
 
     #[test]
     fn new_items_come_first_and_need_a_title_and_unique_path() {
-        let mut catalog = Catalog::load(MemoryStore).unwrap();
+        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
         catalog.add_item(item("A", "/a")).unwrap();
         catalog.add_item(item("B", "/b")).unwrap();
         assert!(catalog.add_item(item("", "/c")).is_err());
@@ -146,7 +120,7 @@ mod tests {
 
     #[test]
     fn tag_names_are_unique_ignoring_case() {
-        let mut catalog = Catalog::load(MemoryStore).unwrap();
+        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
         catalog.add_tag(tag("Rust")).unwrap();
         assert!(catalog.add_tag(tag("rust")).is_err());
         assert!(catalog.add_tag(tag("")).is_err());
@@ -160,10 +134,10 @@ mod tests {
             fn load(&self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
                 Ok(Default::default())
             }
-            fn save_items(&self, _: &[Rc<ItemRecord>]) -> io::Result<()> {
+            fn add_item(&mut self, _: &ItemRecord) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
-            fn save_tags(&self, _: &[Tag]) -> io::Result<()> {
+            fn add_tag(&mut self, _: &Tag) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
         }

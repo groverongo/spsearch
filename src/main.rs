@@ -1,6 +1,7 @@
 mod controls;
 mod manage;
 mod sidebar;
+mod store;
 mod text_input;
 mod theme;
 
@@ -10,8 +11,9 @@ use gpui::{
     actions, div, px, rgb, size,
 };
 use gpui_platform::application;
-use manage::{Manage, Store};
+use manage::Manage;
 use sidebar::{Sidebar, SidebarItem, SidebarTrigger};
+use store::Store;
 
 const WINDOW_WIDTH: Pixels = px(1200.0);
 const WINDOW_HEIGHT: Pixels = px(720.0);
@@ -55,14 +57,13 @@ fn bind_keys(cx: &mut App) {
 }
 
 #[cfg(feature = "mock")]
-fn store() -> impl Store {
-    manage::MockStore::new(concat!(env!("CARGO_MANIFEST_DIR"), "/mock"))
+fn open_store() -> impl Store {
+    store::MockStore::new()
 }
 
-/// There is no backend yet, so nothing outlives the app.
 #[cfg(not(feature = "mock"))]
-fn store() -> impl Store {
-    manage::MemoryStore
+fn open_store() -> impl Store {
+    store::SqliteStore::open_default().expect("the database should open")
 }
 
 struct Shell {
@@ -80,7 +81,7 @@ impl Shell {
 
         Self {
             sidebar,
-            manage: cx.new(|cx| Manage::new(store(), cx)),
+            manage: cx.new(|cx| Manage::new(open_store(), cx)),
         }
     }
 }
