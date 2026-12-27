@@ -3,35 +3,32 @@ mod date_range_picker;
 mod filter;
 mod item;
 mod item_form;
-#[cfg(any(test, feature = "mock"))]
-mod mock_store;
 mod tag;
+
+use std::{rc::Rc, time::Duration};
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, StatefulInteractiveElement, Styled, Window, div,
+    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px, rgb,
 };
 use jiff::tz::TimeZone;
 
 use crate::{
-    controls::{Icon, Label, action_button, popover, toggle_button},
+    controls::{Icon, Label, action_button, error_message, popover, toggle_button},
+    store::{ItemRecord, Status},
     theme,
 };
-use catalog::Catalog;
+pub use catalog::Catalog;
 use date_range_picker::{DateRangePicker, RangeChanged};
 use filter::ItemFilter;
-use item::{Item, Status};
+use item::Item;
 use item_form::{FormClosed, ItemForm};
 use tag::TagOption;
 
-#[cfg(not(feature = "mock"))]
-pub use catalog::MemoryStore;
-pub use catalog::Store;
-#[cfg(feature = "mock")]
-pub use mock_store::MockStore;
-
 const DATE_TIME_FORMAT: &str = "%-d %b %Y, %H:%M";
+/// How long processing an item pretends to take, until it does something.
+const PROCESSING_TIME: Duration = Duration::from_secs(3);
 const TAG_LIST_WIDTH: f32 = 260.0;
 const TAG_LIST_MAX_HEIGHT: f32 = 280.0;
 
@@ -46,8 +43,10 @@ pub struct Manage {
     filter: ItemFilter,
     open_popover: Option<FilterPopover>,
     popover_focus: FocusHandle,
-    /// Open while an item is being added.
+    /// Open while an item is being added or edited.
     form: Option<Entity<ItemForm>>,
+    /// Why the last attempt to process, disable or enable an item failed.
+    error: Option<SharedString>,
 }
 
 enum FilterPopover {
@@ -56,9 +55,7 @@ enum FilterPopover {
 }
 
 impl Manage {
-    pub fn new(store: impl Store + 'static, cx: &mut Context<Self>) -> Self {
-        // Stop here if the data can't be read, before saving could overwrite it.
-        let catalog = Catalog::load(store).expect("stored items and tags should be readable");
+    pub fn new(catalog: Catalog, cx: &mut Context<Self>) -> Self {
         let catalog = cx.new(|_| catalog);
         cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
 
@@ -68,6 +65,7 @@ impl Manage {
             open_popover: None,
             popover_focus: cx.focus_handle(),
             form: None,
+            error: None,
         }
     }
 
@@ -75,6 +73,46 @@ impl Manage {
     /// new items once they come from elsewhere.
     fn update_filter(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut ItemFilter)) {
         update(&mut self.filter);
+        cx.notify();
+    }
+
+    /// Locks the item at `path` while it's processed, and then enables it.
+    fn process(&mut self, path: SharedString, cx: &mut Context<Self>) {
+        let started = self.catalog.update(cx, |catalog, cx| {
+            cx.notify();
+            catalog.start_processing(&path)
+        });
+        self.error = started.err();
+        cx.notify();
+        if self.error.is_some() {
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            // Stands in for the actual processing.
+            cx.background_executor().timer(PROCESSING_TIME).await;
+            this.update(cx, |this, cx| {
+                let finished = this.catalog.update(cx, |catalog, cx| {
+                    cx.notify();
+                    catalog.finish_processing(&path)
+                });
+                if let Err(error) = finished {
+                    this.error = Some(error);
+                    cx.notify();
+                }
+            })
+            // The app may have quit in the meantime.
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_disabled(&mut self, path: &str, cx: &mut Context<Self>) {
+        let toggled = self.catalog.update(cx, |catalog, cx| {
+            cx.notify();
+            catalog.toggle_disabled(path)
+        });
+        self.error = toggled.err();
         cx.notify();
     }
 
@@ -94,18 +132,34 @@ impl Manage {
         self.open(FilterPopover::Created(picker), window, cx);
     }
 
-    fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let form = self.form.get_or_insert_with(|| {
-            let form = cx.new(|cx| ItemForm::new(self.catalog.clone(), cx));
-            cx.subscribe(&form, |this, _, _: &FormClosed, cx| {
-                this.form = None;
-                cx.notify();
-            })
-            .detach();
-            form
-        });
-        form.clone()
-            .update(cx, |form, cx| form.focus_first_field(window, cx));
+    /// Opens the form to edit `item`, or to add one if there is none. A form
+    /// that is already open for the same purpose keeps what was entered; any
+    /// other is replaced.
+    fn open_form(
+        &mut self,
+        item: Option<&ItemRecord>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editing = item.map(|item| &item.path);
+        let open_form = self.form.take();
+        let form = open_form
+            .filter(|form| form.read(cx).editing() == editing)
+            .unwrap_or_else(|| {
+                let catalog = self.catalog.clone();
+                let form = cx.new(|cx| match item {
+                    Some(item) => ItemForm::edit(catalog, item, window, cx),
+                    None => ItemForm::new(catalog, cx),
+                });
+                cx.subscribe(&form, |this, _, _: &FormClosed, cx| {
+                    this.form = None;
+                    cx.notify();
+                })
+                .detach();
+                form
+            });
+        form.update(cx, |form, cx| form.focus_first_field(window, cx));
+        self.form = Some(form);
         cx.notify();
     }
 
@@ -157,7 +211,7 @@ impl Manage {
     fn render_add_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let icon = Icon::new(ADD_ICON, theme::TEXT);
         action_button("add-item", Label::with_icon(icon, "Add item"))
-            .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx)))
     }
 
     fn render_clear_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -251,7 +305,16 @@ impl Render for Manage {
             .items()
             .iter()
             .filter(|item| self.filter.matches(item))
-            .map(|item| Item::new(item.clone(), catalog))
+            .map(|item| {
+                let path = item.path.clone();
+                let process = cx.listener(move |this, _, _, cx| this.process(path.clone(), cx));
+                let edited = Rc::clone(item);
+                let edit = cx
+                    .listener(move |this, _, window, cx| this.open_form(Some(&edited), window, cx));
+                let path = item.path.clone();
+                let toggle = cx.listener(move |this, _, _, cx| this.toggle_disabled(&path, cx));
+                Item::new(item.clone(), catalog, process, edit, toggle)
+            })
             .collect();
         let is_empty = rows.is_empty();
 
@@ -283,6 +346,18 @@ impl Render for Manage {
                             .child(self.render_add_button(cx)),
                     ),
             )
+            .children(self.error.clone().map(|error| {
+                div()
+                    .id("item-error")
+                    .role(Role::Alert)
+                    .aria_label(error.clone())
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(error_message(error))
+            }))
             .child(
                 div()
                     .flex()

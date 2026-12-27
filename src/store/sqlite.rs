@@ -1,0 +1,776 @@
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use gpui::{Rgba, SharedString, rgba};
+use jiff::Timestamp;
+use smol::block_on;
+use sqlx::{
+    AssertSqlSafe, Connection, SqliteConnection,
+    migrate::{MigrateError, Migrator},
+    query, query_as, query_scalar,
+    sqlite::SqliteConnectOptions,
+};
+
+use super::{ItemRecord, Status, Store, Tag};
+
+/// Within the user's data folder.
+const DATABASE_PATH: &str = "indexer/indexer.sqlite3";
+
+/// How long to wait while another program is writing to the database. Saving
+/// blocks the window, so this is much shorter than the default of 5 seconds.
+const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The files in `migrations/`. Databases remember which ones they have had, and
+/// are refused if one of those has changed since.
+static MIGRATOR: Migrator = sqlx::migrate!();
+
+/// Keeps items, as directories, and tags in an SQLite database.
+///
+/// Waits for each query, as [`Store`] isn't async.
+pub struct SqliteStore {
+    path: PathBuf,
+    connection: SqliteConnection,
+}
+
+/// Which migrations to run.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Direction {
+    /// All that the database hasn't had yet.
+    Up,
+    /// Undoes the last one.
+    Down,
+}
+
+impl SqliteStore {
+    /// Opens the user's own database.
+    pub fn open_default() -> io::Result<Self> {
+        Self::open(&default_path()?)
+    }
+
+    /// Opens the database at `path`, which is created if it doesn't exist.
+    fn open(path: &Path) -> io::Result<Self> {
+        let open = async {
+            let mut connection = connect(path).await?;
+            prepare(&mut connection).await?;
+            Ok(connection)
+        };
+        let connection = block_on(open).map_err(|error| describe("open", path, error))?;
+        Ok(Self {
+            path: path.to_owned(),
+            connection,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        Self::open(Path::new(":memory:")).unwrap()
+    }
+}
+
+impl Store for SqliteStore {
+    fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
+        block_on(async {
+            let items = load_items(&mut self.connection).await?;
+            let tags = load_tags(&mut self.connection).await?;
+            Ok((items, tags))
+        })
+        .map_err(|error| describe("read", &self.path, io_error(error)))
+    }
+
+    fn add_item(&mut self, item: &ItemRecord) -> io::Result<()> {
+        block_on(insert_item(&mut self.connection, item)).map_err(io_error)
+    }
+
+    fn add_tag(&mut self, tag: &Tag) -> io::Result<()> {
+        block_on(insert_tag(&mut self.connection, tag)).map_err(io_error)
+    }
+
+    fn edit_item(&mut self, path: &str, title: &str, tags: &[SharedString]) -> io::Result<()> {
+        block_on(update_item(&mut self.connection, path, title, tags)).map_err(io_error)
+    }
+
+    fn set_status(&mut self, path: &str, status: Status) -> io::Result<()> {
+        block_on(update_status(&mut self.connection, path, status)).map_err(io_error)
+    }
+}
+
+async fn load_items(connection: &mut SqliteConnection) -> sqlx::Result<Vec<ItemRecord>> {
+    let mut tags: HashMap<i64, Vec<SharedString>> = HashMap::new();
+    let links: Vec<(i64, String)> = query_as(
+        "SELECT directory_tags.directory_id, tags.name FROM directory_tags
+         JOIN tags ON tags.id = directory_tags.tag_id
+         ORDER BY directory_tags.position",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+    for (id, tag) in links {
+        tags.entry(id).or_default().push(tag.into());
+    }
+
+    let directories: Vec<(i64, String, String, Status, i64)> = query_as(
+        "SELECT id, title, path, status, created_at FROM directories
+         ORDER BY id DESC",
+    )
+    .fetch_all(connection)
+    .await?;
+    directories
+        .into_iter()
+        .map(|(id, title, path, status, created_at)| {
+            Ok(ItemRecord {
+                title: title.into(),
+                path: path.into(),
+                tags: tags.remove(&id).unwrap_or_default(),
+                created_at: Timestamp::from_nanosecond(created_at.into())
+                    .map_err(|error| sqlx::Error::Decode(error.into()))?,
+                status,
+            })
+        })
+        .collect()
+}
+
+async fn load_tags(connection: &mut SqliteConnection) -> sqlx::Result<Vec<Tag>> {
+    let tags: Vec<(String, String, u32)> =
+        query_as("SELECT name, description, color FROM tags ORDER BY id")
+            .fetch_all(connection)
+            .await?;
+    let tags = tags.into_iter().map(|(name, description, color)| Tag {
+        name: name.into(),
+        description: description.into(),
+        color: rgba(color),
+    });
+    Ok(tags.collect())
+}
+
+async fn insert_item(connection: &mut SqliteConnection, item: &ItemRecord) -> sqlx::Result<()> {
+    let created_at = nanoseconds(item.created_at)?;
+
+    // Rolled back when dropped without a commit.
+    let mut transaction = connection.begin().await?;
+    let id = query(
+        "INSERT INTO directories (title, path, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(item.title.as_str())
+    .bind(item.path.as_str())
+    .bind(item.status)
+    .bind(created_at)
+    .bind(created_at)
+    .execute(&mut *transaction)
+    .await?
+    .last_insert_rowid();
+    link_tags(&mut transaction, id, &item.tags).await?;
+    transaction.commit().await
+}
+
+async fn update_item(
+    connection: &mut SqliteConnection,
+    path: &str,
+    title: &str,
+    tags: &[SharedString],
+) -> sqlx::Result<()> {
+    // Rolled back when dropped without a commit.
+    let mut transaction = connection.begin().await?;
+    let id: i64 = query_scalar(
+        "UPDATE directories SET title = ?, updated_at = ? WHERE path = ? RETURNING id",
+    )
+    .bind(title)
+    .bind(nanoseconds(Timestamp::now())?)
+    .bind(path)
+    .fetch_one(&mut *transaction)
+    .await?;
+    query("DELETE FROM directory_tags WHERE directory_id = ?")
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+    link_tags(&mut transaction, id, tags).await?;
+    transaction.commit().await
+}
+
+/// Gives `tags` to a directory that has none.
+async fn link_tags(
+    connection: &mut SqliteConnection,
+    directory_id: i64,
+    tags: &[SharedString],
+) -> sqlx::Result<()> {
+    for (position, tag) in tags.iter().enumerate() {
+        // Without such a tag, its id is null and the insertion fails.
+        query(
+            "INSERT INTO directory_tags (directory_id, tag_id, position)
+             VALUES (?, (SELECT id FROM tags WHERE name = ?), ?)",
+        )
+        .bind(directory_id)
+        .bind(tag.as_str())
+        .bind(position as i64)
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn insert_tag(connection: &mut SqliteConnection, tag: &Tag) -> sqlx::Result<()> {
+    query("INSERT INTO tags (name, description, color) VALUES (?, ?, ?)")
+        .bind(tag.name.as_str())
+        .bind(tag.description.as_str())
+        .bind(color_code(tag.color))
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+async fn update_status(
+    connection: &mut SqliteConnection,
+    path: &str,
+    status: Status,
+) -> sqlx::Result<()> {
+    let result = query("UPDATE directories SET status = ?, updated_at = ? WHERE path = ?")
+        .bind(status)
+        .bind(nanoseconds(Timestamp::now())?)
+        .bind(path)
+        .execute(connection)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    Ok(())
+}
+
+/// The unit in which the database keeps times.
+fn nanoseconds(timestamp: Timestamp) -> sqlx::Result<i64> {
+    i64::try_from(timestamp.as_nanosecond()).map_err(|error| sqlx::Error::Encode(error.into()))
+}
+
+fn default_path() -> io::Result<PathBuf> {
+    dirs::data_dir()
+        .map(|directory| directory.join(DATABASE_PATH))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no user data folder"))
+}
+
+async fn connect(path: &Path) -> io::Result<SqliteConnection> {
+    if let Some(directory) = path.parent() {
+        fs::create_dir_all(directory)?;
+    }
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true);
+    SqliteConnection::connect_with(&options)
+        .await
+        .map_err(io_error)
+}
+
+/// Gets a database ready for use by the app.
+async fn prepare(connection: &mut SqliteConnection) -> io::Result<()> {
+    // Migrations still wait for the default time, as another instance may be
+    // running them.
+    migrate(connection, Direction::Up).await?;
+    let milliseconds = BUSY_TIMEOUT.as_millis();
+    let set_timeout = format!("PRAGMA busy_timeout = {milliseconds}");
+    query(AssertSqlSafe(set_timeout))
+        .execute(connection)
+        .await
+        .map_err(io_error)?;
+    Ok(())
+}
+
+/// Migrates the user's own database without opening the app, and returns its
+/// new version.
+pub fn migrate_default(direction: Direction) -> io::Result<i64> {
+    migrate_file(&default_path()?, direction)
+}
+
+fn migrate_file(path: &Path, direction: Direction) -> io::Result<i64> {
+    let migrate = async {
+        // Don't create a database only to find nothing to undo.
+        if direction == Direction::Down {
+            fs::metadata(path)?;
+        }
+        migrate(&mut connect(path).await?, direction).await
+    };
+    block_on(migrate).map_err(|error| describe("migrate", path, error))
+}
+
+/// Returns the new version, which is that of the last migration applied.
+async fn migrate(connection: &mut SqliteConnection, direction: Direction) -> io::Result<i64> {
+    // Tables can only be replaced while foreign keys aren't enforced, which
+    // can't be changed within a transaction.
+    query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *connection)
+        .await
+        .map_err(io_error)?;
+
+    // sqlx doesn't lock SQLite databases. Starting to write right away makes
+    // other instances wait here until this one is done.
+    let mut transaction = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(io_error)?;
+    adopt(&mut transaction).await?;
+    match direction {
+        Direction::Up => MIGRATOR.run(&mut *transaction).await,
+        Direction::Down => {
+            let versions = applied_versions(&mut transaction).await?;
+            let [others @ .., _] = versions.as_slice() else {
+                return Err(io::Error::other("there are no migrations to undo"));
+            };
+            let target = others.last().copied().unwrap_or_default();
+            MIGRATOR.undo(&mut *transaction, target).await
+        }
+    }
+    .map_err(migration_error)?;
+
+    let broken_link = query("PRAGMA foreign_key_check")
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(io_error)?;
+    if broken_link.is_some() {
+        return Err(io::Error::other("a migration would break links in it"));
+    }
+    let versions = applied_versions(&mut transaction).await?;
+    transaction.commit().await.map_err(io_error)?;
+
+    query("PRAGMA foreign_keys = ON")
+        .execute(connection)
+        .await
+        .map_err(io_error)?;
+    Ok(versions.last().copied().unwrap_or_default())
+}
+
+/// Starts the migration history. Before the app used sqlx, databases only had
+/// the number of migrations applied, in `user_version`.
+async fn adopt(connection: &mut SqliteConnection) -> io::Result<()> {
+    let has_history: bool =
+        query_scalar("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = '_sqlx_migrations')")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(io_error)?;
+    if has_history {
+        return Ok(());
+    }
+
+    let applied: i64 = query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(io_error)?;
+    // Records these migrations without running them.
+    MIGRATOR
+        .skip(connection, Some(applied))
+        .await
+        .map_err(migration_error)
+}
+
+/// In ascending order.
+async fn applied_versions(connection: &mut SqliteConnection) -> io::Result<Vec<i64>> {
+    query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+        .fetch_all(connection)
+        .await
+        .map_err(io_error)
+}
+
+/// Adds what was being done, and to which database.
+fn describe(action: &str, path: &Path, error: io::Error) -> io::Error {
+    let path = path.display();
+    let message = format!("Couldn't {action} the database at {path}: {error}");
+    io::Error::new(error.kind(), message)
+}
+
+/// Leaves out the parts of the message that don't help the user.
+fn io_error(error: sqlx::Error) -> io::Error {
+    match error {
+        sqlx::Error::Database(error) => io::Error::other(error.message().to_owned()),
+        sqlx::Error::Io(error) => error,
+        error => io::Error::other(error),
+    }
+}
+
+fn migration_error(error: MigrateError) -> io::Error {
+    match error {
+        MigrateError::Execute(error) | MigrateError::ExecuteMigration(error, _) => io_error(error),
+        MigrateError::VersionMissing(_) => {
+            io::Error::other("it was last used by a newer version of the app")
+        }
+        error => io::Error::other(error),
+    }
+}
+
+/// The inverse of [`rgba`]. GPUI's own conversion rounds down, which can change
+/// the color.
+fn color_code(color: Rgba) -> u32 {
+    let channels = [color.r, color.g, color.b, color.a];
+    u32::from_be_bytes(channels.map(|channel| (channel * f32::from(u8::MAX)).round() as u8))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Barrier, thread};
+
+    use gpui::rgb;
+    use sqlx::Executor;
+
+    use super::*;
+    use crate::theme;
+
+    fn item(path: &'static str, tags: &[&'static str], status: Status) -> ItemRecord {
+        ItemRecord {
+            title: "Title".into(),
+            path: path.into(),
+            tags: tags.iter().map(|tag| (*tag).into()).collect(),
+            created_at: "2026-12-27T07:21:20.043971094Z".parse().unwrap(),
+            status,
+        }
+    }
+
+    fn tag(name: &'static str, color: u32) -> Tag {
+        Tag {
+            name: name.into(),
+            description: "Description".into(),
+            color: rgb(color),
+        }
+    }
+
+    fn execute(connection: &mut SqliteConnection, sql: impl Into<String>) -> sqlx::Result<()> {
+        block_on(connection.execute(AssertSqlSafe(sql.into()))).map(drop)
+    }
+
+    fn empty_database() -> SqliteConnection {
+        block_on(connect(Path::new(":memory:"))).unwrap()
+    }
+
+    fn latest_version() -> i64 {
+        MIGRATOR.iter().map(|m| m.version).max().unwrap()
+    }
+
+    /// The definitions of all tables, apart from the quotes added by renaming.
+    fn schema(connection: &mut SqliteConnection) -> Vec<String> {
+        let sql = "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name";
+        let tables: Vec<String> = block_on(query_scalar(sql).fetch_all(connection)).unwrap();
+        tables.iter().map(|sql| sql.replace('"', "")).collect()
+    }
+
+    #[test]
+    fn everything_survives_reopening() {
+        let directory = tempfile::tempdir().unwrap();
+        // The app's own folder doesn't exist on the first start either.
+        let path = directory.path().join("app/test.sqlite3");
+
+        // Not in alphabetical order, to tell it from the order of insertion.
+        let tags = [tag("c", 0x010203), tag("a", 0xfefdfc), tag("b", 0x89dceb)];
+        let items = [
+            item("/a", &["b", "c", "a"], Status::Enabled),
+            item("/c", &["a"], Status::Idle),
+            item("/b", &[], Status::Disabled),
+        ];
+        let mut store = SqliteStore::open(&path).unwrap();
+        for tag in &tags {
+            store.add_tag(tag).unwrap();
+        }
+        for item in items.iter().rev() {
+            store.add_item(item).unwrap();
+        }
+        drop(store);
+
+        let (loaded_items, loaded_tags) = SqliteStore::open(&path).unwrap().load().unwrap();
+        assert_eq!(loaded_items, items);
+        assert_eq!(loaded_tags, tags);
+    }
+
+    #[test]
+    fn duplicates_are_rejected() {
+        let mut store = SqliteStore::in_memory();
+        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
+        assert!(store.add_item(&item("/a", &[], Status::Idle)).is_err());
+        store.add_tag(&tag("Rust", 0)).unwrap();
+        assert!(store.add_tag(&tag("rust", 0)).is_err());
+
+        let (items, tags) = store.load().unwrap();
+        assert_eq!((items.len(), tags.len()), (1, 1));
+    }
+
+    #[test]
+    fn only_the_status_of_the_given_item_changes() {
+        let mut store = SqliteStore::in_memory();
+        store.add_tag(&tag("a", 0)).unwrap();
+        store.add_item(&item("/a", &["a"], Status::Idle)).unwrap();
+        store.add_item(&item("/b", &["a"], Status::Idle)).unwrap();
+        store.set_status("/a", Status::Disabled).unwrap();
+        assert!(store.set_status("/c", Status::Disabled).is_err());
+
+        let expected = [
+            item("/b", &["a"], Status::Idle),
+            item("/a", &["a"], Status::Disabled),
+        ];
+        assert_eq!(store.load().unwrap().0, expected);
+    }
+
+    #[test]
+    fn edits_replace_the_title_and_tags_of_one_item() {
+        let mut store = SqliteStore::in_memory();
+        for name in ["a", "b", "c"] {
+            store.add_tag(&tag(name, 0)).unwrap();
+        }
+        let other = item("/b", &["a", "b"], Status::Idle);
+        store
+            .add_item(&item("/a", &["a", "b"], Status::Disabled))
+            .unwrap();
+        store.add_item(&other).unwrap();
+        store
+            .edit_item("/a", "New", &["c".into(), "a".into()])
+            .unwrap();
+
+        let edited = ItemRecord {
+            title: "New".into(),
+            ..item("/a", &["c", "a"], Status::Disabled)
+        };
+        let expected = [other, edited];
+        assert_eq!(store.load().unwrap().0, expected);
+
+        // Failed edits leave the item as it was.
+        assert!(store.edit_item("/a", "X", &["unknown".into()]).is_err());
+        assert!(store.edit_item("/unknown", "X", &[]).is_err());
+        assert_eq!(store.load().unwrap().0, expected);
+    }
+
+    #[test]
+    fn changes_to_an_item_update_its_time() {
+        let created = item("/a", &[], Status::Idle).created_at;
+        let mut store = SqliteStore::in_memory();
+        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
+        store.add_item(&item("/b", &[], Status::Idle)).unwrap();
+        let mut updated_at = |change: fn(&mut SqliteStore) -> io::Result<()>| -> [i64; 2] {
+            change(&mut store).unwrap();
+            let sql = "SELECT updated_at FROM directories ORDER BY path";
+            let times = query_scalar(sql).fetch_all(&mut store.connection);
+            block_on(times).unwrap().try_into().unwrap()
+        };
+
+        let created = nanoseconds(created).unwrap();
+        assert_eq!(updated_at(|_| Ok(())), [created; 2]);
+        let [edited, other] = updated_at(|store| store.edit_item("/a", "New", &[]));
+        assert!(edited > created && other == created);
+        let [disabled, other] = updated_at(|store| store.set_status("/a", Status::Disabled));
+        assert!(disabled > edited && other == created);
+    }
+
+    #[test]
+    fn updated_at_starts_as_created_at_in_older_databases() {
+        const VERSION_BEFORE: i64 = 2;
+        let mut connection = empty_database();
+        block_on(MIGRATOR.run_to(VERSION_BEFORE, &mut connection)).unwrap();
+        execute(
+            &mut connection,
+            "INSERT INTO directories VALUES (4, 'A', '/a', 'idle', 10), (9, 'B', '/b', 'disabled', 20);
+             INSERT INTO tags VALUES (3, 'c', '', 0);
+             INSERT INTO directory_tags VALUES (9, 3, 0);",
+        )
+        .unwrap();
+        block_on(prepare(&mut connection)).unwrap();
+
+        let sql = "SELECT id, created_at, updated_at FROM directories ORDER BY id";
+        let times: Vec<(i64, i64, i64)> =
+            block_on(query_as(sql).fetch_all(&mut connection)).unwrap();
+        assert_eq!(times, [(4, 10, 10), (9, 20, 20)]);
+        let items = block_on(load_items(&mut connection)).unwrap();
+        assert_eq!(items[0].tags, ["c"]);
+        assert!(items[1].tags.is_empty());
+    }
+
+    #[test]
+    fn items_with_an_unknown_tag_leave_nothing_behind() {
+        let mut store = SqliteStore::in_memory();
+        store.add_tag(&tag("known", 0)).unwrap();
+        let item = item("/a", &["known", "unknown"], Status::Idle);
+        assert!(store.add_item(&item).is_err());
+
+        assert!(store.load().unwrap().0.is_empty());
+        let links = query_scalar("SELECT count(*) FROM directory_tags");
+        let links: i64 = block_on(links.fetch_one(&mut store.connection)).unwrap();
+        assert_eq!(links, 0);
+    }
+
+    #[test]
+    fn databases_from_a_newer_version_are_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.sqlite3");
+        let mut store = SqliteStore::open(&path).unwrap();
+        let migration = "INSERT INTO _sqlx_migrations VALUES (9999, '', 0, TRUE, x'', 0)";
+        execute(&mut store.connection, migration).unwrap();
+        drop(store);
+
+        let errors = [
+            SqliteStore::open(&path).err().unwrap(),
+            migrate_file(&path, Direction::Down).err().unwrap(),
+        ];
+        for error in errors.map(|error| error.to_string()) {
+            assert!(error.contains(path.to_str().unwrap()), "{error}");
+            assert!(error.contains("newer version"), "{error}");
+        }
+    }
+
+    #[test]
+    fn databases_from_before_sqlx_are_adopted() {
+        // The migrations there were at the time.
+        const VERSIONS: [i64; 2] = [1, 2];
+        for version in VERSIONS {
+            let mut connection = empty_database();
+            let migrations = MIGRATOR.iter().filter(|migration| {
+                migration.migration_type.is_up_migration() && migration.version <= version
+            });
+            for migration in migrations {
+                execute(&mut connection, migration.sql.as_str()).unwrap();
+            }
+            execute(&mut connection, format!("PRAGMA user_version = {version}")).unwrap();
+            // Only the first version allows colors out of range.
+            let color = if version == 1 { -1 } else { 0xFFFFFFFF_i64 };
+            execute(
+                &mut connection,
+                format!(
+                    "INSERT INTO directories VALUES (1, 'Title', '/a', 'idle', 0);
+                     INSERT INTO tags VALUES (3, 'c', '', 0x010203FF), (7, 'a', '', {color});
+                     INSERT INTO directory_tags VALUES (1, 7, 0), (1, 3, 1);"
+                ),
+            )
+            .unwrap();
+
+            block_on(prepare(&mut connection)).unwrap();
+            let (items, tags) = block_on(async {
+                let items = load_items(&mut connection).await.unwrap();
+                (items, load_tags(&mut connection).await.unwrap())
+            });
+            assert_eq!(items[0].tags, ["a", "c"]);
+            let tags: Vec<_> = tags.iter().map(|tag| (&*tag.name, tag.color)).collect();
+            assert_eq!(tags, [("c", rgb(0x010203)), ("a", rgb(0xffffff))]);
+
+            let mut expected = SqliteStore::in_memory().connection;
+            assert_eq!(schema(&mut connection), schema(&mut expected));
+            assert_eq!(
+                block_on(applied_versions(&mut connection)).unwrap(),
+                block_on(applied_versions(&mut expected)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn each_migration_can_be_undone() {
+        let mut undone = empty_database();
+        let latest = block_on(migrate(&mut undone, Direction::Up)).unwrap();
+        assert_eq!(latest, latest_version());
+
+        let mut version = latest;
+        while version > 0 {
+            let previous = block_on(migrate(&mut undone, Direction::Down)).unwrap();
+            assert_eq!(previous, version - 1);
+            version = previous;
+
+            let mut expected = empty_database();
+            block_on(MIGRATOR.run_to(version, &mut expected)).unwrap();
+            assert_eq!(
+                schema(&mut undone),
+                schema(&mut expected),
+                "version {version}"
+            );
+        }
+        assert!(block_on(migrate(&mut undone, Direction::Down)).is_err());
+        assert_eq!(
+            block_on(migrate(&mut undone, Direction::Up)).unwrap(),
+            latest
+        );
+    }
+
+    #[test]
+    fn undoing_the_color_check_keeps_data() {
+        const VERSION_BEFORE: i64 = 1;
+        let mut store = SqliteStore::in_memory();
+        store.add_tag(&tag("c", 0x010203)).unwrap();
+        store.add_tag(&tag("a", 0xfefdfc)).unwrap();
+        store
+            .add_item(&item("/a", &["a", "c"], Status::Idle))
+            .unwrap();
+        let before = store.load().unwrap();
+
+        while block_on(migrate(&mut store.connection, Direction::Down)).unwrap() > VERSION_BEFORE {}
+        assert_eq!(store.load().unwrap(), before);
+        block_on(migrate(&mut store.connection, Direction::Up)).unwrap();
+        assert_eq!(store.load().unwrap(), before);
+    }
+
+    #[test]
+    fn migrations_that_leave_broken_links_change_nothing() {
+        let mut connection = empty_database();
+        execute(
+            &mut connection,
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE a (id INTEGER PRIMARY KEY);
+             CREATE TABLE b (a_id INTEGER REFERENCES a (id));
+             INSERT INTO b VALUES (1);",
+        )
+        .unwrap();
+        let before = schema(&mut connection);
+        assert!(block_on(migrate(&mut connection, Direction::Up)).is_err());
+        assert_eq!(schema(&mut connection), before);
+    }
+
+    #[test]
+    fn missing_databases_are_not_created_to_undo_migrations() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.sqlite3");
+        assert!(migrate_file(&path, Direction::Down).is_err());
+        assert!(!path.exists());
+        let version = migrate_file(&path, Direction::Up).unwrap();
+        assert_eq!(version, latest_version());
+    }
+
+    #[test]
+    fn foreign_keys_and_color_checks_are_enforced() {
+        let mut connection = SqliteStore::in_memory().connection;
+        let mut insert = |color: i64| {
+            let tag = format!("INSERT INTO tags VALUES (NULL, 'a', '', {color})");
+            execute(&mut connection, tag)
+        };
+        assert!(insert(-1).is_err());
+        assert!(insert(i64::from(u32::MAX) + 1).is_err());
+        assert!(insert(u32::MAX.into()).is_ok());
+        let link = "INSERT INTO directory_tags VALUES (1, 1, 0)";
+        assert!(execute(&mut connection, link).is_err());
+    }
+
+    #[test]
+    fn instances_can_create_the_database_together() {
+        const ROUNDS: usize = 20;
+        let directory = tempfile::tempdir().unwrap();
+        for round in 0..ROUNDS {
+            let path = directory.path().join(format!("{round}.sqlite3"));
+            let start = Barrier::new(2);
+            let open = || {
+                start.wait();
+                SqliteStore::open(&path).map(drop)
+            };
+            thread::scope(|scope| {
+                let other = scope.spawn(open);
+                open().unwrap();
+                other.join().unwrap().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn unreadable_databases_are_named_in_the_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.sqlite3");
+        fs::write(&path, "This is text rather than a database. ".repeat(100)).unwrap();
+        let error = SqliteStore::open(&path).err().unwrap().to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+    }
+
+    #[test]
+    fn color_codes_are_exact() {
+        for color in theme::TAG_COLORS {
+            assert_eq!(rgba(color_code(rgb(color))), rgb(color));
+        }
+        for channel in 0..=u8::MAX {
+            let code = u32::from_be_bytes([channel; 4]);
+            assert_eq!(color_code(rgba(code)), code);
+        }
+    }
+}

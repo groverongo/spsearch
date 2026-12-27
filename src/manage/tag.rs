@@ -2,10 +2,10 @@ use gpui::{
     App, ClickEvent, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba, Role,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::{
-    controls::{Icon, TAB_INDEX},
+    controls::{ClickListener, Icon, TAB_INDEX},
+    store::Tag,
     theme,
 };
 
@@ -15,14 +15,6 @@ const DOT_GAP: f32 = 8.0;
 const BADGE_OPACITY: f32 = 0.2;
 
 const SELECTED_ICON: &[u8] = include_bytes!("../../assets/icons/check.svg");
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Tag {
-    /// Identifies the tag; items refer to it by this name.
-    pub name: SharedString,
-    pub description: SharedString,
-    pub color: Rgba,
-}
 
 /// A tag's name in its color.
 pub fn tag_badge(name: SharedString, color: Rgba) -> impl IntoElement {
@@ -35,8 +27,6 @@ pub fn tag_badge(name: SharedString, color: Rgba) -> impl IntoElement {
         .text_color(color)
         .child(name)
 }
-
-type ClickListener = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// An entry in the list of tags to filter by.
 #[derive(IntoElement)]

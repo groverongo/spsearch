@@ -2,29 +2,36 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-A desktop app in Rust built directly on [GPUI](https://gpui.rs) 0.3 (`gpui` + `gpui_platform`), without a component library. Ask and History are still placeholder pages. There is no backend yet.
+A desktop app in Rust built directly on [GPUI](https://gpui.rs) 0.3 (`gpui` + `gpui_platform`), without a component library. Ask and History are still placeholder pages. Items and tags are kept in a local SQLite database.
 
 ## Commands
 
 ```sh
-cargo mock                     # runs with the items and tags in mock/*.json, and saves to them
-cargo run                      # same without data; nothing is saved
+cargo mock                     # starts with the items and tags in mock/*.json; nothing is saved
+cargo run                      # runs with the SQLite database in the user's data folder
+cargo migrate up               # applies all missing migrations without opening the app
+cargo migrate down             # undoes the last migration; undoing the first deletes all data
 cargo clippy
 cargo fmt
 cargo test <name>              # single test, by name substring
 ```
 
-Both open a window, so they need a display. Tests cover plain logic only. GPUI's test helpers (`#[gpui::test]`, `TestAppContext`) need `gpui` as a dev-dependency with the `test-support` feature, which isn't set up.
+`cargo mock` and `cargo run` open a window, so they need a display. To leave the user's own database alone, set `XDG_DATA_HOME` to another folder. Tests cover plain logic only. GPUI's test helpers (`#[gpui::test]`, `TestAppContext`) need `gpui` as a dev-dependency with the `test-support` feature, which isn't set up.
 
 To check rendering without a display, `gpui::HeadlessAppContext::with_platform` can dispatch input events and save screenshots. It needs `test-support` on `gpui`, `gpui_platform` and `gpui_renderer_wgpu`, with `gpui_renderer_wgpu::CosmicTextSystem` as the text system and `gpui_platform::current_headless_renderer` as the renderer.
 
 ## Architecture
 
-- `Shell` (`src/main.rs`) is the root view. It owns the `Entity<Sidebar<Page>>`, observes it, and renders the page given by `sidebar.selected()`. The sidebar is the only place the current page is stored.
+- `Shell` (`src/main.rs`) is the root view. It owns the `Entity<Sidebar<Page>>`, observes it, and renders the page given by `sidebar.selected()`. The sidebar is the only place the current page is stored. When the data can't be loaded, `main` opens a window with `StartupError` instead.
 - `Page` (`src/main.rs`) defines each page's label and icon. A new variant must also be added to `Page::ALL`, which the compiler doesn't check.
 - `Sidebar<T>` (`src/sidebar.rs`) is generic over the item id and knows nothing about `Page`. `SidebarTrigger` is a separate component that toggles a sidebar entity, so it can be placed anywhere in the window.
-- `Manage` (`src/manage.rs`) owns the `ItemFilter`, the open filter popover and the form for adding an item. `ItemFilter` (`src/manage/filter.rs`) is meant to become a request: every change goes through `Manage::update_filter`, and `ItemFilter::matches` filters locally until there is a backend.
-- `Catalog` (`src/manage/catalog.rs`) is the entity holding all items and tags, shared by `Manage` and `ItemForm`. It validates additions and saves them through the `Store` trait, which is where a backend belongs. `MockStore` is only compiled for tests and the `mock` feature. Items and `ItemFilter` refer to tags by name.
+- `Manage` (`src/manage.rs`) owns the `ItemFilter`, the open filter popover and the form for adding or editing an item. `ItemFilter` (`src/manage/filter.rs`) is meant to become a request: every change goes through `Manage::update_filter`, and `ItemFilter::matches` filters locally until then.
+- `Catalog` (`src/manage/catalog.rs`) is the entity holding all items and tags, shared by `Manage` and `ItemForm`. It validates changes and saves them through the `Store` trait. Paths are unique among all items, including disabled ones, so enabling an item can't cause a duplicate. They must be absolute, and `add_item` saves them without trailing or repeated separators, so a directory can't be added twice with another spelling. They identify items and can't be edited. It also locks items while they're processed. Processing is a stand-in for now: `Manage::process` waits for `PROCESSING_TIME` and then enables the item. Items and `ItemFilter` refer to tags by name.
+- `src/store.rs` defines the `Store` trait and the data it keeps (`ItemRecord`, `Status`, `Tag`). It's meant for every page, so it must not depend on `manage`; how the data is drawn stays with the pages. It has two providers, chosen by `open_store()` in `src/main.rs`: `SqliteStore` (`src/store/sqlite.rs`) by default and `MockStore` (`src/store/mock.rs`), which keeps changes in memory only, with the `mock` feature. `MockStore` is only compiled for tests and that feature, so run clippy with `--features mock` too.
+- In the database, items are `directories`. `directory_tags` links them to `tags`, which directories share. `SqliteStore` sets `updated_at` when an item's title, tags or status changes; the app doesn't load it yet.
+- `SqliteStore` uses sqlx, which is async, but waits for each query with `smol::block_on`, as `Store` isn't async. Saving therefore blocks the window.
+- `migrations/` holds the database schema as numbered pairs of SQL files, `.up.sql` and `.down.sql`. `sqlx::migrate!` embeds them, and they're applied when the database opens. Never edit a committed migration, not even its comments: sqlx compares checksums and refuses databases that ran it before. Add a new pair instead; the down file must restore the exact previous schema, which `each_migration_can_be_undone` checks. SQLite can only change a column's constraints by replacing the table; foreign keys are off during migrations to allow that and checked before committing. Test such a migration on a database with data.
+- `migrate` in `src/store/sqlite.rs` runs all migrations in one transaction, because sqlx doesn't lock SQLite databases, so `-- no-transaction` migrations don't work. `adopt` converts databases from before the app used sqlx.
 - `src/text_input.rs` is adapted from GPUI's `input` example, since GPUI has no text field. It leaves Enter (`Confirm`) for a parent to handle.
 - `DateRangePicker` works in local time and emits `RangeChanged`; the filter stores UTC timestamps with an exclusive end. A new picker is created from the filter each time the popover opens.
 - `src/controls.rs` holds shared buttons and `popover`, whose backdrop swallows the outside click so that clicking the trigger closes the popover instead of reopening it.

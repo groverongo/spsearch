@@ -1,3 +1,5 @@
 [alias]
-# Runs the app with the items and tags in mock/, and saves changes there.
+# Runs the app with the items and tags in mock/. Changes are lost on exit.
 mock = "run --features mock"
+# Migrates the database without opening the app: `cargo migrate up` or `down`.
+migrate = "run -- migrate"
