@@ -5,17 +5,23 @@ mod item;
 mod item_form;
 mod tag;
 
-use std::{rc::Rc, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, rgb,
+    ListAlignment, ListState, ParentElement, Render, Role, SharedString,
+    StatefulInteractiveElement, Styled, Task, Window, div, list, prelude::FluentBuilder, px, rgb,
 };
 use jiff::tz::TimeZone;
 
 use crate::{
     controls::{Icon, Label, action_button, error_message, popover, toggle_button},
+    documents::{self, Scan, ScanError},
     store::{ItemRecord, Status},
     theme,
 };
@@ -27,8 +33,15 @@ use item_form::{FormClosed, ItemForm};
 use tag::TagOption;
 
 const DATE_TIME_FORMAT: &str = "%-d %b %Y, %H:%M";
-/// How long processing an item pretends to take, until it does something.
-const PROCESSING_TIME: Duration = Duration::from_secs(3);
+/// Saving documents blocks the window, so this is how long to do that at once,
+/// and how long to leave for everything else in between.
+const PROCESSING_SLICE: Duration = Duration::from_millis(8);
+const PROCESSING_PAUSE: Duration = Duration::from_millis(4);
+/// How many directories to scan at the same time.
+const MAX_SCANS: usize = 4;
+/// How far beyond the visible part of the list to draw rows, so that Tab can
+/// reach the next ones.
+const LIST_OVERDRAW: f32 = 200.0;
 const TAG_LIST_WIDTH: f32 = 260.0;
 const TAG_LIST_MAX_HEIGHT: f32 = 280.0;
 
@@ -45,8 +58,16 @@ pub struct Manage {
     popover_focus: FocusHandle,
     /// Open while an item is being added or edited.
     form: Option<Entity<ItemForm>>,
-    /// Why the last attempt to process, disable or enable an item failed.
+    /// Why the last attempt to scan, process, open, disable or enable an item
+    /// failed.
     error: Option<SharedString>,
+    /// The items that match the filter, as last drawn.
+    shown: Vec<Rc<ItemRecord>>,
+    list: ListState,
+    /// Paths of the items to scan, starting with the most urgent. Those in view
+    /// move to the front when they're drawn.
+    scan_queue: VecDeque<SharedString>,
+    scanning: HashSet<SharedString>,
 }
 
 enum FilterPopover {
@@ -55,18 +76,109 @@ enum FilterPopover {
 }
 
 impl Manage {
-    pub fn new(catalog: Catalog, cx: &mut Context<Self>) -> Self {
+    pub fn new(catalog: Catalog, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let catalog = cx.new(|_| catalog);
-        cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
+        cx.observe(&catalog, |this, _, cx| {
+            this.scan_unchecked(cx);
+            cx.notify();
+        })
+        .detach();
+        // Files may have changed, or a drive may have been mounted, while the
+        // user was in another window.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.scan_where(cx, |_, _| true);
+            }
+        })
+        .detach();
 
-        Self {
+        let mut this = Self {
             catalog,
             filter: ItemFilter::default(),
             open_popover: None,
             popover_focus: cx.focus_handle(),
             form: None,
             error: None,
+            shown: Vec::new(),
+            list: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
+            scan_queue: VecDeque::new(),
+            scanning: HashSet::new(),
+        };
+        this.scan_unchecked(cx);
+        this
+    }
+
+    /// Scans the items that are new or were just enabled again.
+    fn scan_unchecked(&mut self, cx: &mut Context<Self>) {
+        self.scan_where(cx, |catalog, path| catalog.check(path).is_none());
+    }
+
+    /// Scans the items for which `is_needed`, apart from those that can't be
+    /// scanned now or are about to be.
+    fn scan_where(
+        &mut self,
+        cx: &mut Context<Self>,
+        is_needed: impl Fn(&Catalog, &SharedString) -> bool,
+    ) {
+        let catalog = self.catalog.read(cx);
+        let waiting: HashSet<&SharedString> = self.scan_queue.iter().collect();
+        let needed: Vec<_> = catalog
+            .items()
+            .iter()
+            .map(|item| &item.path)
+            .filter(|path| {
+                !self.scanning.contains(*path)
+                    && !waiting.contains(path)
+                    && is_needed(catalog, path)
+                    && catalog.can_be_scanned(path)
+            })
+            .cloned()
+            .collect();
+        self.scan_queue.extend(needed);
+        self.run_scans(cx);
+    }
+
+    /// Starts as many of the waiting scans as allowed.
+    fn run_scans(&mut self, cx: &mut Context<Self>) {
+        while self.scanning.len() < MAX_SCANS
+            && let Some(path) = self.scan_queue.pop_front()
+        {
+            if !self.catalog.read(cx).can_be_scanned(&path) {
+                continue;
+            }
+            self.scanning.insert(path.clone());
+            let scan = self.scan(&path, cx);
+            cx.spawn(async move |this, cx| {
+                let scan = scan.await;
+                this.update(cx, |this, cx| {
+                    this.scanning.remove(&path);
+                    let applied = this.catalog.update(cx, |catalog, cx| {
+                        cx.notify();
+                        catalog.apply_scan(&path, scan)
+                    });
+                    if let Err(error) = applied {
+                        this.error = Some(error);
+                    }
+                    this.run_scans(cx);
+                })
+                // The app may have quit in the meantime.
+                .ok();
+            })
+            .detach();
         }
+    }
+
+    /// Looks for the documents of the item at `path`, without blocking.
+    fn scan(&self, path: &SharedString, cx: &Context<Self>) -> Task<Result<Scan, ScanError>> {
+        let mount_point = self.mount_point(path, cx);
+        let path = path.clone();
+        cx.background_executor()
+            .spawn(async move { documents::scan(Path::new(path.as_str()), mount_point.as_deref()) })
+    }
+
+    fn mount_point(&self, path: &SharedString, cx: &Context<Self>) -> Option<SharedString> {
+        let item = self.catalog.read(cx).item(path)?;
+        item.mount_point.clone()
     }
 
     /// Every filter change goes through here, so this is the place to request
@@ -76,7 +188,8 @@ impl Manage {
         cx.notify();
     }
 
-    /// Locks the item at `path` while it's processed, and then enables it.
+    /// Registers the documents of the item at `path` one by one, and then enables
+    /// it. It's locked meanwhile.
     fn process(&mut self, path: SharedString, cx: &mut Context<Self>) {
         let started = self.catalog.update(cx, |catalog, cx| {
             cx.notify();
@@ -88,16 +201,76 @@ impl Manage {
             return;
         }
 
+        // What the row shows may be outdated.
+        let scan = self.scan(&path, cx);
         cx.spawn(async move |this, cx| {
-            // Stands in for the actual processing.
-            cx.background_executor().timer(PROCESSING_TIME).await;
-            this.update(cx, |this, cx| {
-                let finished = this.catalog.update(cx, |catalog, cx| {
+            let scan = scan.await;
+            let planned = this.update(cx, |this, cx| {
+                let planned = this.catalog.update(cx, |catalog, cx| {
                     cx.notify();
-                    catalog.finish_processing(&path)
+                    catalog.plan_processing(&path, scan)
                 });
-                if let Err(error) = finished {
-                    this.error = Some(error);
+                this.keep_going(planned.map(|()| true), cx)
+            });
+            // Fails once the app has quit, which may be at any time.
+            let mut going = planned.unwrap_or(false);
+            while going {
+                going = this
+                    .update(cx, |this, cx| this.process_slice(&path, cx))
+                    .unwrap_or(false);
+                cx.background_executor().timer(PROCESSING_PAUSE).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Processes documents of the item at `path` for a moment. Returns whether
+    /// there are more.
+    fn process_slice(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+        let start = Instant::now();
+        let result = self.catalog.update(cx, |catalog, cx| {
+            cx.notify();
+            loop {
+                match catalog.process_next(path) {
+                    Ok(true) if start.elapsed() < PROCESSING_SLICE => {}
+                    result => return result,
+                }
+            }
+        });
+        if result == Ok(false) {
+            // Files may have been added since the scan at the start.
+            self.scan_where(cx, |_, scanned| scanned == path);
+        }
+        self.keep_going(result, cx)
+    }
+
+    /// Shows the error if processing stopped because of one.
+    fn keep_going(&mut self, result: Result<bool, SharedString>, cx: &mut Context<Self>) -> bool {
+        result.unwrap_or_else(|error| {
+            self.error = Some(error);
+            cx.notify();
+            false
+        })
+    }
+
+    /// Opens the directory at `path` in the system's file manager.
+    fn open_folder(&mut self, path: SharedString, cx: &mut Context<Self>) {
+        self.error = None;
+        cx.notify();
+        let mount_point = self.mount_point(&path, cx);
+        let checked =
+            cx.background_executor().spawn({
+                let path = path.clone();
+                async move {
+                    documents::check_directory(Path::new(path.as_str()), mount_point.as_deref())
+                }
+            });
+        cx.spawn(async move |this, cx| {
+            let checked = checked.await;
+            this.update(cx, |this, cx| match checked {
+                Ok(()) => cx.open_with_system(Path::new(path.as_str())),
+                Err(error) => {
+                    this.error = Some(format!("Couldn't open {path}: {error}").into());
                     cx.notify();
                 }
             })
@@ -298,25 +471,64 @@ impl Manage {
     }
 }
 
+impl Manage {
+    /// Updates which items are shown, keeping the scroll position.
+    fn update_shown(&mut self, cx: &mut Context<Self>) {
+        let items = self.catalog.read(cx).items().iter();
+        let shown: Vec<_> = items
+            .filter(|item| self.filter.matches(item))
+            .cloned()
+            .collect();
+        let same_path = |(old, new): &(&Rc<ItemRecord>, &Rc<ItemRecord>)| old.path == new.path;
+        let before = self.shown.iter().zip(&shown).take_while(same_path).count();
+        let (old, new) = (&self.shown[before..], &shown[before..]);
+        let after = old.iter().rev().zip(new.iter().rev());
+        let after = after.take_while(same_path).count();
+        if old.len() > after || new.len() > after {
+            self.list
+                .splice(before..self.shown.len() - after, new.len() - after);
+        } else {
+            // Rows can only get another height from these.
+            for (index, (old, new)) in self.shown.iter().zip(&shown).enumerate() {
+                if old.title != new.title || old.tags != new.tags {
+                    self.list.remeasure_items(index..index + 1);
+                }
+            }
+        }
+        self.shown = shown;
+    }
+
+    /// Only called for rows in view, or close to it.
+    fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(item) = self.shown.get(index).cloned() else {
+            return div().into_any_element();
+        };
+        if let Some(position) = self.scan_queue.iter().position(|path| *path == item.path)
+            && let Some(path) = self.scan_queue.remove(position)
+        {
+            self.scan_queue.push_front(path);
+        }
+
+        let path = item.path.clone();
+        let process = cx.listener(move |this, _, _, cx| this.process(path.clone(), cx));
+        let path = item.path.clone();
+        let open = cx.listener(move |this, _, _, cx| this.open_folder(path.clone(), cx));
+        let edited = Rc::clone(&item);
+        let edit =
+            cx.listener(move |this, _, window, cx| this.open_form(Some(&edited), window, cx));
+        let path = item.path.clone();
+        let toggle = cx.listener(move |this, _, _, cx| this.toggle_disabled(&path, cx));
+        Item::new(item, self.catalog.read(cx), process, open, edit, toggle).into_any_element()
+    }
+}
+
 impl Render for Manage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let catalog = self.catalog.read(cx);
-        let rows: Vec<Item> = catalog
-            .items()
-            .iter()
-            .filter(|item| self.filter.matches(item))
-            .map(|item| {
-                let path = item.path.clone();
-                let process = cx.listener(move |this, _, _, cx| this.process(path.clone(), cx));
-                let edited = Rc::clone(item);
-                let edit = cx
-                    .listener(move |this, _, window, cx| this.open_form(Some(&edited), window, cx));
-                let path = item.path.clone();
-                let toggle = cx.listener(move |this, _, _, cx| this.toggle_disabled(&path, cx));
-                Item::new(item.clone(), catalog, process, edit, toggle)
-            })
-            .collect();
-        let is_empty = rows.is_empty();
+        self.update_shown(cx);
+        let rows = list(
+            self.list.clone(),
+            cx.processor(|this, index, _, cx| this.render_row(index, cx)),
+        );
 
         div()
             .flex()
@@ -372,15 +584,14 @@ impl Render for Manage {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .overflow_y_scroll()
-                            .children(rows)
-                            .when(is_empty, |list| {
-                                list.child(
-                                    div()
-                                        .p_4()
-                                        .text_color(rgb(theme::MUTED_TEXT))
-                                        .child("No items match these filters"),
-                                )
+                            .child(if self.shown.is_empty() {
+                                div()
+                                    .p_4()
+                                    .text_color(rgb(theme::MUTED_TEXT))
+                                    .child("No items match these filters")
+                                    .into_any_element()
+                            } else {
+                                rows.size_full().into_any_element()
                             }),
                     )
                     .children(self.form.clone()),

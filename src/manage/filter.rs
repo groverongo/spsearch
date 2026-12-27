@@ -125,6 +125,8 @@ mod tests {
             tags: tags.iter().map(|tag| SharedString::from(*tag)).collect(),
             created_at: created_at.parse().unwrap(),
             status,
+            document_count: 0,
+            mount_point: None,
         }
     }
 

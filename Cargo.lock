@@ -2503,6 +2503,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "unicode-segmentation",
+ "walkdir",
 ]
 
 [[package]]

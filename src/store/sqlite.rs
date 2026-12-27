@@ -1,8 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{Rgba, SharedString, rgba};
@@ -24,11 +24,16 @@ const DATABASE_PATH: &str = "indexer/indexer.sqlite3";
 /// blocks the window, so this is much shorter than the default of 5 seconds.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// How long to keep trying to change the journal mode, and how often. SQLite
+/// doesn't wait by itself while another instance is doing the same.
+const JOURNAL_TIMEOUT: Duration = Duration::from_secs(5);
+const JOURNAL_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+
 /// The files in `migrations/`. Databases remember which ones they have had, and
 /// are refused if one of those has changed since.
 static MIGRATOR: Migrator = sqlx::migrate!();
 
-/// Keeps items, as directories, and tags in an SQLite database.
+/// Keeps items, as directories, their documents and tags in an SQLite database.
 ///
 /// Waits for each query, as [`Store`] isn't async.
 pub struct SqliteStore {
@@ -69,6 +74,12 @@ impl SqliteStore {
     pub fn in_memory() -> Self {
         Self::open(Path::new(":memory:")).unwrap()
     }
+
+    /// Opens a database within `directory`.
+    #[cfg(test)]
+    pub fn open_at(directory: &Path) -> Self {
+        Self::open(&directory.join("test.sqlite3")).unwrap()
+    }
 }
 
 impl Store for SqliteStore {
@@ -96,6 +107,22 @@ impl Store for SqliteStore {
     fn set_status(&mut self, path: &str, status: Status) -> io::Result<()> {
         block_on(update_status(&mut self.connection, path, status)).map_err(io_error)
     }
+
+    fn set_mount_point(&mut self, path: &str, mount_point: Option<&str>) -> io::Result<()> {
+        block_on(update_mount_point(&mut self.connection, path, mount_point)).map_err(io_error)
+    }
+
+    fn documents(&mut self, path: &str) -> io::Result<HashSet<SharedString>> {
+        block_on(load_documents(&mut self.connection, path)).map_err(io_error)
+    }
+
+    fn add_document(&mut self, path: &str, name: &str) -> io::Result<()> {
+        block_on(insert_document(&mut self.connection, path, name)).map_err(io_error)
+    }
+
+    fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
+        block_on(delete_document(&mut self.connection, path, name)).map_err(io_error)
+    }
 }
 
 async fn load_items(connection: &mut SqliteConnection) -> sqlx::Result<Vec<ItemRecord>> {
@@ -111,15 +138,23 @@ async fn load_items(connection: &mut SqliteConnection) -> sqlx::Result<Vec<ItemR
         tags.entry(id).or_default().push(tag.into());
     }
 
-    let directories: Vec<(i64, String, String, Status, i64)> = query_as(
-        "SELECT id, title, path, status, created_at FROM directories
+    let mut document_counts: HashMap<i64, i64> =
+        query_as("SELECT directory_id, count(*) FROM documents GROUP BY directory_id")
+            .fetch_all(&mut *connection)
+            .await?
+            .into_iter()
+            .collect();
+
+    let directories: Vec<(i64, String, String, Status, i64, Option<String>)> = query_as(
+        "SELECT id, title, path, status, created_at, mount_point FROM directories
          ORDER BY id DESC",
     )
     .fetch_all(connection)
     .await?;
     directories
         .into_iter()
-        .map(|(id, title, path, status, created_at)| {
+        .map(|(id, title, path, status, created_at, mount_point)| {
+            let document_count = document_counts.remove(&id).unwrap_or_default();
             Ok(ItemRecord {
                 title: title.into(),
                 path: path.into(),
@@ -127,6 +162,9 @@ async fn load_items(connection: &mut SqliteConnection) -> sqlx::Result<Vec<ItemR
                 created_at: Timestamp::from_nanosecond(created_at.into())
                     .map_err(|error| sqlx::Error::Decode(error.into()))?,
                 status,
+                document_count: usize::try_from(document_count)
+                    .map_err(|error| sqlx::Error::Decode(error.into()))?,
+                mount_point: mount_point.map(Into::into),
             })
         })
         .collect()
@@ -226,15 +264,91 @@ async fn update_status(
     path: &str,
     status: Status,
 ) -> sqlx::Result<()> {
-    let result = query("UPDATE directories SET status = ?, updated_at = ? WHERE path = ?")
-        .bind(status)
-        .bind(nanoseconds(Timestamp::now())?)
+    // Rolled back when dropped without a commit.
+    let mut transaction = connection.begin().await?;
+    let id: i64 = query_scalar(
+        "UPDATE directories SET status = ?, updated_at = ? WHERE path = ? RETURNING id",
+    )
+    .bind(status)
+    .bind(nanoseconds(Timestamp::now())?)
+    .bind(path)
+    .fetch_one(&mut *transaction)
+    .await?;
+    if status == Status::Disabled {
+        query("DELETE FROM documents WHERE directory_id = ?")
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        query("UPDATE directories SET mount_point = NULL WHERE id = ?")
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    transaction.commit().await
+}
+
+async fn update_mount_point(
+    connection: &mut SqliteConnection,
+    path: &str,
+    mount_point: Option<&str>,
+) -> sqlx::Result<()> {
+    let result = query("UPDATE directories SET mount_point = ? WHERE path = ?")
+        .bind(mount_point)
         .bind(path)
         .execute(connection)
         .await?;
     if result.rows_affected() == 0 {
         return Err(sqlx::Error::RowNotFound);
     }
+    Ok(())
+}
+
+async fn load_documents(
+    connection: &mut SqliteConnection,
+    path: &str,
+) -> sqlx::Result<HashSet<SharedString>> {
+    let names: Vec<String> = query_scalar(
+        "SELECT name FROM documents
+         WHERE directory_id = (SELECT id FROM directories WHERE path = ?)",
+    )
+    .bind(path)
+    .fetch_all(connection)
+    .await?;
+    Ok(names.into_iter().map(SharedString::from).collect())
+}
+
+async fn insert_document(
+    connection: &mut SqliteConnection,
+    path: &str,
+    name: &str,
+) -> sqlx::Result<()> {
+    // Without such a directory, its id is null and the insertion fails. Another
+    // instance may have registered the document already.
+    query(
+        "INSERT INTO documents (directory_id, name)
+         VALUES ((SELECT id FROM directories WHERE path = ?), ?)
+         ON CONFLICT (directory_id, name) DO NOTHING",
+    )
+    .bind(path)
+    .bind(name)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+async fn delete_document(
+    connection: &mut SqliteConnection,
+    path: &str,
+    name: &str,
+) -> sqlx::Result<()> {
+    query(
+        "DELETE FROM documents
+         WHERE directory_id = (SELECT id FROM directories WHERE path = ?) AND name = ?",
+    )
+    .bind(path)
+    .bind(name)
+    .execute(connection)
+    .await?;
     Ok(())
 }
 
@@ -266,12 +380,33 @@ async fn prepare(connection: &mut SqliteConnection) -> io::Result<()> {
     // Migrations still wait for the default time, as another instance may be
     // running them.
     migrate(connection, Direction::Up).await?;
+    save_quickly(connection).await.map_err(io_error)?;
     let milliseconds = BUSY_TIMEOUT.as_millis();
     let set_timeout = format!("PRAGMA busy_timeout = {milliseconds}");
     query(AssertSqlSafe(set_timeout))
         .execute(connection)
         .await
         .map_err(io_error)?;
+    Ok(())
+}
+
+/// Makes saving over a hundred times faster by not waiting for the disk, as each
+/// document is saved by itself while the window waits. Nothing is lost if the
+/// app crashes, but the last changes can be if the computer does.
+async fn save_quickly(connection: &mut SqliteConnection) -> sqlx::Result<()> {
+    let start = Instant::now();
+    while let Err(error) = query("PRAGMA journal_mode = WAL")
+        .execute(&mut *connection)
+        .await
+    {
+        if start.elapsed() > JOURNAL_TIMEOUT {
+            return Err(error);
+        }
+        smol::Timer::after(JOURNAL_RETRY_INTERVAL).await;
+    }
+    query("PRAGMA synchronous = NORMAL")
+        .execute(connection)
+        .await?;
     Ok(())
 }
 
@@ -419,6 +554,8 @@ mod tests {
             tags: tags.iter().map(|tag| (*tag).into()).collect(),
             created_at: "2026-12-27T07:21:20.043971094Z".parse().unwrap(),
             status,
+            document_count: 0,
+            mount_point: None,
         }
     }
 
@@ -577,6 +714,52 @@ mod tests {
     }
 
     #[test]
+    fn documents_belong_to_one_item() {
+        let names = |names: &[&'static str]| -> HashSet<SharedString> {
+            names.iter().map(|name| (*name).into()).collect()
+        };
+        let mut store = SqliteStore::in_memory();
+        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
+        store.add_item(&item("/b", &[], Status::Idle)).unwrap();
+        for name in ["1.md", "2.md", "2.md"] {
+            store.add_document("/a", name).unwrap();
+        }
+        store.add_document("/b", "1.md").unwrap();
+        store.remove_document("/b", "2.md").unwrap();
+        assert!(store.add_document("/unknown", "1.md").is_err());
+        assert_eq!(store.documents("/a").unwrap(), names(&["1.md", "2.md"]));
+        assert_eq!(store.documents("/b").unwrap(), names(&["1.md"]));
+        let counts = store.load().unwrap().0.into_iter();
+        let counts: Vec<_> = counts.map(|item| item.document_count).collect();
+        assert_eq!(counts, [1, 2]);
+
+        store.remove_document("/a", "1.md").unwrap();
+        assert_eq!(store.documents("/a").unwrap(), names(&["2.md"]));
+        assert_eq!(store.documents("/b").unwrap(), names(&["1.md"]));
+    }
+
+    #[test]
+    fn only_disabling_removes_documents_and_the_mount_point() {
+        let mut store = SqliteStore::in_memory();
+        for path in ["/a", "/b"] {
+            store.add_item(&item(path, &[], Status::Idle)).unwrap();
+            store.add_document(path, "1.md").unwrap();
+            store.set_mount_point(path, Some("/mnt")).unwrap();
+        }
+        assert!(store.set_mount_point("/unknown", None).is_err());
+        let mut kept = |status| {
+            store.set_status("/a", status).unwrap();
+            let items = store.load().unwrap().0.into_iter();
+            items
+                .map(|item| (item.document_count, item.mount_point.is_some()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(Status::Enabled), [(1, true), (1, true)]);
+        assert_eq!(kept(Status::Idle), [(1, true), (1, true)]);
+        assert_eq!(kept(Status::Disabled), [(1, true), (0, false)]);
+    }
+
+    #[test]
     fn items_with_an_unknown_tag_leave_nothing_behind() {
         let mut store = SqliteStore::in_memory();
         store.add_tag(&tag("known", 0)).unwrap();
@@ -690,7 +873,6 @@ mod tests {
         let before = store.load().unwrap();
 
         while block_on(migrate(&mut store.connection, Direction::Down)).unwrap() > VERSION_BEFORE {}
-        assert_eq!(store.load().unwrap(), before);
         block_on(migrate(&mut store.connection, Direction::Up)).unwrap();
         assert_eq!(store.load().unwrap(), before);
     }
@@ -752,6 +934,18 @@ mod tests {
                 other.join().unwrap().unwrap();
             });
         }
+    }
+
+    #[test]
+    fn documents_are_saved_without_waiting_for_the_disk() {
+        const NORMAL: i64 = 1;
+        let directory = tempfile::tempdir().unwrap();
+        let mut connection = SqliteStore::open_at(directory.path()).connection;
+        let mode = query_scalar("PRAGMA journal_mode").fetch_one(&mut connection);
+        let mode: String = block_on(mode).unwrap();
+        let synchronous = query_scalar("PRAGMA synchronous").fetch_one(&mut connection);
+        let synchronous: i64 = block_on(synchronous).unwrap();
+        assert_eq!((mode.as_str(), synchronous), ("wal", NORMAL));
     }
 
     #[test]
