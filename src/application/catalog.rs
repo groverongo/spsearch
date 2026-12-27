@@ -112,7 +112,7 @@ impl Catalog {
     /// Adds an item before the others, if its directory can be read. It starts out
     /// idle, until it's scanned.
     pub fn create_item(&mut self, new: NewItem) -> Result<(), String> {
-        let item = ItemRecord {
+        self.add_item(ItemRecord {
             title: new.title,
             path: new.path,
             tags: new.tags,
@@ -120,18 +120,16 @@ impl Catalog {
             status: Status::Idle,
             document_count: 0,
             mount_point: None,
-        };
-        // Paths can't be corrected later, so refuse wrong ones.
+        })
+    }
+
+    /// Its path is saved in its simplest form.
+    fn add_item(&mut self, mut item: ItemRecord) -> Result<(), String> {
         self.check_new_item(&item)?;
+        // Paths can't be corrected later, so refuse wrong ones.
         self.source
             .check_directory(Path::new(&item.path), None)
             .map_err(|error| error.to_string())?;
-        self.add_item(item)
-    }
-
-    /// Adds an item before the others. Its path is saved in its simplest form.
-    fn add_item(&mut self, mut item: ItemRecord) -> Result<(), String> {
-        self.check_new_item(&item)?;
         item.path = simplified_path(&item.path);
         self.store
             .add_item(&item)

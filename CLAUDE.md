@@ -27,11 +27,11 @@ The code follows hexagonal architecture (ports and adapters). Dependencies only 
 | Layer | Contents | May depend on |
 |---|---|---|
 | `src/domain/` | Items, tags, documents, `ItemFilter` and their rules | The standard library and jiff, but no I/O |
-| `src/application/` | `Catalog`, `ScanQueue` and the ports, which are the `Store` and `DocumentSource` traits | `domain` |
+| `src/application/` | `Catalog`, `ScanQueue` and the ports, which are the `Store` and `DocumentSource` traits | `domain`, the standard library and jiff, but no I/O |
 | `src/adapters/` | `ui` drives the app; `sqlite`, `mock` and `disk` implement the ports | Both, and any crate |
 | `src/main.rs` | Chooses the adapters, and handles `migrate` | Everything |
 
-- All layers are in one crate, so the compiler doesn't check this. `inner_layers_do_not_depend_on_outer_ones` in `src/integration_tests.rs` does, by looking for the names in its `OUTSIDE` list; add new crates for I/O or the interface there.
+- All layers are in one crate, so the compiler doesn't check this. `inner_layers_do_not_depend_on_outer_ones` in `src/integration_tests.rs` does, by looking for the names of all crates in `Cargo.toml` except jiff, and of ways to do I/O with the standard library. It only looks for names, so it can't find everything.
 - Keep types of GPUI, sqlx and serde out of `domain` and `application`: text is `String` and colors are `Color`. Adapters convert them, such as `StatusName` in `sqlite` and `MockItem` in `mock`. GPUI's `SharedString` is only for the interface's own text.
 - Adapters don't use each other. `ui::run` gets a function that loads the `Catalog`, so it doesn't know which store it has.
 - There are no traits for what the UI calls. `Catalog`'s public methods are that boundary.

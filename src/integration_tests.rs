@@ -140,31 +140,59 @@ fn stores_behave_the_same() {
     };
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
-    let changes: [Change; 18] = [
-        Box::new(|store| store.add_tag(&tag("2"))),
-        Box::new(|store| store.add_tag(&tag("1"))),
-        Box::new(move |store| store.add_item(&a)),
-        Box::new(move |store| store.add_item(&b)),
-        Box::new(|store| store.edit_item("/b", "New", &["1".into()])),
-        Box::new(|store| store.edit_item("/unknown", "New", &[])),
-        Box::new(|store| store.set_mount_point("/a", Some("/mnt"))),
-        Box::new(|store| store.set_mount_point("/unknown", None)),
-        Box::new(|store| store.add_document("/a", "1.md")),
-        Box::new(|store| store.add_document("/a", "2.md")),
-        Box::new(|store| store.add_document("/a", "2.md")),
-        Box::new(|store| store.add_document("/unknown", "1.md")),
-        Box::new(|store| store.remove_document("/a", "1.md")),
-        Box::new(|store| store.remove_document("/b", "1.md")),
-        Box::new(|store| store.remove_document("/unknown", "1.md")),
-        Box::new(|store| store.set_status("/a", Status::Enabled)),
-        Box::new(|store| store.set_status("/a", Status::Disabled)),
-        Box::new(|store| store.set_status("/unknown", Status::Disabled)),
+    // Whether each one should succeed.
+    let changes: [(bool, Change); 18] = [
+        (true, Box::new(|store| store.add_tag(&tag("2")))),
+        (true, Box::new(|store| store.add_tag(&tag("1")))),
+        (true, Box::new(move |store| store.add_item(&a))),
+        (true, Box::new(move |store| store.add_item(&b))),
+        (
+            true,
+            Box::new(|store| store.edit_item("/b", "New", &["1".into()])),
+        ),
+        (
+            false,
+            Box::new(|store| store.edit_item("/unknown", "New", &[])),
+        ),
+        (
+            true,
+            Box::new(|store| store.set_mount_point("/a", Some("/mnt"))),
+        ),
+        (
+            false,
+            Box::new(|store| store.set_mount_point("/unknown", None)),
+        ),
+        (true, Box::new(|store| store.add_document("/a", "1.md"))),
+        (true, Box::new(|store| store.add_document("/a", "2.md"))),
+        (true, Box::new(|store| store.add_document("/a", "2.md"))),
+        (
+            false,
+            Box::new(|store| store.add_document("/unknown", "1.md")),
+        ),
+        (true, Box::new(|store| store.remove_document("/a", "1.md"))),
+        (true, Box::new(|store| store.remove_document("/b", "1.md"))),
+        (
+            true,
+            Box::new(|store| store.remove_document("/unknown", "1.md")),
+        ),
+        (
+            true,
+            Box::new(|store| store.set_status("/a", Status::Enabled)),
+        ),
+        (
+            true,
+            Box::new(|store| store.set_status("/a", Status::Disabled)),
+        ),
+        (
+            false,
+            Box::new(|store| store.set_status("/unknown", Status::Disabled)),
+        ),
     ];
 
     let (mut mock, mut sqlite) = (MockStore::empty(), SqliteStore::in_memory());
-    for (index, change) in changes.iter().enumerate() {
+    for (index, (succeeds, change)) in changes.iter().enumerate() {
         let succeeded = (change(&mut mock).is_ok(), change(&mut sqlite).is_ok());
-        assert_eq!(succeeded.0, succeeded.1, "change {index}");
+        assert_eq!(succeeded, (*succeeds, *succeeds), "change {index}");
         assert_eq!(
             mock.load().unwrap(),
             sqlite.load().unwrap(),
@@ -177,12 +205,43 @@ fn stores_behave_the_same() {
     }
 }
 
-/// The compiler doesn't check this, as all layers are in one crate.
+/// The names of all crates in `Cargo.toml`, as written in code.
+fn dependencies() -> Vec<String> {
+    let mut names = Vec::new();
+    let mut is_dependency = false;
+    for line in include_str!("../Cargo.toml").lines() {
+        if line.starts_with('[') {
+            is_dependency = line.ends_with("dependencies]");
+        } else if is_dependency && let Some((name, _)) = line.split_once('=') {
+            names.push(name.trim().replace('-', "_"));
+        }
+    }
+    names
+}
+
+/// The compiler doesn't check this, as all layers are in one crate. This only
+/// looks for names, so it can't find everything.
 #[test]
 fn inner_layers_do_not_depend_on_outer_ones() {
-    const OUTSIDE: [&str; 8] = [
-        "adapters", "gpui", "sqlx", "serde", "walkdir", "smol", "fs", "env",
+    const ALLOWED_CRATE: &str = "jiff";
+    /// Besides crates, these are ways to reach the system with the standard
+    /// library.
+    const OUTSIDE: [&str; 9] = [
+        "adapters",
+        "canonicalize",
+        "env",
+        "exists",
+        "fs",
+        "metadata",
+        "net",
+        "process",
+        "read_dir",
     ];
+    let mut outside = dependencies();
+    assert!(outside.iter().any(|name| name == "gpui_platform"));
+    outside.retain(|name| name != ALLOWED_CRATE);
+    outside.extend(OUTSIDE.map(String::from));
+
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for (layer, also_outside) in [("domain", Some("application")), ("application", None)] {
         let mut files = vec![source.join(layer).with_extension("rs")];
@@ -192,13 +251,22 @@ fn inner_layers_do_not_depend_on_outer_ones() {
             let code = fs::read_to_string(&file).unwrap();
             // Tests may use adapters.
             let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
-            let lines = code.lines().map(str::trim_start);
-            for line in lines.filter(|line| !line.starts_with("//")) {
-                let mut words = line.split(|c: char| !c.is_alphanumeric() && c != '_');
-                let forbidden =
-                    words.find(|word| OUTSIDE.contains(word) || also_outside == Some(*word));
-                assert_eq!(forbidden, None, "{}: {line}", file.display());
-            }
+            let lines = code.lines();
+            let code: Vec<_> = lines
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect();
+            let code = code.join("\n");
+            // Every other part is a string, such as a message for the user.
+            let words = code
+                .split('"')
+                .step_by(2)
+                .flat_map(|code| code.split(|c: char| !c.is_alphanumeric() && c != '_'));
+            let forbidden: Vec<_> = words
+                .filter(|word| {
+                    outside.iter().any(|name| name == word) || also_outside == Some(*word)
+                })
+                .collect();
+            assert!(forbidden.is_empty(), "{}: {forbidden:?}", file.display());
         }
     }
 }

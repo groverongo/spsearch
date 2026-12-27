@@ -149,7 +149,7 @@ impl Store for MockStore {
     }
 
     fn set_mount_point(&mut self, path: &str, mount_point: Option<&str>) -> io::Result<()> {
-        self.item_mut(path)?.mount_point = mount_point.map(|path| path.to_owned());
+        self.item_mut(path)?.mount_point = mount_point.map(str::to_owned);
         Ok(())
     }
 

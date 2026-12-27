@@ -11,8 +11,6 @@ use crate::{
 pub struct Disk;
 
 impl DocumentSource for Disk {
-    /// An unmounted drive usually leaves an empty folder, which would otherwise
-    /// look as if all documents had been deleted.
     fn check_directory(
         &self,
         directory: &Path,

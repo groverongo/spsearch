@@ -35,12 +35,22 @@ pub trait Store {
 pub trait DocumentSource: Send + Sync {
     /// Checks that `directory` can be read, and that its drive is mounted if it
     /// was last seen at `mount_point`.
+    ///
+    /// An unmounted drive usually leaves an empty folder, which would otherwise
+    /// look as if all documents had been deleted. So if nothing is mounted at
+    /// `mount_point`, this must fail with [`ScanError::NotMounted`], even if
+    /// `directory` can be read.
     fn check_directory(&self, directory: &Path, mount_point: Option<&str>)
     -> Result<(), ScanError>;
     /// Finds all documents in `directory`. `mount_point` is where its drive was
     /// last seen.
     ///
-    /// What can't be read must be reported as such, or its documents would look
-    /// as if they had been deleted.
+    /// Registered documents that are missing from the result are removed, unless
+    /// they're in [`Scan::unreadable`]. To not lose any by mistake, this must:
+    /// - fail whenever [`Self::check_directory`] would, both before the scan and
+    ///   after it, as the drive may be unmounted in the meantime;
+    /// - report whatever can't be read as unreadable;
+    /// - return where the drive is mounted now, if that can be known, as the next
+    ///   scan gets it as `mount_point`.
     fn scan(&self, directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError>;
 }

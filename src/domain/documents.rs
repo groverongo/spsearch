@@ -53,7 +53,7 @@ impl Scan {
     /// their names. Those in folders that couldn't be read aren't deleted.
     pub fn changes(&self, registered: &HashSet<String>) -> Changes {
         let is_readable = |name: &String| {
-            let name = Path::new(name.as_str());
+            let name = Path::new(name);
             !self.unreadable.iter().any(|path| name.starts_with(path))
         };
         let new = self.names.difference(registered).cloned();
