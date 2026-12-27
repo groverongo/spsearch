@@ -18,7 +18,7 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    pub fn load(store: impl Store + 'static) -> io::Result<Self> {
+    pub fn load(mut store: impl Store + 'static) -> io::Result<Self> {
         let (items, tags) = store.load()?;
         Ok(Self {
             items: items.into_iter().map(Rc::new).collect(),
@@ -131,7 +131,7 @@ mod tests {
     fn failed_saves_change_nothing() {
         struct BrokenStore;
         impl Store for BrokenStore {
-            fn load(&self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
+            fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
                 Ok(Default::default())
             }
             fn add_item(&mut self, _: &ItemRecord) -> io::Result<()> {

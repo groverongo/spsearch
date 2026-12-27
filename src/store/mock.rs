@@ -22,7 +22,7 @@ impl MockStore {
 }
 
 impl Store for MockStore {
-    fn load(&self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
+    fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
         Ok((self.items.clone(), self.tags.clone()))
     }
 

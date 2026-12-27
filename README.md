@@ -41,12 +41,9 @@ erDiagram
 
 ### Changing the database schema
 
-The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema:
+The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0003_add_notes.up.sql`, which makes the change, and `migrations/0003_add_notes.down.sql`, which undoes it.
 
-1. Add two files with the next number: `migrations/0003_add_notes.up.sql`, which makes the change, and `migrations/0003_add_notes.down.sql`, which undoes it.
-2. Add them to the end of `MIGRATIONS` in `src/store/sqlite.rs`. If they replace a table, also add `.foreign_key_check()`.
-
-Never edit a migration that's already committed, because databases that have run it won't run it again.
+The app uses [sqlx](https://github.com/launchbadge/sqlx) for this. Never edit a migration that's already committed, not even its comments, because the app refuses to open databases that ran the previous version of it.
 
 You can also migrate the database without opening the app. Close the app first.
 

@@ -22,7 +22,7 @@ pub use sqlite::{Direction, migrate_default};
 /// Keeps items and tags.
 pub trait Store {
     /// All items and tags, in the order to show them.
-    fn load(&self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)>;
+    fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)>;
     /// Keeps `item` before the others.
     fn add_item(&mut self, item: &ItemRecord) -> io::Result<()>;
     /// Keeps `tag` after the others.
@@ -39,8 +39,9 @@ pub struct ItemRecord {
     pub status: Status,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
+#[sqlx(rename_all = "lowercase")]
 pub enum Status {
     Enabled,
     /// Enabled, but idle.
