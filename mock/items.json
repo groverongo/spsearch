@@ -10,7 +10,8 @@
     "status": "enabled",
     "documents": [
       "colors.md",
-      "layout.md"
+      "layout.md",
+      "palette.json"
     ]
   },
   {

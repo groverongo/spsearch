@@ -12,7 +12,7 @@ use walkdir::{DirEntry, WalkDir};
 
 /// Which files count as documents, in lowercase. Directories with files of a
 /// type added here become idle the next time they're scanned.
-const EXTENSIONS: [&str; 2] = ["txt", "md"];
+const EXTENSIONS: [&str; 3] = ["txt", "md", "json"];
 
 /// The documents found in a directory and its subfolders.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -198,6 +198,8 @@ mod tests {
             "B.MD",
             "sub/a.txt",
             "sub/deeper/c.md",
+            "d.json",
+            "e.jsonl",
             "photo.png",
             "txt",
             "a.txt.bak",
@@ -208,7 +210,7 @@ mod tests {
         fs::create_dir(directory.path().join("folder.md")).unwrap();
 
         let scan = scan(directory.path(), None).unwrap();
-        let expected = names(&["a.txt", "B.MD", "sub/a.txt", "sub/deeper/c.md"]);
+        let expected = names(&["a.txt", "B.MD", "sub/a.txt", "sub/deeper/c.md", "d.json"]);
         assert_eq!(scan.names, expected);
         assert!(scan.unreadable.is_empty());
     }

@@ -2,17 +2,17 @@ use std::rc::Rc;
 
 use gpui::{
     App, ClickEvent, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba, Role,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, rgb,
+    StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 use jiff::tz::TimeZone;
 
 use super::{
     DATE_TIME_FORMAT,
-    catalog::{Catalog, Check, Progress},
+    catalog::{Catalog, Check},
     tag::tag_badge,
 };
 use crate::{
-    controls::{ClickListener, Icon, Label, action_button, locked_button},
+    controls::{ClickListener, Icon, Label, action_button, error_message, locked_button},
     documents::ScanError,
     store::{ItemRecord, Status},
     theme,
@@ -77,8 +77,8 @@ pub struct Item {
     record: Rc<ItemRecord>,
     tag_colors: Vec<Rgba>,
     check: Option<Check>,
-    /// Only while the item is processed, which locks the buttons that change it.
-    progress: Option<Progress>,
+    /// Locks the buttons that change the item.
+    processing: bool,
     on_process: ClickListener,
     on_open: ClickListener,
     on_edit: ClickListener,
@@ -100,7 +100,7 @@ impl Item {
         Self {
             tag_colors: tag_colors.collect(),
             check: catalog.check(&record.path).cloned(),
-            progress: catalog.progress(&record.path),
+            processing: catalog.is_processing(&record.path),
             record,
             on_process: Box::new(on_process),
             on_open: Box::new(on_open),
@@ -110,54 +110,43 @@ impl Item {
     }
 }
 
-/// Describes the documents of an item in a line, and tells whether something is
-/// wrong.
-fn describe_documents(
-    record: &ItemRecord,
-    check: Option<&Check>,
-    progress: Option<Progress>,
-) -> (String, bool) {
-    match progress {
-        Some(Progress { total: 0, .. }) => return ("Looking for documents…".into(), false),
-        Some(Progress { done, total }) => {
-            return (format!("Processing {done} of {total} documents"), false);
-        }
-        None => {}
+/// How many of the documents on disk are registered, as far as that's known.
+fn count_documents(registered: usize, check: Option<&Check>) -> String {
+    let Some(Ok(pending)) = check else {
+        return format!("{registered} registered");
+    };
+    // Deleted documents are still registered, but no longer on disk.
+    let registered = registered.saturating_sub(pending.deleted);
+    let total = registered + pending.new;
+    let count = format!("{registered} / {total} registered");
+    if pending.deleted > 0 {
+        format!("{count} · {} deleted", pending.deleted)
+    } else {
+        count
     }
-    if record.status == Status::Disabled {
-        return ("No documents registered while disabled".into(), false);
-    }
+}
 
-    let count = counted(record.document_count, "document");
-    if let Some(Err(error)) = check {
-        let problem = match error {
-            ScanError::NotMounted(mount_point) => {
-                format!("Drive not mounted: mount {mount_point} to process")
-            }
-            error => error.to_string(),
-        };
-        return (format!("{count} · {problem}"), true);
-    }
-
-    let mut parts = vec![format!("{count} registered")];
-    let mut failed = false;
+/// Why documents of an item can't be found, if that's the case.
+fn describe_problem(check: &Check) -> Option<String> {
     match check {
-        Some(Ok(pending)) => {
-            if pending.new > 0 {
-                parts.push(format!("{} not registered", pending.new));
-            }
-            if pending.deleted > 0 {
-                parts.push(format!("{} deleted", pending.deleted));
-            }
-            if pending.unreadable > 0 {
-                let folders = counted(pending.unreadable, "subfolder");
-                parts.push(format!("{folders} couldn't be read"));
-                failed = true;
-            }
+        Ok(pending) if pending.unreadable == 0 => None,
+        Ok(pending) => {
+            let folders = counted(pending.unreadable, "subfolder");
+            Some(format!("{folders} couldn't be read"))
         }
-        _ => parts.push("Checking…".into()),
+        Err(ScanError::NotMounted(mount_point)) => {
+            Some(format!("Drive not mounted: mount {mount_point} to process"))
+        }
+        Err(error) => Some(error.to_string()),
     }
-    (parts.join(" · "), failed)
+}
+
+fn status_label(record: &ItemRecord, processing: bool) -> &'static str {
+    if processing {
+        "Processing"
+    } else {
+        record.status.label()
+    }
 }
 
 fn counted(count: usize, noun: &str) -> String {
@@ -168,8 +157,18 @@ fn counted(count: usize, noun: &str) -> String {
 impl RenderOnce for Item {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let record = self.record;
-        let processing = self.progress.is_some();
-        let (documents, failed) = describe_documents(&record, self.check.as_ref(), self.progress);
+        let processing = self.processing;
+        let documents = count_documents(record.document_count, self.check.as_ref());
+        let problem = self.check.as_ref().and_then(describe_problem);
+        let description = [
+            Some(status_label(&record, processing)),
+            Some(&documents),
+            problem.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(". ");
         let icon = match self.check {
             Some(Err(ScanError::NotMounted(_))) => Icon::new(NOT_MOUNTED_ICON, theme::ERROR),
             _ => record.status.icon(),
@@ -226,17 +225,11 @@ impl RenderOnce for Item {
             toggle_action,
             self.on_toggle,
         );
-        let status = if processing {
-            "Processing"
-        } else {
-            record.status.label()
-        };
-
         div()
             .id(record.path.clone())
             .role(Role::ListItem)
             .aria_label(record.title.clone())
-            .aria_description(format!("{status}. {documents}"))
+            .aria_description(description)
             .flex()
             // Lists don't stretch their rows.
             .w_full()
@@ -268,23 +261,15 @@ impl RenderOnce for Item {
                     )
                     .child(
                         div()
-                            .truncate()
+                            .flex()
+                            .gap_2()
                             .text_sm()
                             .text_color(rgb(theme::MUTED_TEXT))
-                            .child(record.path.clone()),
+                            .child(div().min_w_0().truncate().child(record.path.clone()))
+                            // Long paths are cut off rather than the count.
+                            .child(div().flex_shrink_0().child(documents)),
                     )
-                    .child(
-                        div()
-                            // Problems have to be readable in full.
-                            .when(!failed, |documents| documents.truncate())
-                            .text_sm()
-                            .text_color(rgb(if failed {
-                                theme::ERROR
-                            } else {
-                                theme::MUTED_TEXT
-                            }))
-                            .child(documents),
-                    ),
+                    .children(problem.map(|problem| error_message(problem.into()))),
             )
             .child(
                 div()
@@ -313,63 +298,46 @@ mod tests {
     use crate::manage::catalog::Pending;
 
     #[test]
-    fn documents_are_described_in_every_state() {
-        let mut record = ItemRecord {
-            title: "Title".into(),
-            path: "/mnt/a".into(),
-            tags: Vec::new(),
-            created_at: "2026-12-01T00:00:00Z".parse().unwrap(),
-            status: Status::Idle,
-            document_count: 1,
-            mount_point: None,
+    fn registered_documents_are_counted_out_of_those_on_disk() {
+        let pending = |new, deleted| {
+            Some(Ok(Pending {
+                new,
+                deleted,
+                unreadable: 0,
+            }))
         };
-        let describe =
-            |check: Option<Check>, progress| describe_documents(&record, check.as_ref(), progress);
-        let not_mounted = Some(Err(ScanError::NotMounted("/mnt".into())));
-        let pending = Pending {
-            new: 2,
-            deleted: 3,
-            unreadable: 0,
+        for (registered, check, expected) in [
+            (3, None, "3 registered"),
+            (3, Some(Err(ScanError::NotFound)), "3 registered"),
+            (0, pending(0, 0), "0 / 0 registered"),
+            (3, pending(0, 0), "3 / 3 registered"),
+            (3, pending(2, 0), "3 / 5 registered"),
+            (3, pending(2, 1), "2 / 4 registered · 1 deleted"),
+        ] {
+            assert_eq!(count_documents(registered, check.as_ref()), expected);
+        }
+    }
+
+    #[test]
+    fn problems_are_described() {
+        let unreadable = |unreadable| {
+            Ok(Pending {
+                unreadable,
+                ..Pending::default()
+            })
         };
-        let unreadable = Pending {
-            unreadable: 1,
-            ..Pending::default()
-        };
-        let progress = |done, total| Some(Progress { done, total });
-        let registered = "1 document registered";
-        for (check, progress, expected, failed) in [
-            (None, None, format!("{registered} · Checking…"), false),
-            (Some(Ok(Pending::default())), None, registered.into(), false),
-            (
-                Some(Ok(pending)),
-                None,
-                format!("{registered} · 2 not registered · 3 deleted"),
-                false,
-            ),
-            (
-                Some(Ok(unreadable)),
-                None,
-                format!("{registered} · 1 subfolder couldn't be read"),
-                true,
-            ),
-            (
-                not_mounted.clone(),
-                None,
-                "1 document · Drive not mounted: mount /mnt to process".into(),
-                true,
-            ),
-            (None, progress(0, 0), "Looking for documents…".into(), false),
+        let not_mounted = Err(ScanError::NotMounted("/mnt".into()));
+        for (check, expected) in [
+            (unreadable(0), None),
+            (unreadable(1), Some("1 subfolder couldn't be read")),
+            (unreadable(2), Some("2 subfolders couldn't be read")),
             (
                 not_mounted,
-                progress(4, 9),
-                "Processing 4 of 9 documents".into(),
-                false,
+                Some("Drive not mounted: mount /mnt to process"),
             ),
+            (Err(ScanError::NotFound), Some("Folder not found")),
         ] {
-            assert_eq!(describe(check, progress), (expected, failed));
+            assert_eq!(describe_problem(&check).as_deref(), expected);
         }
-
-        record.status = Status::Disabled;
-        assert!(!describe_documents(&record, None, None).1);
     }
 }

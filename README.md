@@ -9,15 +9,17 @@ The app is at an early stage. It has three pages:
 
 ## Documents
 
-The app looks for `.txt` and `.md` files in each directory and its subfolders. It skips hidden files and folders, and symbolic links. To support another type, add its extension to `EXTENSIONS` in `src/documents.rs`.
+The app looks for `.txt`, `.md` and `.json` files in each directory and its subfolders. It skips hidden files and folders, and symbolic links. To support another type, add its extension to `EXTENSIONS` in `src/documents.rs`.
 
 Each directory has a status:
 
 | Status | Meaning |
 |---|---|
 | Enabled | All documents are registered. |
-| Idle | Some documents aren't registered yet, or registered ones were deleted from the directory. The row shows how many. |
+| Idle | Some documents aren't registered yet, or registered ones were deleted from the directory. |
 | Disabled | The directory isn't checked. Disabling it removes its registered documents. |
+
+Next to its path, each row shows how many of the documents in the directory are registered, such as "2 / 4 registered". Registered documents that were deleted from the directory are counted separately.
 
 **Process** registers new documents and removes deleted ones. For now, only their names are saved. Each document is saved on its own, so if the app closes halfway, press **Process** again to continue with the rest.
 

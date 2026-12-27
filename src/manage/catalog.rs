@@ -43,36 +43,16 @@ pub struct Pending {
     pub unreadable: usize,
 }
 
-/// How many documents have been registered or removed while processing.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Progress {
-    pub done: usize,
-    /// Zero until the directory has been scanned.
-    pub total: usize,
-}
-
 #[derive(Default)]
 struct Processing {
     remaining: VecDeque<Change>,
-    progress: Progress,
-    unreadable: usize,
+    /// How many documents there were to register or remove at the start.
+    total: usize,
 }
 
 enum Change {
     Add(SharedString),
     Remove(SharedString),
-}
-
-impl Processing {
-    fn pending(&self) -> Pending {
-        let is_new = |change: &&Change| matches!(change, Change::Add(_));
-        let new = self.remaining.iter().filter(is_new).count();
-        Pending {
-            new,
-            deleted: self.remaining.len() - new,
-            unreadable: self.unreadable,
-        }
-    }
 }
 
 impl Catalog {
@@ -149,12 +129,8 @@ impl Catalog {
         self.processing.contains_key(path)
     }
 
-    /// How far processing the item at `path` is, if it's being processed.
-    pub fn progress(&self, path: &str) -> Option<Progress> {
-        self.processing.get(path).map(|item| item.progress)
-    }
-
-    /// What the last scan of the item at `path` found, if there was one.
+    /// What the last scan of the item at `path` found, if there was one. What has
+    /// been processed since is taken off.
     pub fn check(&self, path: &str) -> Option<&Check> {
         self.checks.get(path)
     }
@@ -216,20 +192,20 @@ impl Catalog {
         })?;
 
         let changes = scan.changes(&registered);
+        let pending = Pending {
+            new: changes.new.len(),
+            deleted: changes.deleted.len(),
+            unreadable: scan.unreadable.len(),
+        };
+        self.checks.insert(item.path.clone(), Ok(pending));
         let new = changes.new.into_iter().map(Change::Add);
         let remaining: VecDeque<_> = new
             .chain(changes.deleted.into_iter().map(Change::Remove))
             .collect();
         let processing = Processing {
-            progress: Progress {
-                done: 0,
-                total: remaining.len(),
-            },
+            total: remaining.len(),
             remaining,
-            unreadable: scan.unreadable.len(),
         };
-        self.checks
-            .insert(item.path.clone(), Ok(processing.pending()));
         // Another instance may have changed them.
         if item.document_count != registered.len() {
             Rc::make_mut(item).document_count = registered.len();
@@ -291,8 +267,6 @@ impl Catalog {
             return Err("This directory isn't being processed".into());
         };
         let Some(change) = processing.remaining.front() else {
-            self.checks
-                .insert(item.path.clone(), Ok(processing.pending()));
             self.processing.remove(path);
             return self.set_status(path, Status::Enabled).map(|()| false);
         };
@@ -302,24 +276,34 @@ impl Catalog {
             Change::Remove(name) => self.store.remove_document(path, name),
         };
         if let Err(error) = saved {
-            let Progress { done, total } = processing.progress;
+            let total = processing.total;
+            let done = total - processing.remaining.len();
             let message = format!(
                 "Processing {} stopped after {done} of {total} documents: {error}. \
                  Process it again to continue",
                 item.title
             );
-            self.checks
-                .insert(item.path.clone(), Ok(processing.pending()));
             self.processing.remove(path);
             return Err(message.into());
         }
         let count = &mut Rc::make_mut(item).document_count;
-        *count = match change {
-            Change::Add(_) => *count + 1,
-            Change::Remove(_) => count.saturating_sub(1),
+        let mut unknown = Pending::default();
+        let pending = match self.checks.get_mut(path) {
+            Some(Ok(pending)) => pending,
+            _ => &mut unknown,
         };
+        let left = match change {
+            Change::Add(_) => {
+                *count += 1;
+                &mut pending.new
+            }
+            Change::Remove(_) => {
+                *count = count.saturating_sub(1);
+                &mut pending.deleted
+            }
+        };
+        *left = left.saturating_sub(1);
         processing.remaining.pop_front();
-        processing.progress.done += 1;
         Ok(true)
     }
 
@@ -542,8 +526,8 @@ mod tests {
         catalog.plan_processing("/a", scan(&NAMES)).unwrap();
         assert!(catalog.process_next("/a").unwrap());
         assert!(catalog.process_next("/a").unwrap());
-        let progress = Progress { done: 2, total: 3 };
-        assert_eq!(catalog.progress("/a"), Some(progress));
+        let left = |catalog: &Catalog| catalog.check("/a").unwrap().clone().unwrap().new;
+        assert_eq!(left(&catalog), 1);
         // As if the app had quit.
         drop(catalog);
 
@@ -553,8 +537,7 @@ mod tests {
         assert_eq!(catalog.items()[0].document_count, 2);
         catalog.start_processing("/a").unwrap();
         catalog.plan_processing("/a", scan(&NAMES)).unwrap();
-        let progress = Progress { done: 0, total: 1 };
-        assert_eq!(catalog.progress("/a"), Some(progress));
+        assert_eq!(left(&catalog), 1);
         while catalog.process_next("/a").unwrap() {}
         assert_eq!(catalog.items()[0].document_count, 3);
         assert_eq!(catalog.items()[0].status, Status::Enabled);
