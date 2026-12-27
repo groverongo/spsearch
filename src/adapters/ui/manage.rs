@@ -75,8 +75,7 @@ enum FilterPopover {
 }
 
 impl Manage {
-    pub fn new(catalog: Catalog, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let catalog = cx.new(|_| catalog);
+    pub fn new(catalog: Entity<Catalog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&catalog, |this, _, cx| {
             this.scan_unchecked(cx);
             cx.notify();

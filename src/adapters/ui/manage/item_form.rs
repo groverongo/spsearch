@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use super::tag::{TagOption, tag_badge, tag_color};
 use crate::{
     adapters::ui::{
-        controls::{Icon, Label, TAB_INDEX, action_button, error_message, primary_button},
+        controls::{Icon, Label, TAB_INDEX, action_button, error_message, field, primary_button},
         text_input::{Confirm, TextInput},
         theme,
     },
@@ -326,15 +326,6 @@ impl ItemForm {
 
 fn trimmed(input: &Entity<TextInput>, cx: &App) -> String {
     input.read(cx).text().trim().to_owned()
-}
-
-fn field(label: impl Into<SharedString>, control: impl IntoElement) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(div().text_color(rgb(theme::MUTED_TEXT)).child(label.into()))
-        .child(control)
 }
 
 impl Render for ItemForm {

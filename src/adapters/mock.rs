@@ -24,6 +24,7 @@ pub struct MockStore {
     tags: Vec<Tag>,
     /// The registered documents, by the path of their item.
     documents: HashMap<String, Documents>,
+    api_key: Option<String>,
 }
 
 /// Each document, by name, with the approach of its embeddings.
@@ -114,6 +115,7 @@ impl MockStore {
             items: items.collect(),
             tags: tags.collect(),
             documents,
+            api_key: None,
         }
     }
 
@@ -124,6 +126,7 @@ impl MockStore {
             items: Vec::new(),
             tags: Vec::new(),
             documents: HashMap::new(),
+            api_key: None,
         }
     }
 
@@ -209,6 +212,15 @@ impl Store for MockStore {
             documents.remove(name);
             self.item_mut(path)?.document_count = documents.len();
         }
+        Ok(())
+    }
+
+    fn api_key(&mut self) -> io::Result<Option<String>> {
+        Ok(self.api_key.clone())
+    }
+
+    fn set_api_key(&mut self, key: Option<&str>) -> io::Result<()> {
+        self.api_key = key.map(str::to_owned);
         Ok(())
     }
 }

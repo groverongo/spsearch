@@ -2,6 +2,7 @@
 
 mod controls;
 mod manage;
+mod settings;
 mod sidebar;
 mod text_input;
 mod theme;
@@ -17,6 +18,7 @@ use gpui_platform::application;
 
 use crate::application::Catalog;
 use manage::Manage;
+use settings::Settings;
 use sidebar::{Sidebar, SidebarItem, SidebarTrigger};
 
 const WINDOW_WIDTH: Pixels = px(1200.0);
@@ -28,16 +30,18 @@ enum Page {
     Ask,
     History,
     Manage,
+    Settings,
 }
 
 impl Page {
-    const ALL: [Page; 3] = [Page::Ask, Page::History, Page::Manage];
+    const ALL: [Page; 4] = [Page::Ask, Page::History, Page::Manage, Page::Settings];
 
     fn label(self) -> &'static str {
         match self {
             Page::Ask => "Ask",
             Page::History => "History",
             Page::Manage => "Manage",
+            Page::Settings => "Settings",
         }
     }
 
@@ -46,6 +50,7 @@ impl Page {
             Page::Ask => include_bytes!("../../assets/icons/message-circle.svg"),
             Page::History => include_bytes!("../../assets/icons/rotate-ccw-clock.svg"),
             Page::Manage => include_bytes!("../../assets/icons/settings-2.svg"),
+            Page::Settings => include_bytes!("../../assets/icons/settings.svg"),
         }
     }
 }
@@ -63,6 +68,7 @@ fn bind_keys(cx: &mut App) {
 struct Shell {
     sidebar: Entity<Sidebar<Page>>,
     manage: Entity<Manage>,
+    settings: Entity<Settings>,
 }
 
 impl Shell {
@@ -73,9 +79,11 @@ impl Shell {
         });
         cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
 
+        let catalog = cx.new(|_| catalog);
         Self {
             sidebar,
-            manage: cx.new(|cx| Manage::new(catalog, window, cx)),
+            manage: cx.new(|cx| Manage::new(catalog.clone(), window, cx)),
+            settings: cx.new(|cx| Settings::new(catalog, cx)),
         }
     }
 }
@@ -85,6 +93,7 @@ impl Render for Shell {
         let page = self.sidebar.read(cx).selected();
         let content = match page {
             Page::Manage => self.manage.clone().into_any_element(),
+            Page::Settings => self.settings.clone().into_any_element(),
             // Placeholders until these pages have their own views.
             Page::Ask | Page::History => div()
                 .flex()

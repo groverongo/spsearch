@@ -5,7 +5,7 @@ use std::{collections::HashSet, io, path::Path};
 
 use crate::domain::{Contents, Document, ItemRecord, ReadError, Scan, ScanError, Status, Tag};
 
-/// Keeps items, their documents with chunks, and tags.
+/// Keeps items, their documents with chunks, tags, and settings.
 pub trait Store {
     /// All items and tags, in the order to show them.
     fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)>;
@@ -33,6 +33,10 @@ pub trait Store {
     /// Removes a document of the item at `path` and its chunks, if it's
     /// registered.
     fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()>;
+    /// The key for the embedder that the user saved, if there is one.
+    fn api_key(&mut self) -> io::Result<Option<String>>;
+    /// Replaces the key for the embedder, or removes it.
+    fn set_api_key(&mut self, key: Option<&str>) -> io::Result<()>;
 }
 
 /// Finds the documents of items. It knows nothing about which of them are
@@ -84,4 +88,8 @@ pub trait Embedder: Send + Sync {
     /// Returns one embedding for each of the `texts`, in the same order. Errors
     /// are messages for the user.
     fn embed(&self, title: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>>;
+    /// Uses the `key` that the user saved from the next call of [`Self::embed`]
+    /// on, or none if it was removed. This must not wait for a call in progress,
+    /// as the window would wait too. Embedders that don't need a key ignore it.
+    fn set_api_key(&self, _key: Option<&str>) {}
 }

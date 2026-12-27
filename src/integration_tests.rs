@@ -202,7 +202,7 @@ fn stores_behave_the_same() {
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 18] = [
+    let changes: [(bool, Change); 22] = [
         (true, Box::new(|store| store.add_tag(&tag("2")))),
         (true, Box::new(|store| store.add_tag(&tag("1")))),
         (true, Box::new(move |store| store.add_item(&a))),
@@ -258,6 +258,10 @@ fn stores_behave_the_same() {
             false,
             Box::new(|store| store.set_status("/unknown", Status::Disabled)),
         ),
+        (true, Box::new(|store| store.set_api_key(Some("first")))),
+        (true, Box::new(|store| store.set_api_key(Some("second")))),
+        (true, Box::new(|store| store.set_api_key(None))),
+        (true, Box::new(|store| store.set_api_key(None))),
     ];
 
     let (mut mock, mut sqlite) = (MockStore::empty(), SqliteStore::in_memory());
@@ -269,6 +273,8 @@ fn stores_behave_the_same() {
             sqlite.load().unwrap(),
             "change {index}"
         );
+        let keys = (mock.api_key().unwrap(), sqlite.api_key().unwrap());
+        assert_eq!(keys.0, keys.1, "change {index}");
         for path in ["/a", "/b", "/unknown"] {
             let documents = (mock.documents(path), sqlite.documents(path));
             assert_eq!(documents.0.unwrap(), documents.1.unwrap(), "change {index}");

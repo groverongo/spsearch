@@ -24,6 +24,9 @@ use crate::{
 /// Within the user's data folder.
 const DATABASE_PATH: &str = "indexer/indexer.sqlite3";
 
+/// The row in `settings` with the key for the Gemini API.
+const API_KEY_SETTING: &str = "gemini_api_key";
+
 /// How long to wait while another program is writing to the database. Saving
 /// blocks the window, so this is much shorter than the default of 5 seconds.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -37,8 +40,8 @@ const JOURNAL_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 /// are refused if one of those has changed since.
 static MIGRATOR: Migrator = sqlx::migrate!();
 
-/// Keeps items, as directories, their documents with chunks, and tags in an
-/// SQLite database.
+/// Keeps items, as directories, their documents with chunks, tags, and settings
+/// in an SQLite database.
 ///
 /// Waits for each query, as [`Store`] isn't async.
 pub struct SqliteStore {
@@ -190,6 +193,73 @@ impl Store for SqliteStore {
     fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
         block_on(delete_document(&mut self.connection, path, name)).map_err(io_error)
     }
+
+    fn api_key(&mut self) -> io::Result<Option<String>> {
+        block_on(load_setting(&mut self.connection, API_KEY_SETTING))
+            .map_err(|error| describe("read", &self.path, io_error(error)))
+    }
+
+    fn set_api_key(&mut self, key: Option<&str>) -> io::Result<()> {
+        // The key isn't encrypted, so don't save it where others can read it.
+        if key.is_some() {
+            make_private(&self.path)?;
+        }
+        block_on(save_setting(&mut self.connection, API_KEY_SETTING, key)).map_err(io_error)
+    }
+}
+
+/// Lets only the user read the database at `path`. SQLite gives files that it
+/// adds later the same permissions.
+#[cfg(unix)]
+fn make_private(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const ONLY_USER: u32 = 0o600;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        match fs::set_permissions(file, fs::Permissions::from_mode(ONLY_USER)) {
+            // Databases in memory have no files, and the others may not exist.
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The user's data folder is already private on Windows.
+#[cfg(not(unix))]
+fn make_private(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+async fn load_setting(
+    connection: &mut SqliteConnection,
+    name: &str,
+) -> sqlx::Result<Option<String>> {
+    query_scalar("SELECT value FROM settings WHERE name = ?")
+        .bind(name)
+        .fetch_optional(connection)
+        .await
+}
+
+/// Removes the setting if there is no `value`.
+async fn save_setting(
+    connection: &mut SqliteConnection,
+    name: &str,
+    value: Option<&str>,
+) -> sqlx::Result<()> {
+    let change = match value {
+        Some(value) => query(
+            "INSERT INTO settings (name, value) VALUES (?, ?)
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+        )
+        .bind(name)
+        .bind(value),
+        None => query("DELETE FROM settings WHERE name = ?").bind(name),
+    };
+    change.execute(connection).await?;
+    Ok(())
 }
 
 async fn load_items(connection: &mut SqliteConnection) -> sqlx::Result<Vec<ItemRecord>> {
@@ -703,6 +773,47 @@ mod tests {
         let (loaded_items, loaded_tags) = SqliteStore::open(&path).unwrap().load().unwrap();
         assert_eq!(loaded_items, items);
         assert_eq!(loaded_tags, tags);
+    }
+
+    #[test]
+    fn api_keys_survive_reopening() {
+        let directory = tempfile::tempdir().unwrap();
+        for key in [Some("first"), Some("second"), None, None] {
+            let mut store = SqliteStore::open_at(directory.path());
+            store.set_api_key(key).unwrap();
+            drop(store);
+            let saved = SqliteStore::open_at(directory.path()).api_key().unwrap();
+            assert_eq!(saved.as_deref(), key);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_read_databases_with_a_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const FOR_OTHERS: u32 = 0o077;
+        let directory = tempfile::tempdir().unwrap();
+        let assert_private = || {
+            let files: Vec<_> = fs::read_dir(directory.path()).unwrap().collect();
+            // The database and the files with its latest changes.
+            assert_eq!(files.len(), 3);
+            for file in files {
+                let file = file.unwrap();
+                let mode = file.metadata().unwrap().permissions().mode();
+                assert_eq!(mode & FOR_OTHERS, 0, "{:?}", file.path());
+            }
+        };
+        let mut store = SqliteStore::open_at(directory.path());
+        let database = directory.path().join("test.sqlite3");
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o644)).unwrap();
+        store.set_api_key(Some("key")).unwrap();
+        assert_private();
+        drop(store);
+
+        let mut store = SqliteStore::open_at(directory.path());
+        store.add_tag(&tag("a", 0x010203)).unwrap();
+        assert_private();
     }
 
     #[test]

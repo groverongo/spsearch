@@ -193,6 +193,16 @@ fn button_base(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
         .rounded_md()
 }
 
+/// A control of a form with its label above it.
+pub fn field(label: impl Into<SharedString>, control: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_color(rgb(theme::MUTED_TEXT)).child(label.into()))
+        .child(control)
+}
+
 /// Tells the user what went wrong.
 pub fn error_message(error: SharedString) -> impl IntoElement {
     div().text_sm().text_color(rgb(theme::ERROR)).child(error)
