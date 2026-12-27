@@ -10,6 +10,7 @@ mock = ["jiff/serde"]
 
 [dependencies]
 dirs = "6"
+dotenvy = "0.15.7"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland"] }
 jiff = "0.2.46"

@@ -2560,6 +2560,7 @@ name = "indexer"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "dotenvy",
  "gpui",
  "gpui_platform",
  "jiff",

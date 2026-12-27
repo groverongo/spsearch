@@ -8,7 +8,7 @@ A desktop app in Rust built directly on [GPUI](https://gpui.rs) 0.3 (`gpui` + `g
 
 ```sh
 cargo mock                     # starts with the items and tags in mock/*.json; nothing is saved
-cargo run                      # runs with the SQLite database in the user's data folder; embedding needs GEMINI_API_KEY
+cargo run                      # runs with the SQLite database in the user's data folder; embedding needs GEMINI_API_KEY, such as in .env
 cargo migrate up               # applies all missing migrations without opening the app
 cargo migrate down             # undoes the last migration; undoing the first deletes all data
 cargo clippy
@@ -52,6 +52,7 @@ The code follows hexagonal architecture (ports and adapters). Dependencies only 
 - `Embedder` (`src/application/ports.rs`) has one provider per approach: `Gemini` (`src/adapters/gemini.rs`), and `MockEmbedder` for tests and the `mock` feature, which must never go online. `choose_embedder()` in `src/main.rs` picks one. `approach()` is saved with each chunk and must change with anything that makes embeddings impossible to compare. A registered document counts as done whatever its approach, so switching doesn't embed it again yet.
 - `Gemini` sends one request per chunk within a batch, as it merges the parts of a single request into one embedding. This model has no `task_type`; what the text is for goes in its prefix, and searches will need `task: search result | query: …`.
 - The database has no copy of a chunk's text, only its byte range in the text that `DocumentSource::read_document` returns. That isn't always the range in the file, as invalid UTF-8 is replaced. Before using a range, compare the hash with the one in `documents`: if it differs, the range may be wrong or not even at a character boundary.
+- `Gemini::from_environment` only takes the key from `.env`, and doesn't add anything to the environment, as changing that isn't safe once there are other threads. When adding a variable, add it to `.env.template` too.
 - Scans only compare names, not hashes, so editing a registered document doesn't update its chunks yet.
 - `Manage` scans in the background. `ScanQueue` (`src/application/scan_queue.rs`) decides what comes next: up to `MAX_SCANS` at a time, starting with the rows in view. Any item without a `Catalog::check` is scanned automatically, so every scan has to leave one, even if it or the store fails. Scans start from `Catalog::scan_job`, which passes on the last known mount point.
 - The rows are in a GPUI `list`, which only draws those in view and doesn't stretch them, so rows need `w_full`. `Manage::update_shown` tells it which rows changed. Tab only reaches drawn rows, so `Manage::follow_focus` scrolls the rows next to the focused one into view; it needs each row's focus handle.

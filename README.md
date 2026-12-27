@@ -49,7 +49,13 @@ cargo run     # uses your own database, which starts empty
 cargo mock    # uses sample data; nothing is saved or sent
 ```
 
-To process directories with `cargo run`, set `GEMINI_API_KEY` to a [Gemini API key](https://aistudio.google.com/apikey) first. The app reads it when it starts. If you open the app from a desktop launcher, the variable has to be set for your whole session, not only in a terminal.
+To process directories with `cargo run`, you need a [Gemini API key](https://aistudio.google.com/apikey). Copy the template and enter your key in `.env`, which Git ignores:
+
+```sh
+cp .env.template .env
+```
+
+The app reads `.env` when it starts, from the folder it's started in or the closest one above it that has one. You can also set `GEMINI_API_KEY` in the environment instead, which takes precedence. If you open the app from a desktop launcher, that's the way to do it, for your whole session.
 
 ## Where data is kept
 
@@ -105,7 +111,7 @@ cargo clippy --features mock
 cargo test
 ```
 
-To check that Gemini still works as expected, set `GEMINI_API_KEY` and run `cargo test live -- --ignored`. This sends two short sentences to it.
+To check that Gemini still works as expected, set up your key and run `cargo test live -- --ignored`. This sends two short sentences to it.
 
 | Path | Contents |
 |---|---|

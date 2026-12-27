@@ -5,7 +5,7 @@ use ureq::{Agent, http::StatusCode};
 
 use crate::application::ports::Embedder;
 
-/// The environment variable with the key for the Gemini API.
+/// The variable with the key for the Gemini API, in the environment or `.env`.
 const KEY_VARIABLE: &str = "GEMINI_API_KEY";
 const ENDPOINT: &str =
     "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:batchEmbedContents";
@@ -78,11 +78,18 @@ struct ErrorDetails {
 }
 
 impl Gemini {
-    /// Uses the key in the environment. Without one, only embedding fails.
+    /// Uses the key in the environment, or else the one in `.env`, which can be
+    /// in the current folder or any above it. Without a key, only embedding
+    /// fails.
     pub fn from_environment() -> Self {
-        let key = env::var(KEY_VARIABLE).ok();
-        let key = key.map(|key| key.trim().to_owned());
-        Self::new(key.filter(|key| !key.is_empty()), ENDPOINT, RETRY_DELAY)
+        let file = dotenvy::dotenv_iter().into_iter().flatten();
+        // What follows a mistake in the file is ignored.
+        let file = file.map_while(Result::ok);
+        Self::new(
+            find_key(env::var(KEY_VARIABLE).ok(), file),
+            ENDPOINT,
+            RETRY_DELAY,
+        )
     }
 
     fn new(key: Option<String>, endpoint: &str, retry_delay: Duration) -> Self {
@@ -140,6 +147,20 @@ impl Gemini {
     }
 }
 
+/// Prefers the key in the environment to the one in the variables of a `file`.
+/// Blank ones don't count, as `.env.template` has one.
+fn find_key(
+    environment: Option<String>,
+    file: impl IntoIterator<Item = (String, String)>,
+) -> Option<String> {
+    let in_file = file.into_iter().filter(|(name, _)| name == KEY_VARIABLE);
+    environment
+        .into_iter()
+        .chain(in_file.map(|(_, key)| key))
+        .map(|key| key.trim().to_owned())
+        .find(|key| !key.is_empty())
+}
+
 /// Whether the same request may work later.
 fn is_temporary(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
@@ -153,7 +174,7 @@ impl Embedder for Gemini {
     fn embed(&self, title: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
         let Some(key) = &self.key else {
             return Err(io::Error::other(format!(
-                "Set {KEY_VARIABLE} to your Gemini API key and restart the app"
+                "Set {KEY_VARIABLE} to your Gemini API key, such as in .env, and restart the app"
             )));
         };
         let mut embeddings = Vec::with_capacity(texts.len());
@@ -307,6 +328,21 @@ mod tests {
     }
 
     #[test]
+    fn keys_in_the_environment_are_preferred_to_the_file() {
+        let find = |environment: Option<&str>, file: &str| {
+            let file = dotenvy::from_read_iter(file.as_bytes()).map(Result::unwrap);
+            find_key(environment.map(String::from), file)
+        };
+        let file = "# Comment\nOTHER=x\nGEMINI_API_KEY=\"file\"\n";
+        assert_eq!(find(None, file).as_deref(), Some("file"));
+        assert_eq!(find(Some(" \n"), file).as_deref(), Some("file"));
+        assert_eq!(find(Some("set\n"), file).as_deref(), Some("set"));
+        let template = include_str!("../../.env.template");
+        assert!(template.contains(KEY_VARIABLE));
+        assert_eq!(find(None, template), None);
+    }
+
+    #[test]
     fn nothing_is_sent_without_a_key_or_text() {
         // Nothing listens there, so sending anything would fail differently.
         let gemini = |key| Gemini::new(key, "http://127.0.0.1:1", Duration::ZERO);
@@ -317,7 +353,7 @@ mod tests {
         assert!(error.to_string().contains("Couldn't reach Gemini"));
     }
 
-    /// Goes online with the key in the environment, to check that Gemini still
+    /// Goes online with the key in the environment or `.env`, to check that Gemini still
     /// works as expected: `cargo test live -- --ignored`.
     #[test]
     #[ignore = "needs a key and sends text to Gemini"]
