@@ -23,6 +23,8 @@ const DIMENSIONS: usize = 768;
 /// How many texts to send at once. Gemini doesn't document its limit.
 const BATCH_SIZE: usize = 100;
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// Takes the place of the key in messages from Gemini.
+const HIDDEN_KEY: &str = "[hidden]";
 /// How long to wait before trying again when Gemini is busy, which doubles each
 /// time. Altogether that's just over a minute, as limits apply per minute.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -156,6 +158,8 @@ impl Gemini {
         if !status.is_success() {
             let reason = body.read_json::<ErrorResponse>();
             let reason = reason.map_or(status.to_string(), |response| response.error.message);
+            // Some messages say which key was refused.
+            let reason = reason.replace(key, HIDDEN_KEY);
             let reason = reason.trim_end_matches('.');
             return Err(io::Error::other(format!("Gemini refused it: {reason}")));
         }
@@ -378,6 +382,22 @@ mod tests {
         for (request, key) in requests.iter().zip(["saved", "newer", KEY]) {
             let header = format!("x-goog-api-key: {key}\r\n");
             assert!(request.head.contains(&header), "{}", request.head);
+        }
+    }
+
+    #[test]
+    fn errors_do_not_show_the_key() {
+        for saved in [None, Some("saved")] {
+            let key = saved.unwrap_or(KEY);
+            let message = format!("Consumer 'api_key:{key}' has been suspended.");
+            let (gemini, server) = serve(vec![failure(403, &message)]);
+            gemini.set_api_key(saved);
+            let error = gemini.embed("a", &texts(1)).unwrap_err().to_string();
+            server.join().unwrap();
+            assert_eq!(
+                error,
+                "Gemini refused it: Consumer 'api_key:[hidden]' has been suspended"
+            );
         }
     }
 

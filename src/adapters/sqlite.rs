@@ -532,7 +532,9 @@ async fn connect(path: &Path) -> io::Result<SqliteConnection> {
     }
     let options = SqliteConnectOptions::new()
         .filename(path)
-        .create_if_missing(true);
+        .create_if_missing(true)
+        // Otherwise a removed API key could still be read in the file.
+        .pragma("secure_delete", "ON");
     SqliteConnection::connect_with(&options)
         .await
         .map_err(io_error)
@@ -784,6 +786,39 @@ mod tests {
             drop(store);
             let saved = SqliteStore::open_at(directory.path()).api_key().unwrap();
             assert_eq!(saved.as_deref(), key);
+        }
+    }
+
+    #[test]
+    fn removed_api_keys_are_erased() {
+        const KEY: &str = "a-key-that-is-not-anywhere-else";
+        let removals: [fn(&mut SqliteStore); 2] = [
+            |store| store.set_api_key(None).unwrap(),
+            // As when undoing the migration.
+            |store| execute(&mut store.connection, "DROP TABLE settings").unwrap(),
+        ];
+        for remove in removals {
+            let directory = tempfile::tempdir().unwrap();
+            let has_key = || {
+                fs::read_dir(directory.path()).unwrap().any(|file| {
+                    let contents = fs::read(file.unwrap().path()).unwrap();
+                    contents
+                        .windows(KEY.len())
+                        .any(|part| part == KEY.as_bytes())
+                })
+            };
+            // Closing moves the latest changes to the database itself.
+            let close = |store: SqliteStore| block_on(store.connection.close()).unwrap();
+
+            let mut store = SqliteStore::open_at(directory.path());
+            store.set_api_key(Some(KEY)).unwrap();
+            close(store);
+            assert!(has_key());
+
+            let mut store = SqliteStore::open_at(directory.path());
+            remove(&mut store);
+            close(store);
+            assert!(!has_key());
         }
     }
 
