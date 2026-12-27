@@ -1,9 +1,8 @@
 use std::collections::BTreeSet;
 
-use gpui::SharedString;
 use jiff::{SignedDuration, Timestamp, civil::DateTime, tz::TimeZone};
 
-use crate::store::{ItemRecord, Status};
+use super::{ItemRecord, Status};
 
 const ONE_MINUTE: SignedDuration = SignedDuration::from_mins(1);
 
@@ -13,7 +12,7 @@ const ONE_MINUTE: SignedDuration = SignedDuration::from_mins(1);
 pub struct ItemFilter {
     pub status: StatusFilter,
     /// Items must have at least one of these, unless it's empty.
-    pub tags: BTreeSet<SharedString>,
+    pub tags: BTreeSet<String>,
     pub created: Option<CreatedRange>,
 }
 
@@ -76,7 +75,7 @@ impl ItemFilter {
         };
     }
 
-    pub fn toggle_tag(&mut self, tag: SharedString) {
+    pub fn toggle_tag(&mut self, tag: String) {
         if !self.tags.remove(&tag) {
             self.tags.insert(tag);
         }
@@ -122,7 +121,7 @@ mod tests {
         ItemRecord {
             title: "Title".into(),
             path: "/path".into(),
-            tags: tags.iter().map(|tag| SharedString::from(*tag)).collect(),
+            tags: tags.iter().map(|tag| String::from(*tag)).collect(),
             created_at: created_at.parse().unwrap(),
             status,
             document_count: 0,

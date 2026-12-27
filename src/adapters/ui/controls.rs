@@ -9,7 +9,7 @@ use gpui::{
     deferred, div, percentage, prelude::FluentBuilder, px, rgb, svg,
 };
 
-use crate::theme;
+use super::theme;
 
 /// All controls share one index, so Tab follows their visual order.
 pub const TAB_INDEX: isize = 0;

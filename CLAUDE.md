@@ -16,36 +16,51 @@ cargo fmt
 cargo test <name>              # single test, by name substring
 ```
 
-`cargo mock` and `cargo run` open a window, so they need a display. To leave the user's own database alone, set `XDG_DATA_HOME` to another folder. Tests cover plain logic only. GPUI's test helpers (`#[gpui::test]`, `TestAppContext`) need `gpui` as a dev-dependency with the `test-support` feature, which isn't set up.
+`cargo mock` and `cargo run` open a window, so they need a display. To leave the user's own database alone, set `XDG_DATA_HOME` to another folder. Tests cover plain logic only, not drawing. GPUI's test helpers (`#[gpui::test]`, `TestAppContext`) need `gpui` as a dev-dependency with the `test-support` feature, which isn't set up.
 
 To check rendering without a display, `gpui::HeadlessAppContext::with_platform` can dispatch input events and save screenshots. It needs `test-support` on `gpui`, `gpui_platform` and `gpui_renderer_wgpu`, with `gpui_renderer_wgpu::CosmicTextSystem` as the text system and `gpui_platform::current_headless_renderer` as the renderer.
 
 ## Architecture
 
-- `Shell` (`src/main.rs`) is the root view. It owns the `Entity<Sidebar<Page>>`, observes it, and renders the page given by `sidebar.selected()`. The sidebar is the only place the current page is stored. When the data can't be loaded, `main` opens a window with `StartupError` instead.
-- `Page` (`src/main.rs`) defines each page's label and icon. A new variant must also be added to `Page::ALL`, which the compiler doesn't check.
-- `Sidebar<T>` (`src/sidebar.rs`) is generic over the item id and knows nothing about `Page`. `SidebarTrigger` is a separate component that toggles a sidebar entity, so it can be placed anywhere in the window.
-- `Manage` (`src/manage.rs`) owns the `ItemFilter`, the open filter popover and the form for adding or editing an item. `ItemFilter` (`src/manage/filter.rs`) is meant to become a request: every change goes through `Manage::update_filter`, and `ItemFilter::matches` filters locally until then.
-- `Catalog` (`src/manage/catalog.rs`) is the entity holding all items and tags, shared by `Manage` and `ItemForm`. It validates changes and saves them through the `Store` trait. Paths are unique among all items, including disabled ones, so enabling an item can't cause a duplicate. They must be absolute, and `add_item` saves them without trailing or repeated separators, so a directory can't be added twice with another spelling. They identify items and can't be edited. It also locks items while they're processed. Items and `ItemFilter` refer to tags by name.
-- `src/documents.rs` finds documents on disk and compares them with the registered names. It doesn't know the store or the pages. Failing to read something must never look like a deletion: `ScanError` leaves an item as it is, and documents in unreadable subfolders are kept. A drive can also be unmounted during a scan, so mount points are checked again at the end. Each item remembers its drive's mount point, because an unmounted drive usually leaves an empty folder behind. Mount points are recognized by device number, so bind mounts within one file system aren't.
+The code follows hexagonal architecture (ports and adapters). Dependencies only point inwards, from `adapters` to `application` to `domain`:
+
+| Layer | Contents | May depend on |
+|---|---|---|
+| `src/domain/` | Items, tags, documents, `ItemFilter` and their rules | The standard library and jiff, but no I/O |
+| `src/application/` | `Catalog`, `ScanQueue` and the ports, which are the `Store` and `DocumentSource` traits | `domain` |
+| `src/adapters/` | `ui` drives the app; `sqlite`, `mock` and `disk` implement the ports | Both, and any crate |
+| `src/main.rs` | Chooses the adapters, and handles `migrate` | Everything |
+
+- All layers are in one crate, so the compiler doesn't check this. `inner_layers_do_not_depend_on_outer_ones` in `src/integration_tests.rs` does, by looking for the names in its `OUTSIDE` list; add new crates for I/O or the interface there.
+- Keep types of GPUI, sqlx and serde out of `domain` and `application`: text is `String` and colors are `Color`. Adapters convert them, such as `StatusName` in `sqlite` and `MockItem` in `mock`. GPUI's `SharedString` is only for the interface's own text.
+- Adapters don't use each other. `ui::run` gets a function that loads the `Catalog`, so it doesn't know which store it has.
+- There are no traits for what the UI calls. `Catalog`'s public methods are that boundary.
+- `Catalog`'s own tests use `MockStore` and a fake `DocumentSource`. `stores_behave_the_same` in `src/integration_tests.rs` checks that `MockStore` works like `SqliteStore`, so extend it when `Store` changes.
+
+- `Shell` (`src/adapters/ui.rs`) is the root view. It owns the `Entity<Sidebar<Page>>`, observes it, and renders the page given by `sidebar.selected()`. The sidebar is the only place the current page is stored. When the data can't be loaded, `ui::run` opens a window with `StartupError` instead.
+- `Page` (`src/adapters/ui.rs`) defines each page's label and icon. A new variant must also be added to `Page::ALL`, which the compiler doesn't check.
+- `Sidebar<T>` (`src/adapters/ui/sidebar.rs`) is generic over the item id and knows nothing about `Page`. `SidebarTrigger` is a separate component that toggles a sidebar entity, so it can be placed anywhere in the window.
+- `Manage` (`src/adapters/ui/manage.rs`) owns the `ItemFilter`, the open filter popover and the form for adding or editing an item. `ItemFilter` (`src/domain/filter.rs`) is meant to become a request: every change goes through `Manage::update_filter`, and `ItemFilter::matches` filters locally until then.
+- `Catalog` (`src/application/catalog.rs`) holds all items and tags. `Manage` and `ItemForm` share it as a GPUI entity. It validates changes and saves them through the `Store` trait. Paths are unique among all items, including disabled ones, so enabling an item can't cause a duplicate. They must be absolute, and `create_item` saves them without trailing or repeated separators, so a directory can't be added twice with another spelling. They identify items and can't be edited. It also locks items while they're processed. Items and `ItemFilter` refer to tags by name.
+- `Disk` (`src/adapters/disk.rs`) finds documents on disk, and `Scan::changes` (`src/domain/documents.rs`) compares them with the registered names. Neither knows the store or the pages. Failing to read something must never look like a deletion: `ScanError` leaves an item as it is, and documents in unreadable subfolders are kept. A drive can also be unmounted during a scan, so mount points are checked again at the end. Each item remembers its drive's mount point, because an unmounted drive usually leaves an empty folder behind. Mount points are recognized by device number, so bind mounts within one file system aren't.
 - An item is `Idle` when documents have to be registered or removed, and `Enabled` otherwise. `Catalog::apply_scan` decides that; nothing else should switch between the two, apart from finishing processing.
 - `Catalog::process_next` saves one document at a time. The `documents` table is the only checkpoint: to continue after an interruption, scan again and process what differs. Don't store a position. `Manage::process` calls it in short slices, as saving blocks the window, and never starts without the user.
-- `Manage` scans in the background, up to `MAX_SCANS` at a time, starting with the rows in view. Any item without a `Catalog::check` is scanned automatically, so every scan has to leave one, even if it or the store fails. Scans start from `Catalog::scan_job`, which passes on the last known mount point.
+- `Manage` scans in the background. `ScanQueue` (`src/application/scan_queue.rs`) decides what comes next: up to `MAX_SCANS` at a time, starting with the rows in view. Any item without a `Catalog::check` is scanned automatically, so every scan has to leave one, even if it or the store fails. Scans start from `Catalog::scan_job`, which passes on the last known mount point.
 - The rows are in a GPUI `list`, which only draws those in view and doesn't stretch them, so rows need `w_full`. `Manage::update_shown` tells it which rows changed. Tab only reaches drawn rows, so `Manage::follow_focus` scrolls the rows next to the focused one into view; it needs each row's focus handle.
-- `src/store.rs` defines the `Store` trait and the data it keeps (`ItemRecord`, `Status`, `Tag`). It's meant for every page, so it must not depend on `manage`; how the data is drawn stays with the pages. It has two providers, chosen by `open_store()` in `src/main.rs`: `SqliteStore` (`src/store/sqlite.rs`) by default and `MockStore` (`src/store/mock.rs`), which keeps changes in memory only, with the `mock` feature. `MockStore` is only compiled for tests and that feature, so run clippy with `--features mock` too.
+- The `Store` trait (`src/application/ports.rs`) keeps `ItemRecord`s and `Tag`s from `domain`. It's meant for every page; how the data is drawn stays with the pages. It has two providers, chosen by `open_store()` in `src/main.rs`: `SqliteStore` (`src/adapters/sqlite.rs`) by default and `MockStore` (`src/adapters/mock.rs`), which keeps changes in memory only, with the `mock` feature. `MockStore` is only compiled for tests and that feature, so run clippy with `--features mock` too.
 - `MockStore` finds relative paths in `mock/items.json` within `mock/`, where there are sample documents.
 - In the database, items are `directories`, and `documents` holds the names registered for each. `directory_tags` links them to `tags`, which directories share. `SqliteStore` sets `updated_at` when an item's title, tags or status changes; the app doesn't load it yet.
 - `SqliteStore` uses sqlx, which is async, but waits for each query with `smol::block_on`, as `Store` isn't async. Saving therefore blocks the window. `save_quickly` makes that short with WAL mode and `synchronous = NORMAL`; SQLite doesn't wait for locks when switching to WAL, so it retries.
 - `migrations/` holds the database schema as numbered pairs of SQL files, `.up.sql` and `.down.sql`. `sqlx::migrate!` embeds them, and they're applied when the database opens. Never edit a committed migration, not even its comments: sqlx compares checksums and refuses databases that ran it before. Add a new pair instead; the down file must restore the exact previous schema, which `each_migration_can_be_undone` checks. SQLite can only change a column's constraints by replacing the table; foreign keys are off during migrations to allow that and checked before committing. Test such a migration on a database with data.
-- `migrate` in `src/store/sqlite.rs` runs all migrations in one transaction, because sqlx doesn't lock SQLite databases, so `-- no-transaction` migrations don't work. `adopt` converts databases from before the app used sqlx.
-- `src/text_input.rs` is adapted from GPUI's `input` example, since GPUI has no text field. It leaves Enter (`Confirm`) for a parent to handle.
+- `migrate` in `src/adapters/sqlite.rs` runs all migrations in one transaction, because sqlx doesn't lock SQLite databases, so `-- no-transaction` migrations don't work. `adopt` converts databases from before the app used sqlx.
+- `src/adapters/ui/text_input.rs` is adapted from GPUI's `input` example, since GPUI has no text field. It leaves Enter (`Confirm`) for a parent to handle.
 - `DateRangePicker` works in local time and emits `RangeChanged`; the filter stores UTC timestamps with an exclusive end. A new picker is created from the filter each time the popover opens.
-- `src/controls.rs` holds shared buttons and `popover`, whose backdrop swallows the outside click so that clicking the trigger closes the popover instead of reopening it.
+- `src/adapters/ui/controls.rs` holds shared buttons and `popover`, whose backdrop swallows the outside click so that clicking the trigger closes the popover instead of reopening it.
 
 ## Conventions
 
-- No magic numbers. Colors go in `src/theme.rs`; sizes are named constants, and sizes that depend on others are computed from them (see the top of `src/sidebar.rs`). GPUI's named styles such as `text_sm` and `flex_1` are fine.
-- In `src/sidebar.rs`, use `px` for spacing rather than rem-based helpers like `p_2`: the collapsed width is derived from the padding and must fit exactly one icon.
+- No magic numbers. Colors go in `src/adapters/ui/theme.rs`; sizes are named constants, and sizes that depend on others are computed from them (see the top of `src/adapters/ui/sidebar.rs`). GPUI's named styles such as `text_sm` and `flex_1` are fine.
+- In `src/adapters/ui/sidebar.rs`, use `px` for spacing rather than rem-based helpers like `p_2`: the collapsed width is derived from the padding and must fit exactly one icon.
 - Icons are unmodified [Lucide](https://lucide.dev) 1.96.0 SVGs in `assets/icons/`, under their Lucide names. Get new ones from the same release tag of `lucide-icons/lucide`. They're embedded with `include_bytes!` and drawn with `svg().data(..)`, so no GPUI `AssetSource` is registered.
 
 ## GPUI reference

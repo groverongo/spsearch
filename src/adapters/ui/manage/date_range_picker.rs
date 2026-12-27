@@ -8,10 +8,12 @@ use jiff::{
     tz::TimeZone,
 };
 
-use super::filter::CreatedRange;
 use crate::{
-    controls::{action_button, icon_button},
-    theme,
+    adapters::ui::{
+        controls::{action_button, icon_button},
+        theme,
+    },
+    domain::CreatedRange,
 };
 
 const DAYS_PER_WEEK: usize = 7;
@@ -26,8 +28,8 @@ const LAST_MINUTE: i8 = 59;
 /// can run to the end of an hour.
 const MINUTE_STOPS: [i8; 5] = [0, 15, 30, 45, LAST_MINUTE];
 
-const PREVIOUS_ICON: &[u8] = include_bytes!("../../assets/icons/chevron-left.svg");
-const NEXT_ICON: &[u8] = include_bytes!("../../assets/icons/chevron-right.svg");
+const PREVIOUS_ICON: &[u8] = include_bytes!("../../../../assets/icons/chevron-left.svg");
+const NEXT_ICON: &[u8] = include_bytes!("../../../../assets/icons/chevron-right.svg");
 
 /// Emitted by [`DateRangePicker`] whenever the picked range changes.
 pub struct RangeChanged(pub Option<CreatedRange>);

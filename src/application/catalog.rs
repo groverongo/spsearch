@@ -3,15 +3,14 @@ use std::{
     io,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
-use gpui::{Rgba, SharedString, rgb};
+use jiff::Timestamp;
 
-use super::item::MAX_TAGS;
-use crate::{
-    documents::{self, Scan, ScanError},
-    store::{ItemRecord, Status, Store, Tag},
-    theme,
+use super::ports::{DocumentSource, Store};
+use crate::domain::{
+    Color, ItemRecord, Scan, ScanError, Status, Tag, check_details, simplified_path,
 };
 
 /// All items, and all tags they can have.
@@ -24,12 +23,21 @@ pub struct Catalog {
     tags: Vec<Tag>,
     /// What the last scan of each item found, by path. Disabled items and those
     /// that haven't been scanned yet have none.
-    checks: HashMap<SharedString, Check>,
+    checks: HashMap<String, Check>,
     /// The items being processed, by path, which can't be changed meanwhile.
     /// Only the documents already registered are saved, so if the app closes,
     /// the items are idle again and the next scan finds what is left to do.
-    processing: HashMap<SharedString, Processing>,
+    processing: HashMap<String, Processing>,
     store: Box<dyn Store>,
+    source: Arc<dyn DocumentSource>,
+}
+
+/// What is needed to add an item.
+pub struct NewItem {
+    pub title: String,
+    pub path: String,
+    pub tags: Vec<String>,
+    pub created_at: Timestamp,
 }
 
 pub type Check = Result<Pending, CheckError>;
@@ -41,7 +49,7 @@ pub enum CheckError {
     Scan(ScanError),
     /// The directory was scanned, but the store failed. This is a message for
     /// the user.
-    Store(SharedString),
+    Store(String),
 }
 
 /// How much an item's documents on disk differ from the registered ones.
@@ -63,12 +71,15 @@ struct Processing {
 }
 
 enum Change {
-    Add(SharedString),
-    Remove(SharedString),
+    Add(String),
+    Remove(String),
 }
 
 impl Catalog {
-    pub fn load(mut store: impl Store + 'static) -> io::Result<Self> {
+    pub fn load(
+        mut store: impl Store + 'static,
+        source: impl DocumentSource + 'static,
+    ) -> io::Result<Self> {
         let (items, tags) = store.load()?;
         Ok(Self {
             items: items.into_iter().map(Rc::new).collect(),
@@ -76,6 +87,7 @@ impl Catalog {
             checks: HashMap::new(),
             processing: HashMap::new(),
             store: Box::new(store),
+            source: Arc::new(source),
         })
     }
 
@@ -87,22 +99,40 @@ impl Catalog {
         &self.tags
     }
 
-    /// The color of the tag called `name`, or a neutral one if it's unknown.
-    pub fn tag_color(&self, name: &SharedString) -> Rgba {
-        self.tags
-            .iter()
-            .find(|tag| tag.name == *name)
-            .map_or(rgb(theme::MUTED_TEXT), |tag| tag.color)
+    /// The color of the tag called `name`, if there is one.
+    pub fn tag_color(&self, name: &str) -> Option<Color> {
+        let tag = self.tags.iter().find(|tag| tag.name == name);
+        tag.map(|tag| tag.color)
     }
 
     pub fn item(&self, path: &str) -> Option<&Rc<ItemRecord>> {
         self.items.iter().find(|item| item.path == path)
     }
 
-    /// Adds an item before the others. Its path is saved in its simplest form.
-    pub fn add_item(&mut self, mut item: ItemRecord) -> Result<(), SharedString> {
+    /// Adds an item before the others, if its directory can be read. It starts out
+    /// idle, until it's scanned.
+    pub fn create_item(&mut self, new: NewItem) -> Result<(), String> {
+        let item = ItemRecord {
+            title: new.title,
+            path: new.path,
+            tags: new.tags,
+            created_at: new.created_at,
+            status: Status::Idle,
+            document_count: 0,
+            mount_point: None,
+        };
+        // Paths can't be corrected later, so refuse wrong ones.
         self.check_new_item(&item)?;
-        item.path = simplified(Path::new(item.path.as_str()));
+        self.source
+            .check_directory(Path::new(&item.path), None)
+            .map_err(|error| error.to_string())?;
+        self.add_item(item)
+    }
+
+    /// Adds an item before the others. Its path is saved in its simplest form.
+    fn add_item(&mut self, mut item: ItemRecord) -> Result<(), String> {
+        self.check_new_item(&item)?;
+        item.path = simplified_path(&item.path);
         self.store
             .add_item(&item)
             .map_err(|error| format!("Couldn't save the item: {error}"))?;
@@ -112,19 +142,19 @@ impl Catalog {
 
     /// Checks whether `item` can be added, other than whether its directory
     /// exists.
-    pub fn check_new_item(&self, item: &ItemRecord) -> Result<(), SharedString> {
+    fn check_new_item(&self, item: &ItemRecord) -> Result<(), String> {
         check_details(&item.title, &item.tags)?;
         if item.path.is_empty() {
             return Err("Enter a directory path".into());
         }
-        let path = Path::new(item.path.as_str());
+        let path = Path::new(&item.path);
         if !path.is_absolute() {
             return Err("Enter the full path of the directory".into());
         }
         // Disabled items count too, so enabling one can't cause a duplicate.
         // Comparing them as paths also finds those saved before paths were
         // simplified.
-        let same_path = |other: &&Rc<ItemRecord>| Path::new(other.path.as_str()) == path;
+        let same_path = |other: &&Rc<ItemRecord>| Path::new(&other.path) == path;
         if let Some(other) = self.items.iter().find(same_path) {
             return Err(match other.status {
                 Status::Enabled | Status::Idle => "This directory has already been added",
@@ -154,23 +184,36 @@ impl Catalog {
     }
 
     /// Prepares a scan of the item at `path`, to run on another thread.
-    pub fn scan_job(
+    pub fn scan_job(&self, path: &str) -> impl FnOnce() -> Result<Scan, ScanError> + Send + use<> {
+        self.source_job(path, |source, path, mount_point| {
+            source.scan(path, mount_point)
+        })
+    }
+
+    /// Prepares a check of whether the directory at `path` can be opened, to run
+    /// on another thread.
+    pub fn check_job(&self, path: &str) -> impl FnOnce() -> Result<(), ScanError> + Send + use<> {
+        self.source_job(path, |source, path, mount_point| {
+            source.check_directory(path, mount_point)
+        })
+    }
+
+    /// Passes on where the drive with the item at `path` was last mounted.
+    fn source_job<T>(
         &self,
         path: &str,
-    ) -> impl FnOnce() -> Result<Scan, ScanError> + Send + 'static {
+        run: fn(&dyn DocumentSource, &Path, Option<&str>) -> T,
+    ) -> impl FnOnce() -> T + Send + use<T> {
         let mount_point = self.item(path).and_then(|item| item.mount_point.clone());
         let path = PathBuf::from(path);
-        move || documents::scan(&path, mount_point.as_deref())
+        let source = Arc::clone(&self.source);
+        move || run(source.as_ref(), &path, mount_point.as_deref())
     }
 
     /// Keeps the result of scanning the item at `path`. It's idle if there are
     /// documents to register or remove, and enabled if there are none. If it
     /// couldn't be scanned, or the result couldn't be saved, its status stays.
-    pub fn apply_scan(
-        &mut self,
-        path: &str,
-        scan: Result<Scan, ScanError>,
-    ) -> Result<(), SharedString> {
+    pub fn apply_scan(&mut self, path: &str, scan: Result<Scan, ScanError>) -> Result<(), String> {
         // The item may have been disabled or processed since the scan started.
         if !self.can_be_scanned(path) {
             return Ok(());
@@ -191,9 +234,9 @@ impl Catalog {
     /// Keeps that the store failed while checking the item at `path`, so that its
     /// row doesn't look up to date. Without any check, it would be scanned again
     /// right away.
-    fn fail_check(&mut self, path: &str, message: SharedString) -> SharedString {
+    fn fail_check(&mut self, path: &str, message: String) -> String {
         let error = CheckError::Store(message.clone());
-        self.checks.insert(path.to_owned().into(), Err(error));
+        self.checks.insert(path.to_owned(), Err(error));
         message
     }
 
@@ -203,7 +246,7 @@ impl Catalog {
         &mut self,
         path: &str,
         scan: Result<Scan, ScanError>,
-    ) -> Result<Result<Processing, ScanError>, SharedString> {
+    ) -> Result<Result<Processing, ScanError>, String> {
         let item = find_item(&mut self.items, path)?;
         let scan = match scan {
             Ok(scan) => scan,
@@ -215,7 +258,7 @@ impl Catalog {
         };
         let title = item.title.clone();
         let couldnt_check =
-            |error: io::Error| format!("Couldn't check the documents of {title}: {error}").into();
+            |error: io::Error| format!("Couldn't check the documents of {title}: {error}");
         let registered = match self.store.documents(path) {
             Ok(registered) => registered,
             Err(error) => return Err(self.fail_check(path, couldnt_check(error))),
@@ -252,7 +295,7 @@ impl Catalog {
 
     /// Locks the idle item at `path` until it's processed. Next, scan it and
     /// call [`Self::plan_processing`].
-    pub fn start_processing(&mut self, path: &str) -> Result<(), SharedString> {
+    pub fn start_processing(&mut self, path: &str) -> Result<(), String> {
         self.check_unlocked(path)?;
         let item = find_item(&mut self.items, path)?;
         if item.status != Status::Idle {
@@ -269,14 +312,14 @@ impl Catalog {
         &mut self,
         path: &str,
         scan: Result<Scan, ScanError>,
-    ) -> Result<(), SharedString> {
+    ) -> Result<(), String> {
         let planned = self.compare(path, scan).and_then(|compared| {
             let title = &find_item(&mut self.items, path)?.title;
-            compared.map_err(|error| format!("Couldn't process {title}: {error}").into())
+            compared.map_err(|error| format!("Couldn't process {title}: {error}"))
         });
         match planned {
             Ok(processing) => {
-                self.processing.insert(path.to_owned().into(), processing);
+                self.processing.insert(path.to_owned(), processing);
                 Ok(())
             }
             Err(error) => {
@@ -292,7 +335,7 @@ impl Catalog {
     ///
     /// After an error, the item is unlocked and stays idle. What was done until
     /// then is kept, so processing it again continues from there.
-    pub fn process_next(&mut self, path: &str) -> Result<bool, SharedString> {
+    pub fn process_next(&mut self, path: &str) -> Result<bool, String> {
         let item = find_item(&mut self.items, path)?;
         let Some(processing) = self.processing.get_mut(path) else {
             return Err("This directory isn't being processed".into());
@@ -315,7 +358,7 @@ impl Catalog {
                 item.title
             );
             self.processing.remove(path);
-            return Err(message.into());
+            return Err(message);
         }
         let count = &mut Rc::make_mut(item).document_count;
         let mut unknown = Pending::default();
@@ -338,7 +381,7 @@ impl Catalog {
         Ok(true)
     }
 
-    fn check_unlocked(&self, path: &str) -> Result<(), SharedString> {
+    fn check_unlocked(&self, path: &str) -> Result<(), String> {
         if self.is_processing(path) {
             return Err("This directory is being processed. Try again once it's done".into());
         }
@@ -350,9 +393,9 @@ impl Catalog {
     pub fn edit_item(
         &mut self,
         path: &str,
-        title: SharedString,
-        tags: Vec<SharedString>,
-    ) -> Result<(), SharedString> {
+        title: String,
+        tags: Vec<String>,
+    ) -> Result<(), String> {
         self.check_unlocked(path)?;
         check_details(&title, &tags)?;
         let item = find_item(&mut self.items, path)?;
@@ -371,13 +414,13 @@ impl Catalog {
 
     /// Disables the item at `path`, which removes its documents, or enables it
     /// again if it's disabled.
-    pub fn toggle_disabled(&mut self, path: &str) -> Result<(), SharedString> {
+    pub fn toggle_disabled(&mut self, path: &str) -> Result<(), String> {
         self.check_unlocked(path)?;
         let status = find_item(&mut self.items, path)?.status.toggled();
         self.set_status(path, status)
     }
 
-    fn set_status(&mut self, path: &str, status: Status) -> Result<(), SharedString> {
+    fn set_status(&mut self, path: &str, status: Status) -> Result<(), String> {
         let item = find_item(&mut self.items, path)?;
         self.store
             .set_status(path, status)
@@ -392,7 +435,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn add_tag(&mut self, tag: Tag) -> Result<(), SharedString> {
+    pub fn add_tag(&mut self, tag: Tag) -> Result<(), String> {
         if tag.name.is_empty() {
             return Err("Enter a name".into());
         }
@@ -409,29 +452,10 @@ impl Catalog {
     }
 }
 
-/// Checks what can be edited about an item.
-fn check_details(title: &str, tags: &[SharedString]) -> Result<(), SharedString> {
-    if title.is_empty() {
-        return Err("Enter a title".into());
-    }
-    if tags.len() > MAX_TAGS {
-        return Err(format!("Choose up to {MAX_TAGS} tags").into());
-    }
-    Ok(())
-}
-
-/// Leaves out repeated and trailing separators and `.`, so that a directory is
-/// always written the same way. Links and `..` stay, as resolving them would
-/// need the directory to exist.
-fn simplified(path: &Path) -> SharedString {
-    let path: PathBuf = path.components().collect();
-    path.to_string_lossy().into_owned().into()
-}
-
 fn find_item<'a>(
     items: &'a mut [Rc<ItemRecord>],
     path: &str,
-) -> Result<&'a mut Rc<ItemRecord>, SharedString> {
+) -> Result<&'a mut Rc<ItemRecord>, String> {
     items
         .iter_mut()
         .find(|item| item.path == path)
@@ -443,7 +467,29 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::store::SqliteStore;
+    use crate::{adapters::mock::MockStore, domain::MAX_TAGS};
+
+    /// Finds no documents, but fails if there is an error.
+    struct FakeSource(Option<ScanError>);
+
+    impl DocumentSource for FakeSource {
+        fn check_directory(&self, _: &Path, _: Option<&str>) -> Result<(), ScanError> {
+            self.0.clone().map_or(Ok(()), Err)
+        }
+
+        fn scan(&self, directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError> {
+            self.check_directory(directory, mount_point)?;
+            Ok(Scan::default())
+        }
+    }
+
+    fn catalog_from(store: impl Store + 'static) -> Catalog {
+        Catalog::load(store, FakeSource(None)).unwrap()
+    }
+
+    fn empty_catalog() -> Catalog {
+        catalog_from(MockStore::empty())
+    }
 
     fn item(title: &'static str, path: &'static str) -> ItemRecord {
         ItemRecord {
@@ -471,11 +517,7 @@ mod tests {
         })
     }
 
-    fn process(
-        catalog: &mut Catalog,
-        path: &str,
-        names: &[&'static str],
-    ) -> Result<(), SharedString> {
+    fn process(catalog: &mut Catalog, path: &str, names: &[&'static str]) -> Result<(), String> {
         catalog.start_processing(path)?;
         catalog.plan_processing(path, scan(names))?;
         while catalog.process_next(path)? {}
@@ -486,7 +528,7 @@ mod tests {
         Tag {
             name: name.into(),
             description: "".into(),
-            color: rgb(theme::TAG_COLORS[0]),
+            color: Color::from_rgb(0xf38ba8),
         }
     }
 
@@ -500,7 +542,7 @@ mod tests {
 
     #[test]
     fn changes_are_saved_as_shown() {
-        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let mut catalog = empty_catalog();
         catalog.add_tag(tag("a")).unwrap();
         catalog.add_item(item("A", "/a/")).unwrap();
         assert_saved(&mut catalog);
@@ -523,7 +565,7 @@ mod tests {
 
     #[test]
     fn scans_decide_between_idle_and_enabled() {
-        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let mut catalog = empty_catalog();
         catalog.add_item(idle_item("A", "/a")).unwrap();
         let mut scanned = |names: &[&'static str]| {
             catalog.apply_scan("/a", scan(names)).unwrap();
@@ -546,38 +588,8 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_processing_continues_where_it_stopped() {
-        const NAMES: [&str; 3] = ["1", "2", "3"];
-        let directory = tempfile::tempdir().unwrap();
-        let open = || Catalog::load(SqliteStore::open_at(directory.path())).unwrap();
-
-        let mut catalog = open();
-        catalog.add_item(idle_item("A", "/a")).unwrap();
-        catalog.start_processing("/a").unwrap();
-        catalog.plan_processing("/a", scan(&NAMES)).unwrap();
-        assert!(catalog.process_next("/a").unwrap());
-        assert!(catalog.process_next("/a").unwrap());
-        let left = |catalog: &Catalog| catalog.check("/a").unwrap().clone().unwrap().new;
-        assert_eq!(left(&catalog), 1);
-        // As if the app had quit.
-        drop(catalog);
-
-        let mut catalog = open();
-        assert!(!catalog.is_processing("/a"));
-        assert_eq!(catalog.items()[0].status, Status::Idle);
-        assert_eq!(catalog.items()[0].document_count, 2);
-        catalog.start_processing("/a").unwrap();
-        catalog.plan_processing("/a", scan(&NAMES)).unwrap();
-        assert_eq!(left(&catalog), 1);
-        while catalog.process_next("/a").unwrap() {}
-        assert_eq!(catalog.items()[0].document_count, 3);
-        assert_eq!(catalog.items()[0].status, Status::Enabled);
-        assert_saved(&mut catalog);
-    }
-
-    #[test]
     fn unmounted_drives_change_nothing_until_they_are_back() {
-        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let mut catalog = empty_catalog();
         let mounted = |names| Scan {
             mount_point: Some("/mnt".into()),
             ..scan(names).unwrap()
@@ -612,32 +624,9 @@ mod tests {
         assert_saved(&mut catalog);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn scans_know_where_the_drive_was_mounted() {
-        // Nothing is mounted here, so it's what an unmounted drive leaves behind.
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().to_str().unwrap();
-        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
-        let added = ItemRecord {
-            path: path.to_owned().into(),
-            ..idle_item("A", "")
-        };
-        catalog.add_item(added).unwrap();
-        assert!(catalog.scan_job(path)().is_ok());
-
-        let mounted = Scan {
-            mount_point: Some(path.to_owned().into()),
-            ..Scan::default()
-        };
-        catalog.apply_scan(path, Ok(mounted)).unwrap();
-        let not_mounted = ScanError::NotMounted(path.to_owned().into());
-        assert_eq!(catalog.scan_job(path)(), Err(not_mounted));
-    }
-
     #[test]
     fn late_scans_are_ignored() {
-        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let mut catalog = empty_catalog();
         catalog.add_item(idle_item("A", "/a")).unwrap();
         catalog.start_processing("/a").unwrap();
         catalog.apply_scan("/a", scan(&[])).unwrap();
@@ -656,14 +645,14 @@ mod tests {
     fn directories_cannot_be_added_again_with_another_spelling() {
         const SPELLINGS: [&str; 4] = ["/a/b", "/a/b/", "//a//b", "/a/./b"];
         for saved in SPELLINGS {
-            let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+            let mut catalog = empty_catalog();
             catalog.add_item(item("A", saved)).unwrap();
             assert_eq!(catalog.items()[0].path, "/a/b");
 
             // Older versions of the app saved paths as they were entered.
-            let mut store = SqliteStore::in_memory();
+            let mut store = MockStore::empty();
             store.add_item(&item("A", saved)).unwrap();
-            let mut older = Catalog::load(store).unwrap();
+            let mut older = catalog_from(store);
             for added in SPELLINGS {
                 assert!(catalog.add_item(item("B", added)).is_err(), "{added}");
                 assert!(older.add_item(item("B", added)).is_err(), "{added}");
@@ -672,8 +661,30 @@ mod tests {
     }
 
     #[test]
+    fn created_items_are_idle_and_need_a_readable_directory() {
+        let new = |path: &str| NewItem {
+            title: "A".into(),
+            path: path.into(),
+            tags: Vec::new(),
+            created_at: item("", "").created_at,
+        };
+        let mut catalog = empty_catalog();
+        catalog.create_item(new("/a/")).unwrap();
+        assert_eq!(*catalog.items()[0], idle_item("A", "/a"));
+        assert_saved(&mut catalog);
+
+        let source = FakeSource(Some(ScanError::NotFound));
+        let mut catalog = Catalog::load(MockStore::empty(), source).unwrap();
+        let mut error = |path| catalog.create_item(new(path)).unwrap_err();
+        assert_eq!(error("/a"), "Folder not found");
+        // Other mistakes are reported first.
+        assert_eq!(error("a"), "Enter the full path of the directory");
+        assert!(catalog.items().is_empty());
+    }
+
+    #[test]
     fn relative_paths_are_rejected() {
-        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let mut catalog = empty_catalog();
         for path in ["a", "./a", "../a", "~/a"] {
             assert!(catalog.add_item(item("A", path)).is_err(), "{path}");
         }
@@ -682,7 +693,7 @@ mod tests {
 
     #[test]
     fn new_items_come_first_and_need_a_title_and_unique_path() {
-        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let mut catalog = empty_catalog();
         catalog.add_item(item("A", "/a")).unwrap();
         catalog.add_item(item("B", "/b")).unwrap();
         assert!(catalog.add_item(item("", "/c")).is_err());
@@ -695,7 +706,7 @@ mod tests {
 
     #[test]
     fn edits_keep_everything_but_the_title_and_tags() {
-        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let mut catalog = empty_catalog();
         catalog.add_tag(tag("a")).unwrap();
         catalog.add_item(item("A", "/a")).unwrap();
         catalog.add_item(item("B", "/b")).unwrap();
@@ -721,7 +732,7 @@ mod tests {
 
     #[test]
     fn disabled_items_are_enabled_again_as_idle() {
-        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let mut catalog = empty_catalog();
         catalog.add_item(item("A", "/a")).unwrap();
         catalog.add_item(item("B", "/b")).unwrap();
         let mut toggle = |path| {
@@ -736,7 +747,7 @@ mod tests {
 
     #[test]
     fn processing_locks_idle_items_and_enables_them() {
-        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let mut catalog = empty_catalog();
         let idle = idle_item("A", "/a");
         catalog.add_item(idle.clone()).unwrap();
         catalog.add_item(item("B", "/b")).unwrap();
@@ -761,7 +772,7 @@ mod tests {
 
     #[test]
     fn disabled_items_cannot_be_added_again() {
-        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let mut catalog = empty_catalog();
         catalog.add_item(item("A", "/a")).unwrap();
         catalog.toggle_disabled("/a").unwrap();
         let error = catalog.add_item(item("B", "/a")).unwrap_err();
@@ -771,7 +782,7 @@ mod tests {
 
     #[test]
     fn tag_names_are_unique_ignoring_case() {
-        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let mut catalog = empty_catalog();
         catalog.add_tag(tag("Rust")).unwrap();
         assert!(catalog.add_tag(tag("rust")).is_err());
         assert!(catalog.add_tag(tag("")).is_err());
@@ -792,7 +803,7 @@ mod tests {
             fn add_tag(&mut self, _: &Tag) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
-            fn edit_item(&mut self, _: &str, _: &str, _: &[SharedString]) -> io::Result<()> {
+            fn edit_item(&mut self, _: &str, _: &str, _: &[String]) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
             fn set_status(&mut self, _: &str, _: Status) -> io::Result<()> {
@@ -801,7 +812,7 @@ mod tests {
             fn set_mount_point(&mut self, _: &str, _: Option<&str>) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
-            fn documents(&mut self, _: &str) -> io::Result<HashSet<SharedString>> {
+            fn documents(&mut self, _: &str) -> io::Result<HashSet<String>> {
                 Ok(HashSet::new())
             }
             fn add_document(&mut self, _: &str, _: &str) -> io::Result<()> {
@@ -812,7 +823,7 @@ mod tests {
             }
         }
 
-        let mut catalog = Catalog::load(BrokenStore).unwrap();
+        let mut catalog = catalog_from(BrokenStore);
         let before = catalog.items().to_vec();
         assert!(catalog.add_item(item("A", "/a")).is_err());
         assert!(catalog.add_tag(tag("a")).is_err());
@@ -859,7 +870,7 @@ mod tests {
             fn add_tag(&mut self, _: &Tag) -> io::Result<()> {
                 Ok(())
             }
-            fn edit_item(&mut self, _: &str, _: &str, _: &[SharedString]) -> io::Result<()> {
+            fn edit_item(&mut self, _: &str, _: &str, _: &[String]) -> io::Result<()> {
                 Ok(())
             }
             fn set_status(&mut self, _: &str, _: Status) -> io::Result<()> {
@@ -868,7 +879,7 @@ mod tests {
             fn set_mount_point(&mut self, _: &str, _: Option<&str>) -> io::Result<()> {
                 self.fail_if(Self::MountPoint)
             }
-            fn documents(&mut self, _: &str) -> io::Result<HashSet<SharedString>> {
+            fn documents(&mut self, _: &str) -> io::Result<HashSet<String>> {
                 self.fail_if(Self::Documents).map(|()| HashSet::new())
             }
             fn add_document(&mut self, _: &str, _: &str) -> io::Result<()> {
@@ -880,7 +891,7 @@ mod tests {
         }
 
         for broken in [Broken::Documents, Broken::MountPoint, Broken::Status] {
-            let mut catalog = Catalog::load(broken).unwrap();
+            let mut catalog = catalog_from(broken);
             let found = Scan {
                 mount_point: Some("/".into()),
                 ..scan(&["1"]).unwrap()

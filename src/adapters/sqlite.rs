@@ -5,7 +5,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{Rgba, SharedString, rgba};
 use jiff::Timestamp;
 use smol::block_on;
 use sqlx::{
@@ -15,7 +14,10 @@ use sqlx::{
     sqlite::SqliteConnectOptions,
 };
 
-use super::{ItemRecord, Status, Store, Tag};
+use crate::{
+    application::ports::Store,
+    domain::{Color, ItemRecord, Status, Tag},
+};
 
 /// Within the user's data folder.
 const DATABASE_PATH: &str = "indexer/indexer.sqlite3";
@@ -48,6 +50,35 @@ pub enum Direction {
     Up,
     /// Undoes the last one.
     Down,
+}
+
+/// How a [`Status`] is written in the database.
+#[derive(sqlx::Type)]
+#[sqlx(rename_all = "lowercase")]
+enum StatusName {
+    Enabled,
+    Idle,
+    Disabled,
+}
+
+impl From<Status> for StatusName {
+    fn from(status: Status) -> Self {
+        match status {
+            Status::Enabled => Self::Enabled,
+            Status::Idle => Self::Idle,
+            Status::Disabled => Self::Disabled,
+        }
+    }
+}
+
+impl From<StatusName> for Status {
+    fn from(name: StatusName) -> Self {
+        match name {
+            StatusName::Enabled => Self::Enabled,
+            StatusName::Idle => Self::Idle,
+            StatusName::Disabled => Self::Disabled,
+        }
+    }
 }
 
 impl SqliteStore {
@@ -100,7 +131,7 @@ impl Store for SqliteStore {
         block_on(insert_tag(&mut self.connection, tag)).map_err(io_error)
     }
 
-    fn edit_item(&mut self, path: &str, title: &str, tags: &[SharedString]) -> io::Result<()> {
+    fn edit_item(&mut self, path: &str, title: &str, tags: &[String]) -> io::Result<()> {
         block_on(update_item(&mut self.connection, path, title, tags)).map_err(io_error)
     }
 
@@ -112,7 +143,7 @@ impl Store for SqliteStore {
         block_on(update_mount_point(&mut self.connection, path, mount_point)).map_err(io_error)
     }
 
-    fn documents(&mut self, path: &str) -> io::Result<HashSet<SharedString>> {
+    fn documents(&mut self, path: &str) -> io::Result<HashSet<String>> {
         block_on(load_documents(&mut self.connection, path)).map_err(io_error)
     }
 
@@ -126,7 +157,7 @@ impl Store for SqliteStore {
 }
 
 async fn load_items(connection: &mut SqliteConnection) -> sqlx::Result<Vec<ItemRecord>> {
-    let mut tags: HashMap<i64, Vec<SharedString>> = HashMap::new();
+    let mut tags: HashMap<i64, Vec<String>> = HashMap::new();
     let links: Vec<(i64, String)> = query_as(
         "SELECT directory_tags.directory_id, tags.name FROM directory_tags
          JOIN tags ON tags.id = directory_tags.tag_id
@@ -135,7 +166,7 @@ async fn load_items(connection: &mut SqliteConnection) -> sqlx::Result<Vec<ItemR
     .fetch_all(&mut *connection)
     .await?;
     for (id, tag) in links {
-        tags.entry(id).or_default().push(tag.into());
+        tags.entry(id).or_default().push(tag);
     }
 
     let mut document_counts: HashMap<i64, i64> =
@@ -145,7 +176,7 @@ async fn load_items(connection: &mut SqliteConnection) -> sqlx::Result<Vec<ItemR
             .into_iter()
             .collect();
 
-    let directories: Vec<(i64, String, String, Status, i64, Option<String>)> = query_as(
+    let directories: Vec<(i64, String, String, StatusName, i64, Option<String>)> = query_as(
         "SELECT id, title, path, status, created_at, mount_point FROM directories
          ORDER BY id DESC",
     )
@@ -156,15 +187,15 @@ async fn load_items(connection: &mut SqliteConnection) -> sqlx::Result<Vec<ItemR
         .map(|(id, title, path, status, created_at, mount_point)| {
             let document_count = document_counts.remove(&id).unwrap_or_default();
             Ok(ItemRecord {
-                title: title.into(),
-                path: path.into(),
+                title,
+                path,
                 tags: tags.remove(&id).unwrap_or_default(),
                 created_at: Timestamp::from_nanosecond(created_at.into())
                     .map_err(|error| sqlx::Error::Decode(error.into()))?,
-                status,
+                status: status.into(),
                 document_count: usize::try_from(document_count)
                     .map_err(|error| sqlx::Error::Decode(error.into()))?,
-                mount_point: mount_point.map(Into::into),
+                mount_point,
             })
         })
         .collect()
@@ -176,9 +207,9 @@ async fn load_tags(connection: &mut SqliteConnection) -> sqlx::Result<Vec<Tag>> 
             .fetch_all(connection)
             .await?;
     let tags = tags.into_iter().map(|(name, description, color)| Tag {
-        name: name.into(),
-        description: description.into(),
-        color: rgba(color),
+        name,
+        description,
+        color: Color(color),
     });
     Ok(tags.collect())
 }
@@ -194,7 +225,7 @@ async fn insert_item(connection: &mut SqliteConnection, item: &ItemRecord) -> sq
     )
     .bind(item.title.as_str())
     .bind(item.path.as_str())
-    .bind(item.status)
+    .bind(StatusName::from(item.status))
     .bind(created_at)
     .bind(created_at)
     .execute(&mut *transaction)
@@ -208,7 +239,7 @@ async fn update_item(
     connection: &mut SqliteConnection,
     path: &str,
     title: &str,
-    tags: &[SharedString],
+    tags: &[String],
 ) -> sqlx::Result<()> {
     // Rolled back when dropped without a commit.
     let mut transaction = connection.begin().await?;
@@ -232,7 +263,7 @@ async fn update_item(
 async fn link_tags(
     connection: &mut SqliteConnection,
     directory_id: i64,
-    tags: &[SharedString],
+    tags: &[String],
 ) -> sqlx::Result<()> {
     for (position, tag) in tags.iter().enumerate() {
         // Without such a tag, its id is null and the insertion fails.
@@ -253,7 +284,7 @@ async fn insert_tag(connection: &mut SqliteConnection, tag: &Tag) -> sqlx::Resul
     query("INSERT INTO tags (name, description, color) VALUES (?, ?, ?)")
         .bind(tag.name.as_str())
         .bind(tag.description.as_str())
-        .bind(color_code(tag.color))
+        .bind(tag.color.0)
         .execute(connection)
         .await?;
     Ok(())
@@ -269,7 +300,7 @@ async fn update_status(
     let id: i64 = query_scalar(
         "UPDATE directories SET status = ?, updated_at = ? WHERE path = ? RETURNING id",
     )
-    .bind(status)
+    .bind(StatusName::from(status))
     .bind(nanoseconds(Timestamp::now())?)
     .bind(path)
     .fetch_one(&mut *transaction)
@@ -306,7 +337,7 @@ async fn update_mount_point(
 async fn load_documents(
     connection: &mut SqliteConnection,
     path: &str,
-) -> sqlx::Result<HashSet<SharedString>> {
+) -> sqlx::Result<HashSet<String>> {
     let names: Vec<String> = query_scalar(
         "SELECT name FROM documents
          WHERE directory_id = (SELECT id FROM directories WHERE path = ?)",
@@ -314,7 +345,7 @@ async fn load_documents(
     .bind(path)
     .fetch_all(connection)
     .await?;
-    Ok(names.into_iter().map(SharedString::from).collect())
+    Ok(names.into_iter().collect())
 }
 
 async fn insert_document(
@@ -530,22 +561,13 @@ fn migration_error(error: MigrateError) -> io::Error {
     }
 }
 
-/// The inverse of [`rgba`]. GPUI's own conversion rounds down, which can change
-/// the color.
-fn color_code(color: Rgba) -> u32 {
-    let channels = [color.r, color.g, color.b, color.a];
-    u32::from_be_bytes(channels.map(|channel| (channel * f32::from(u8::MAX)).round() as u8))
-}
-
 #[cfg(test)]
 mod tests {
     use std::{sync::Barrier, thread};
 
-    use gpui::rgb;
     use sqlx::Executor;
 
     use super::*;
-    use crate::theme;
 
     fn item(path: &'static str, tags: &[&'static str], status: Status) -> ItemRecord {
         ItemRecord {
@@ -563,7 +585,7 @@ mod tests {
         Tag {
             name: name.into(),
             description: "Description".into(),
-            color: rgb(color),
+            color: Color::from_rgb(color),
         }
     }
 
@@ -715,7 +737,7 @@ mod tests {
 
     #[test]
     fn documents_belong_to_one_item() {
-        let names = |names: &[&'static str]| -> HashSet<SharedString> {
+        let names = |names: &[&'static str]| -> HashSet<String> {
             names.iter().map(|name| (*name).into()).collect()
         };
         let mut store = SqliteStore::in_memory();
@@ -823,7 +845,7 @@ mod tests {
             });
             assert_eq!(items[0].tags, ["a", "c"]);
             let tags: Vec<_> = tags.iter().map(|tag| (&*tag.name, tag.color)).collect();
-            assert_eq!(tags, [("c", rgb(0x010203)), ("a", rgb(0xffffff))]);
+            assert_eq!(tags, [("c", Color(0x010203ff)), ("a", Color(0xffffffff))]);
 
             let mut expected = SqliteStore::in_memory().connection;
             assert_eq!(schema(&mut connection), schema(&mut expected));
@@ -955,16 +977,5 @@ mod tests {
         fs::write(&path, "This is text rather than a database. ".repeat(100)).unwrap();
         let error = SqliteStore::open(&path).err().unwrap().to_string();
         assert!(error.contains(path.to_str().unwrap()), "{error}");
-    }
-
-    #[test]
-    fn color_codes_are_exact() {
-        for color in theme::TAG_COLORS {
-            assert_eq!(rgba(color_code(rgb(color))), rgb(color));
-        }
-        for channel in 0..=u8::MAX {
-            let code = u32::from_be_bytes([channel; 4]);
-            assert_eq!(color_code(rgba(code)), code);
-        }
     }
 }

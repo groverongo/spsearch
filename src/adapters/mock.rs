@@ -4,10 +4,13 @@ use std::{
     path::Path,
 };
 
-use gpui::SharedString;
+use jiff::Timestamp;
 use serde::Deserialize;
 
-use super::{ItemRecord, Status, Store, Tag};
+use crate::{
+    application::ports::Store,
+    domain::{Color, ItemRecord, Status, Tag},
+};
 
 const ITEMS: &[u8] = include_bytes!("../../mock/items.json");
 const TAGS: &[u8] = include_bytes!("../../mock/tags.json");
@@ -20,34 +23,81 @@ pub struct MockStore {
     items: Vec<ItemRecord>,
     tags: Vec<Tag>,
     /// The names of registered documents, by the path of their item.
-    documents: HashMap<SharedString, HashSet<SharedString>>,
+    documents: HashMap<String, HashSet<String>>,
+}
+
+/// An item in `mock/items.json`.
+#[derive(Deserialize)]
+struct MockItem {
+    title: String,
+    path: String,
+    tags: Vec<String>,
+    created_at: Timestamp,
+    #[serde(with = "MockStatus")]
+    status: Status,
+    #[serde(default)]
+    mount_point: Option<String>,
+    #[serde(default)]
+    documents: HashSet<String>,
 }
 
 #[derive(Deserialize)]
-struct MockItem {
-    #[serde(flatten)]
-    item: ItemRecord,
-    #[serde(default)]
-    documents: HashSet<SharedString>,
+#[serde(remote = "Status", rename_all = "lowercase")]
+enum MockStatus {
+    Enabled,
+    Idle,
+    Disabled,
+}
+
+/// A tag in `mock/tags.json`.
+#[derive(Deserialize)]
+struct MockTag {
+    name: String,
+    description: String,
+    /// Written as `#rrggbbaa`.
+    color: String,
 }
 
 impl MockStore {
     pub fn new() -> Self {
         let mock_items: Vec<MockItem> =
             serde_json::from_slice(ITEMS).expect("mock items should be valid");
+        let mock_tags: Vec<MockTag> =
+            serde_json::from_slice(TAGS).expect("mock tags should be valid");
         let mut documents = HashMap::new();
         let items = mock_items.into_iter().map(|mock| {
-            let mut item = mock.item;
-            let path = Path::new(DIRECTORY).join(item.path.as_str());
-            item.path = path.to_string_lossy().into_owned().into();
-            item.document_count = mock.documents.len();
+            let path = Path::new(DIRECTORY).join(mock.path);
+            let item = ItemRecord {
+                title: mock.title,
+                path: path.to_string_lossy().into_owned(),
+                tags: mock.tags,
+                created_at: mock.created_at,
+                status: mock.status,
+                document_count: mock.documents.len(),
+                mount_point: mock.mount_point,
+            };
             documents.insert(item.path.clone(), mock.documents);
             item
         });
+        let tags = mock_tags.into_iter().map(|mock| Tag {
+            color: parse_color(&mock.color).expect("mock colors should be like #rrggbbaa"),
+            name: mock.name,
+            description: mock.description,
+        });
         Self {
             items: items.collect(),
+            tags: tags.collect(),
             documents,
-            tags: serde_json::from_slice(TAGS).expect("mock tags should be valid"),
+        }
+    }
+
+    /// Starts without any items and tags.
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            tags: Vec::new(),
+            documents: HashMap::new(),
         }
     }
 
@@ -55,6 +105,14 @@ impl MockStore {
         let item = self.items.iter_mut().find(|item| item.path == path);
         Ok(item.ok_or(io::ErrorKind::NotFound)?)
     }
+}
+
+fn parse_color(color: &str) -> Option<Color> {
+    const DIGITS: usize = "rrggbbaa".len();
+    const HEXADECIMAL: u32 = 16;
+    let digits = color.strip_prefix('#')?;
+    let code = u32::from_str_radix(digits, HEXADECIMAL).ok()?;
+    (digits.len() == DIGITS).then_some(Color(code))
 }
 
 impl Store for MockStore {
@@ -72,9 +130,9 @@ impl Store for MockStore {
         Ok(())
     }
 
-    fn edit_item(&mut self, path: &str, title: &str, tags: &[SharedString]) -> io::Result<()> {
+    fn edit_item(&mut self, path: &str, title: &str, tags: &[String]) -> io::Result<()> {
         let item = self.item_mut(path)?;
-        item.title = title.to_owned().into();
+        item.title = title.to_owned();
         item.tags = tags.to_vec();
         Ok(())
     }
@@ -91,18 +149,18 @@ impl Store for MockStore {
     }
 
     fn set_mount_point(&mut self, path: &str, mount_point: Option<&str>) -> io::Result<()> {
-        self.item_mut(path)?.mount_point = mount_point.map(|path| path.to_owned().into());
+        self.item_mut(path)?.mount_point = mount_point.map(|path| path.to_owned());
         Ok(())
     }
 
-    fn documents(&mut self, path: &str) -> io::Result<HashSet<SharedString>> {
+    fn documents(&mut self, path: &str) -> io::Result<HashSet<String>> {
         Ok(self.documents.get(path).cloned().unwrap_or_default())
     }
 
     fn add_document(&mut self, path: &str, name: &str) -> io::Result<()> {
         let path = self.item_mut(path)?.path.clone();
         let documents = self.documents.entry(path.clone()).or_default();
-        documents.insert(name.to_owned().into());
+        documents.insert(name.to_owned());
         self.item_mut(&path)?.document_count = documents.len();
         Ok(())
     }
@@ -125,6 +183,14 @@ mod tests {
         let (items, tags) = MockStore::new().load().unwrap();
         for tag in items.iter().flat_map(|item| &item.tags) {
             assert!(tags.iter().any(|known| known.name == *tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn colors_are_read_with_their_alpha() {
+        assert_eq!(parse_color("#89dcebff"), Some(Color(0x89dcebff)));
+        for refused in ["89dcebff", "#89dceb", "#89dcebfff", "#89dcebfg", ""] {
+            assert_eq!(parse_color(refused), None, "{refused}");
         }
     }
 

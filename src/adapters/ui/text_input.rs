@@ -12,7 +12,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{controls::TAB_INDEX, theme};
+use super::{controls::TAB_INDEX, theme};
 
 const KEY_CONTEXT: &str = "TextInput";
 const CURSOR_WIDTH: f32 = 2.0;

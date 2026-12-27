@@ -9,7 +9,7 @@ The app is at an early stage. It has three pages:
 
 ## Documents
 
-The app looks for `.txt`, `.md` and `.json` files in each directory and its subfolders. It skips hidden files and folders, and symbolic links. To support another type, add its extension to `EXTENSIONS` in `src/documents.rs`.
+The app looks for `.txt`, `.md` and `.json` files in each directory and its subfolders. It skips hidden files and folders, and symbolic links. To support another type, add its extension to `EXTENSIONS` in `src/domain/documents.rs`.
 
 Each directory has a status:
 
@@ -38,7 +38,7 @@ cargo mock    # uses sample data; nothing is saved
 
 ## Where data is kept
 
-The app reads and saves its data through the `Store` trait in `src/store.rs`, which has two providers:
+The app reads and saves its data through the `Store` trait in `src/application/ports.rs`, which has two providers:
 
 | Provider | Used by | Keeps data in |
 |---|---|---|
@@ -89,13 +89,15 @@ cargo test
 
 | Path | Contents |
 |---|---|
-| `src/main.rs` | The window, the pages and the choice of provider |
-| `src/documents.rs` | Finding documents on disk |
-| `src/store.rs`, `src/store/` | The data types and the providers, for use by any page |
-| `src/manage.rs`, `src/manage/` | The Manage page |
-| `src/sidebar.rs`, `src/controls.rs`, `src/text_input.rs` | Shared interface components |
-| `src/theme.rs` | Colors |
+| `src/domain/` | Items, tags, documents and filters, and their rules |
+| `src/application/` | What the app can do, and the traits for what it needs from outside |
+| `src/adapters/ui.rs`, `src/adapters/ui/` | The window, the pages and shared interface components |
+| `src/adapters/sqlite.rs`, `src/adapters/mock.rs` | The providers that keep data |
+| `src/adapters/disk.rs` | Finding documents on disk |
+| `src/main.rs` | Choosing the adapters, and the `migrate` command |
 | `migrations/` | The database schema |
 | `mock/` | Sample data |
+
+The code follows hexagonal architecture: `domain` and `application` don't depend on GPUI, SQLite or the file system, and only `adapters` do.
 
 `CLAUDE.md` describes the architecture and conventions in more detail.
