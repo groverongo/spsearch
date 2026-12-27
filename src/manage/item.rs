@@ -15,10 +15,8 @@ use crate::{
 
 pub const MAX_TAGS: usize = 5;
 
-const ENABLED_ICON: &[u8] = include_bytes!("../../assets/icons/circle-check.svg");
-const DISABLED_ICON: &[u8] = include_bytes!("../../assets/icons/circle-x.svg");
-const ENABLED_ROW_ICON: &[u8] = include_bytes!("../../assets/icons/folder-check.svg");
-const DISABLED_ROW_ICON: &[u8] = include_bytes!("../../assets/icons/folder-x.svg");
+const ENABLED_ICON: &[u8] = include_bytes!("../../assets/icons/folder-check.svg");
+const DISABLED_ICON: &[u8] = include_bytes!("../../assets/icons/folder-x.svg");
 const EDIT_ICON: &[u8] = include_bytes!("../../assets/icons/pencil.svg");
 
 impl Status {
@@ -55,20 +53,11 @@ impl Status {
         }
     }
 
-    /// The icon for the status itself, as shown on the filters.
+    /// The icon for a directory with this status.
     pub fn icon(self) -> Icon {
         let data = match self {
             Status::Enabled | Status::Idle => ENABLED_ICON,
             Status::Disabled => DISABLED_ICON,
-        };
-        Icon::new(data, self.color())
-    }
-
-    /// The icon for a directory with this status.
-    fn row_icon(self) -> Icon {
-        let data = match self {
-            Status::Enabled | Status::Idle => ENABLED_ROW_ICON,
-            Status::Disabled => DISABLED_ROW_ICON,
         };
         Icon::new(data, self.color())
     }
@@ -145,7 +134,7 @@ impl RenderOnce for Item {
             .py_3()
             .border_b_1()
             .border_color(rgb(theme::BORDER))
-            .child(record.status.row_icon())
+            .child(record.status.icon())
             .child(
                 div()
                     .flex()
