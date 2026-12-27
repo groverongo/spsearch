@@ -27,6 +27,8 @@ The app checks directories when it starts, when you add or re-enable one, after 
 
 If a directory's drive isn't mounted, its row says so. The directory keeps its status and documents, and can't be processed until you mount the drive again. This works on Linux and macOS.
 
+**Process** is greyed out while a directory can't be read, such as when its folder is missing or its drive isn't mounted. Once that's solved, return to the app's window to check the directory again.
+
 ## Getting started
 
 You need Rust 1.100 or later and a C compiler, which builds the bundled SQLite.
