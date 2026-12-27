@@ -33,6 +33,8 @@ pub struct Catalog {
     store: Box<dyn Store>,
     source: Arc<dyn DocumentSource>,
     embedder: Arc<dyn Embedder>,
+    /// The key itself is only kept by the store and the embedder.
+    has_api_key: bool,
 }
 
 /// What is needed to add an item.
@@ -123,6 +125,8 @@ impl Catalog {
         embedder: impl Embedder + 'static,
     ) -> io::Result<Self> {
         let (items, tags) = store.load()?;
+        let api_key = store.api_key()?;
+        embedder.set_api_key(api_key.as_deref());
         Ok(Self {
             items: items.into_iter().map(Rc::new).collect(),
             tags,
@@ -131,6 +135,7 @@ impl Catalog {
             store: Box::new(store),
             source: Arc::new(source),
             embedder: Arc::new(embedder),
+            has_api_key: api_key.is_some(),
         })
     }
 
@@ -140,6 +145,39 @@ impl Catalog {
 
     pub fn tags(&self) -> &[Tag] {
         &self.tags
+    }
+
+    /// Whether the user saved a key for the embedder.
+    pub fn has_api_key(&self) -> bool {
+        self.has_api_key
+    }
+
+    /// Saves a key for the embedder, which is used from the next document on. It
+    /// isn't known whether the key works until then.
+    pub fn set_api_key(&mut self, key: &str) -> Result<(), String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("Enter an API key".into());
+        }
+        // Others can't be sent, and are most likely a mistake when copying.
+        if !key.chars().all(|character| character.is_ascii_graphic()) {
+            return Err("API keys can't contain spaces or special characters".into());
+        }
+        self.store
+            .set_api_key(Some(key))
+            .map_err(|error| format!("Couldn't save the API key: {error}"))?;
+        self.embedder.set_api_key(Some(key));
+        self.has_api_key = true;
+        Ok(())
+    }
+
+    pub fn remove_api_key(&mut self) -> Result<(), String> {
+        self.store
+            .set_api_key(None)
+            .map_err(|error| format!("Couldn't remove the API key: {error}"))?;
+        self.embedder.set_api_key(None);
+        self.has_api_key = false;
+        Ok(())
     }
 
     /// The color of the tag called `name`, if there is one.
@@ -601,7 +639,7 @@ fn find_item<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::{collections::HashSet, sync::Mutex};
 
     use super::*;
     use crate::{
@@ -1091,6 +1129,46 @@ mod tests {
         assert_eq!(catalog.tags().len(), 1);
     }
 
+    /// Remembers the key it was given.
+    #[derive(Default)]
+    struct KeyedEmbedder(Arc<Mutex<Option<String>>>);
+
+    impl Embedder for KeyedEmbedder {
+        fn approach(&self) -> &str {
+            "keyed"
+        }
+        fn embed(&self, _: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
+            Ok(vec![Vec::new(); texts.len()])
+        }
+        fn set_api_key(&self, key: Option<&str>) {
+            *self.0.lock().unwrap() = key.map(str::to_owned);
+        }
+    }
+
+    #[test]
+    fn api_keys_are_saved_and_used_right_away() {
+        let embedder = KeyedEmbedder::default();
+        let used = Arc::clone(&embedder.0);
+        let used = || used.lock().unwrap().clone();
+        let mut catalog = Catalog::load(MockStore::empty(), FakeSource(None), embedder).unwrap();
+        assert!(!catalog.has_api_key());
+
+        catalog.set_api_key(" key\n").unwrap();
+        assert!(catalog.has_api_key());
+        assert_eq!(used().as_deref(), Some("key"));
+        assert_eq!(catalog.store.api_key().unwrap().as_deref(), Some("key"));
+
+        for refused in ["", " ", "two words", "k\u{e9}y"] {
+            assert!(catalog.set_api_key(refused).is_err(), "{refused}");
+            assert_eq!(used().as_deref(), Some("key"));
+        }
+
+        catalog.remove_api_key().unwrap();
+        assert!(!catalog.has_api_key());
+        assert_eq!(used(), None);
+        assert_eq!(catalog.store.api_key().unwrap(), None);
+    }
+
     #[test]
     fn failed_saves_change_nothing() {
         struct BrokenStore;
@@ -1123,9 +1201,21 @@ mod tests {
             fn remove_document(&mut self, _: &str, _: &str) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
+            fn api_key(&mut self) -> io::Result<Option<String>> {
+                Ok(Some("saved".into()))
+            }
+            fn set_api_key(&mut self, _: Option<&str>) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
         }
 
-        let mut catalog = catalog_from(BrokenStore);
+        let embedder = KeyedEmbedder::default();
+        let key = Arc::clone(&embedder.0);
+        let mut catalog = Catalog::load(BrokenStore, FakeSource(None), embedder).unwrap();
+        assert!(catalog.set_api_key("new").is_err());
+        assert!(catalog.remove_api_key().is_err());
+        assert!(catalog.has_api_key());
+        assert_eq!(key.lock().unwrap().as_deref(), Some("saved"));
         let before = catalog.items().to_vec();
         assert!(catalog.add_item(item("A", "/a")).is_err());
         assert!(catalog.add_tag(tag("a")).is_err());
@@ -1188,6 +1278,12 @@ mod tests {
                 Ok(())
             }
             fn remove_document(&mut self, _: &str, _: &str) -> io::Result<()> {
+                Ok(())
+            }
+            fn api_key(&mut self) -> io::Result<Option<String>> {
+                Ok(None)
+            }
+            fn set_api_key(&mut self, _: Option<&str>) -> io::Result<()> {
                 Ok(())
             }
         }

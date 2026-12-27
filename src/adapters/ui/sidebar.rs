@@ -56,6 +56,8 @@ impl<T> SidebarItem<T> {
 /// a [`SidebarTrigger`] anywhere outside it to toggle it.
 pub struct Sidebar<T> {
     items: Vec<SidebarItem<T>>,
+    /// Shown at the bottom, apart from the others.
+    footer: Vec<SidebarItem<T>>,
     selected: T,
     collapsed: bool,
 }
@@ -68,9 +70,14 @@ impl<T: 'static> Sidebar<T> {
 }
 
 impl<T: Copy + PartialEq + 'static> Sidebar<T> {
-    pub fn new(items: impl Into<Vec<SidebarItem<T>>>, selected: T) -> Self {
+    pub fn new(
+        items: impl Into<Vec<SidebarItem<T>>>,
+        footer: impl Into<Vec<SidebarItem<T>>>,
+        selected: T,
+    ) -> Self {
         Self {
             items: items.into(),
+            footer: footer.into(),
             selected,
             collapsed: false,
         }
@@ -125,6 +132,11 @@ impl<T: Copy + PartialEq + 'static> Render for Sidebar<T> {
         let damping = 2.0 * (SPRING_STIFFNESS * SPRING_MASS).sqrt();
         let spring = SpringConfig::new(SPRING_STIFFNESS, damping, SPRING_MASS);
 
+        let items = self.items.iter().chain(&self.footer).enumerate();
+        let mut items = items.map(|(index, item)| self.render_item(index, item, cx));
+        let main: Vec<_> = items.by_ref().take(self.items.len()).collect();
+        let footer: Vec<_> = items.collect();
+
         div()
             .id("sidebar")
             .role(Role::Navigation)
@@ -139,12 +151,10 @@ impl<T: Copy + PartialEq + 'static> Render for Sidebar<T> {
             .bg(rgb(theme::SIDEBAR_BACKGROUND))
             .text_sm()
             .text_color(rgb(theme::TEXT))
-            .children(
-                self.items
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| self.render_item(index, item, cx)),
-            )
+            .children(main)
+            // Pushes the footer to the bottom.
+            .child(div().flex_1())
+            .children(footer)
             .with_spring(
                 "sidebar-width",
                 SpringAnimation::new(spring).to(px(width)),

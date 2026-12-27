@@ -2,9 +2,10 @@
 
 A desktop app for keeping track of directories and organizing them with tags. It's written in Rust with [GPUI](https://gpui.rs).
 
-The app is at an early stage. It has three pages:
+The app is at an early stage. It has four pages:
 
 - **Manage** lists your directories. You can add directories and tags, edit a directory's title and tags, process idle directories, disable directories and enable them again, and filter the list by status, tag and creation date.
+- **Settings** has your Gemini API key, under **Semantic**.
 - **Ask** and **History** are placeholders for now.
 
 ## Documents
@@ -49,13 +50,18 @@ cargo run     # uses your own database, which starts empty
 cargo mock    # uses sample data; nothing is saved or sent
 ```
 
-To process directories with `cargo run`, you need a [Gemini API key](https://aistudio.google.com/apikey). Copy the template and enter your key in `.env`, which Git ignores:
+To process directories with `cargo run`, you need a [Gemini API key](https://aistudio.google.com/apikey). Enter it in the app under **Settings**. It's used from the next document on, without a restart.
+
+For development, you can keep the key in `.env` instead, which Git ignores. Copy the template and enter your key there:
 
 ```sh
 cp .env.template .env
 ```
 
-The app reads `.env` when it starts, from the folder it's started in or the closest one above it that has one. You can also set `GEMINI_API_KEY` in the environment instead, which takes precedence. If you open the app from a desktop launcher, that's the way to do it, for your whole session.
+The app reads `.env` when it starts, from the folder it's started in or the closest one above it that has one. You can also set `GEMINI_API_KEY` in the environment instead, which takes precedence over `.env`. A key saved in the settings takes precedence over both.
+
+> [!NOTE]
+> The key in the settings is saved in the app's database without encryption. On Linux and macOS, the app makes the database readable only by you when you save a key. Anyone who gets a copy of the database, such as from a backup, can read the key.
 
 ## Where data is kept
 
@@ -82,11 +88,13 @@ erDiagram
     documents ||--o{ chunks : "is split into"
 ```
 
+The `settings` table stands on its own, with a name and a value for each setting.
+
 The chunks of a document are kept in order, each with its embedding and where its text starts and ends. To get the text, the document has to be read again. If its SHA-256 hash is no longer the one in `documents`, it has changed and the chunks may be somewhere else. `approach` says how the embedding was made, such as `gemini-embedding-2/768`, as only embeddings made the same way can be compared.
 
 ### Changing the database schema
 
-The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0007_add_notes.up.sql`, which makes the change, and `migrations/0007_add_notes.down.sql`, which undoes it.
+The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0008_add_notes.up.sql`, which makes the change, and `migrations/0008_add_notes.down.sql`, which undoes it.
 
 The app uses [sqlx](https://github.com/launchbadge/sqlx) for this. Never edit a migration that's already committed, not even its comments, because the app refuses to open databases that ran the previous version of it.
 

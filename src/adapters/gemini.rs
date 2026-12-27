@@ -1,4 +1,9 @@
-use std::{env, io, thread, time::Duration};
+use std::{
+    env, io,
+    sync::{PoisonError, RwLock},
+    thread,
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use ureq::{Agent, http::StatusCode};
@@ -18,6 +23,8 @@ const DIMENSIONS: usize = 768;
 /// How many texts to send at once. Gemini doesn't document its limit.
 const BATCH_SIZE: usize = 100;
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// Takes the place of the key in messages from Gemini.
+const HIDDEN_KEY: &str = "[hidden]";
 /// How long to wait before trying again when Gemini is busy, which doubles each
 /// time. Altogether that's just over a minute, as limits apply per minute.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
@@ -25,7 +32,10 @@ const MAX_RETRIES: u32 = 5;
 
 /// Embeds text with Google's Gemini Embedding 2, which sends it to Google.
 pub struct Gemini {
-    /// The key, or a message for the user about why there is none.
+    /// The key from the settings, which is preferred to the other one.
+    saved_key: RwLock<Option<String>>,
+    /// The key from the environment or `.env`, or a message for the user about
+    /// why there is none.
     key: Result<String, String>,
     endpoint: String,
     retry_delay: Duration,
@@ -105,10 +115,23 @@ impl Gemini {
             .max_redirects(0)
             .build();
         Self {
+            saved_key: RwLock::default(),
             key,
             endpoint: endpoint.to_owned(),
             retry_delay,
             agent: config.into(),
+        }
+    }
+
+    /// Copies the key, so that it can be replaced during a request.
+    fn current_key(&self) -> io::Result<String> {
+        let saved = self
+            .saved_key
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        match &*saved {
+            Some(key) => Ok(key.clone()),
+            None => self.key.clone().map_err(io::Error::other),
         }
     }
 
@@ -135,6 +158,8 @@ impl Gemini {
         if !status.is_success() {
             let reason = body.read_json::<ErrorResponse>();
             let reason = reason.map_or(status.to_string(), |response| response.error.message);
+            // Some messages say which key was refused.
+            let reason = reason.replace(key, HIDDEN_KEY);
             let reason = reason.trim_end_matches('.');
             return Err(io::Error::other(format!("Gemini refused it: {reason}")));
         }
@@ -181,8 +206,8 @@ fn find_key(
             // Trying to read the file again could fail forever.
             Err(dotenvy::Error::Io(error)) => {
                 return Err(format!(
-                    "Couldn't read .env: {error}. Fix that or set {KEY_VARIABLE} in the \
-                     environment, and restart the app"
+                    "Couldn't read .env: {error}. Enter your Gemini API key in Settings, or \
+                     fix that and restart the app"
                 ));
             }
             // Only this line is ignored.
@@ -193,10 +218,11 @@ fn find_key(
     Err(if has_mistakes {
         format!(
             "There is no {KEY_VARIABLE}, but .env has a line that can't be read, such as one \
-             with spaces but no quotes. Fix it and restart the app"
+             with spaces but no quotes. Enter your key in Settings, or fix the line and \
+             restart the app"
         )
     } else {
-        format!("Set {KEY_VARIABLE} to your Gemini API key, such as in .env, and restart the app")
+        "Enter your Gemini API key in Settings".into()
     })
 }
 
@@ -211,10 +237,7 @@ impl Embedder for Gemini {
     }
 
     fn embed(&self, title: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
-        let key = self
-            .key
-            .as_ref()
-            .map_err(|message| io::Error::other(message.as_str()))?;
+        let key = self.current_key()?;
         let mut embeddings = Vec::with_capacity(texts.len());
         for batch in texts.chunks(BATCH_SIZE) {
             let requests = batch.iter().map(|text| EmbedRequest {
@@ -228,9 +251,17 @@ impl Embedder for Gemini {
                 output_dimensionality: DIMENSIONS,
             });
             let requests = requests.collect();
-            embeddings.extend(self.embed_batch(key, &BatchRequest { requests })?);
+            embeddings.extend(self.embed_batch(&key, &BatchRequest { requests })?);
         }
         Ok(embeddings)
+    }
+
+    fn set_api_key(&self, key: Option<&str>) {
+        let mut saved = self
+            .saved_key
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *saved = key.map(str::to_owned);
     }
 }
 
@@ -341,6 +372,36 @@ mod tests {
     }
 
     #[test]
+    fn saved_keys_are_preferred_until_they_are_removed() {
+        let (gemini, server) = serve((0..3).map(|_| embeddings(0..1)).collect());
+        for key in [Some("saved"), Some("newer"), None] {
+            gemini.set_api_key(key);
+            gemini.embed("a", &texts(1)).unwrap();
+        }
+        let requests = server.join().unwrap();
+        for (request, key) in requests.iter().zip(["saved", "newer", KEY]) {
+            let header = format!("x-goog-api-key: {key}\r\n");
+            assert!(request.head.contains(&header), "{}", request.head);
+        }
+    }
+
+    #[test]
+    fn errors_do_not_show_the_key() {
+        for saved in [None, Some("saved")] {
+            let key = saved.unwrap_or(KEY);
+            let message = format!("Consumer 'api_key:{key}' has been suspended.");
+            let (gemini, server) = serve(vec![failure(403, &message)]);
+            gemini.set_api_key(saved);
+            let error = gemini.embed("a", &texts(1)).unwrap_err().to_string();
+            server.join().unwrap();
+            assert_eq!(
+                error,
+                "Gemini refused it: Consumer 'api_key:[hidden]' has been suspended"
+            );
+        }
+    }
+
+    #[test]
     fn only_temporary_failures_are_tried_again() {
         let busy = || failure(429, "Quota exceeded.");
         let (gemini, server) = serve(vec![busy(), failure(503, ""), embeddings(0..1)]);
@@ -440,7 +501,7 @@ mod tests {
         let error = find("GEMINI_API_KEY=sec ret\n").unwrap_err();
         assert!(error.contains("a line that can't be read"), "{error}");
         assert!(!error.contains("sec"), "{error}");
-        assert!(find("").unwrap_err().starts_with("Set GEMINI_API_KEY"));
+        assert!(find("").unwrap_err().contains("in Settings"));
 
         let locked = dotenvy::Error::Io(io::ErrorKind::PermissionDenied.into());
         let error = find_key(None, [Err(locked)]).unwrap_err();
@@ -455,7 +516,7 @@ mod tests {
             .embed("a", &texts(1))
             .unwrap_err()
             .to_string();
-        assert!(error.contains(KEY_VARIABLE), "{error}");
+        assert!(error.contains("in Settings"), "{error}");
         assert!(gemini(Ok(KEY.into())).embed("a", &[]).unwrap().is_empty());
         let error = gemini(Ok(KEY.into())).embed("a", &texts(1)).unwrap_err();
         assert!(error.to_string().contains("Couldn't reach Gemini"));
