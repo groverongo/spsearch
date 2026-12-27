@@ -11,7 +11,7 @@ use super::{
     tag::{Tag, TagOption, tag_badge},
 };
 use crate::{
-    controls::{Icon, Label, TAB_INDEX, action_button, primary_button, toggle_button},
+    controls::{Icon, Label, TAB_INDEX, action_button, primary_button},
     text_input::{Confirm, TextInput},
     theme,
 };
@@ -31,7 +31,6 @@ pub struct ItemForm {
     focus_handle: FocusHandle,
     title: Entity<TextInput>,
     path: Entity<TextInput>,
-    status: Status,
     tags: Vec<SharedString>,
     /// Open while a tag is being created.
     new_tag: Option<NewTag>,
@@ -55,7 +54,6 @@ impl ItemForm {
             focus_handle: cx.focus_handle(),
             title: cx.new(|cx| TextInput::new("Title", "Quarterly reports", cx)),
             path: cx.new(|cx| TextInput::new("Directory path", "/path/to/directory", cx)),
-            status: Status::Enabled,
             tags: Vec::new(),
             new_tag: None,
             error: None,
@@ -72,7 +70,8 @@ impl ItemForm {
             path: trimmed(&self.path, cx),
             tags: self.tags.clone(),
             created_at: Timestamp::now(),
-            status: self.status,
+            // Every item starts out idle.
+            status: Status::Idle,
         };
         let added = self.catalog.update(cx, |catalog, cx| {
             cx.notify();
@@ -173,20 +172,6 @@ impl ItemForm {
                 cx.notify();
             }
         }
-    }
-
-    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        // Idle isn't offered: it's something an item becomes, not a setting.
-        let options = [Status::Enabled, Status::Disabled].map(|status| {
-            let label = Label::with_icon(status.icon(), status.label());
-            toggle_button(status.label(), label, self.status == status).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.status = status;
-                    cx.notify();
-                },
-            ))
-        });
-        div().id("status").flex().gap_2().children(options)
     }
 
     fn render_tags(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -355,7 +340,6 @@ impl Render for ItemForm {
                     .child(div().text_lg().child("Add item"))
                     .child(field("Title", self.title.clone()))
                     .child(field("Directory path", path))
-                    .child(field("Status", self.render_status(cx)))
                     .child(field(tags_label, self.render_tags(cx))),
             )
             .child(
