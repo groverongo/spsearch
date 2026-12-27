@@ -11,11 +11,17 @@ use std::ffi::OsString;
 use std::{io, process::ExitCode};
 
 #[cfg(feature = "mock")]
-use adapters::mock::MockStore;
-#[cfg(not(feature = "mock"))]
-use adapters::sqlite::{self, Direction, SqliteStore};
+use adapters::mock::{MockEmbedder, MockStore};
 use adapters::{disk::Disk, ui};
-use application::{Catalog, ports::Store};
+#[cfg(not(feature = "mock"))]
+use adapters::{
+    gemini::Gemini,
+    sqlite::{self, Direction, SqliteStore},
+};
+use application::{
+    Catalog,
+    ports::{Embedder, Store},
+};
 
 #[cfg(feature = "mock")]
 fn open_store() -> io::Result<impl Store> {
@@ -25,6 +31,16 @@ fn open_store() -> io::Result<impl Store> {
 #[cfg(not(feature = "mock"))]
 fn open_store() -> io::Result<impl Store> {
     SqliteStore::open_default()
+}
+
+#[cfg(feature = "mock")]
+fn choose_embedder() -> impl Embedder {
+    MockEmbedder
+}
+
+#[cfg(not(feature = "mock"))]
+fn choose_embedder() -> impl Embedder {
+    Gemini::from_environment()
 }
 
 /// Handles `indexer migrate up` and `indexer migrate down`, which don't open a
@@ -69,7 +85,7 @@ fn main() -> ExitCode {
         return exit_code;
     }
 
-    ui::run(|| Catalog::load(open_store()?, Disk));
+    ui::run(|| Catalog::load(open_store()?, Disk, choose_embedder()));
     ExitCode::SUCCESS
 }
 

@@ -36,6 +36,15 @@ pub enum ScanError {
     Unreadable(String),
 }
 
+/// Why the text of a document can't be read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReadError {
+    /// The whole directory can't be read, so it's of no use to try others in it.
+    Directory(ScanError),
+    /// Only this document can't be read. This is a message for the user.
+    Document(String),
+}
+
 impl fmt::Display for ScanError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

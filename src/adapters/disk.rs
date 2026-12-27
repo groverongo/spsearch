@@ -4,7 +4,7 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::{
     application::ports::DocumentSource,
-    domain::{Scan, ScanError, is_document},
+    domain::{ReadError, Scan, ScanError, is_document},
 };
 
 /// Finds documents in directories on disk.
@@ -22,6 +22,20 @@ impl DocumentSource for Disk {
     /// Leaves out hidden files and folders, and symbolic links.
     fn scan(&self, directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError> {
         scan_with(directory, mount_point, is_mount_point)
+    }
+
+    fn read_document(
+        &self,
+        directory: &Path,
+        mount_point: Option<&str>,
+        name: &str,
+    ) -> Result<String, ReadError> {
+        let text = fs::read(directory.join(name));
+        // An unmounted drive looks as if the document had been deleted.
+        self.check_directory(directory, mount_point)
+            .map_err(ReadError::Directory)?;
+        let text = text.map_err(|error| ReadError::Document(error.to_string()))?;
+        Ok(String::from_utf8_lossy(&text).into_owned())
     }
 }
 
@@ -190,6 +204,36 @@ mod tests {
         assert_eq!(missing, Err(ScanError::NotFound));
         let file = scan(&directory.path().join("a.md"), None);
         assert!(matches!(file, Err(ScanError::Unreadable(_))), "{file:?}");
+    }
+
+    #[test]
+    fn documents_are_read_even_if_their_text_is_not_valid() {
+        let directory = directory_with(&["sub/a.txt"]);
+        let read = |name| Disk.read_document(directory.path(), None, name);
+        fs::write(directory.path().join("sub/a.txt"), b"caf\xE9 \xC3\xA9").unwrap();
+        assert_eq!(read("sub/a.txt").unwrap(), "caf\u{FFFD} é");
+        assert!(matches!(read("missing.md"), Err(ReadError::Document(_))));
+
+        let missing = directory.path().join("missing");
+        assert_eq!(
+            Disk.read_document(&missing, None, "a.md"),
+            Err(ReadError::Directory(ScanError::NotFound))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn documents_on_unmounted_drives_are_not_mistaken_for_deleted_ones() {
+        // Nothing is mounted here, so it's what an unmounted drive leaves behind.
+        let directory = directory_with(&["a.md"]);
+        let mount_point = directory.path().to_str().unwrap();
+        let not_mounted = ScanError::NotMounted(mount_point.to_owned());
+        for name in ["a.md", "missing.md"] {
+            assert_eq!(
+                Disk.read_document(directory.path(), Some(mount_point), name),
+                Err(ReadError::Directory(not_mounted.clone()))
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -3,14 +3,18 @@
 use std::{fs, path::Path};
 
 use crate::{
-    adapters::{disk::Disk, mock::MockStore, sqlite::SqliteStore},
-    application::{Catalog, NewItem, ports::Store},
-    domain::{Color, ItemRecord, Status, Tag},
+    adapters::{
+        disk::Disk,
+        mock::{MockEmbedder, MockStore},
+        sqlite::SqliteStore,
+    },
+    application::{Catalog, NewItem, Step, ports::Store},
+    domain::{Chunk, Color, ItemRecord, Status, Tag},
 };
 
 fn write_documents(directory: &Path, names: &[&str]) {
     for name in names {
-        fs::write(directory.join(name), "").unwrap();
+        fs::write(directory.join(name), format!("Text of {name}")).unwrap();
     }
 }
 
@@ -38,11 +42,23 @@ fn start(catalog: &mut Catalog, path: &str) {
     catalog.plan_processing(path, scan).unwrap();
 }
 
+/// Returns whether there may be more to do.
+fn take_step(catalog: &mut Catalog, path: &str) -> bool {
+    match catalog.process_next(path).unwrap() {
+        Step::Embed(job) => {
+            catalog.finish_document(path, job()).unwrap();
+            true
+        }
+        Step::Continue => true,
+        Step::Done => false,
+    }
+}
+
 #[test]
 fn changes_are_still_there_after_a_restart() {
     let (data, directory) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     write_documents(directory.path(), &["1.md", "2.md"]);
-    let open = || Catalog::load(SqliteStore::open_at(data.path()), Disk).unwrap();
+    let open = || Catalog::load(SqliteStore::open_at(data.path()), Disk, MockEmbedder).unwrap();
     let assert_saved = |catalog: &Catalog| {
         let reopened = open();
         assert_eq!(reopened.items(), catalog.items());
@@ -60,7 +76,7 @@ fn changes_are_still_there_after_a_restart() {
         .unwrap();
     assert_saved(&catalog);
     start(&mut catalog, &path);
-    while catalog.process_next(&path).unwrap() {}
+    while take_step(&mut catalog, &path) {}
     assert_eq!(catalog.items()[0].document_count, 2);
     assert_eq!(catalog.items()[0].status, Status::Enabled);
     assert_saved(&catalog);
@@ -76,15 +92,15 @@ fn changes_are_still_there_after_a_restart() {
 fn interrupted_processing_continues_where_it_stopped() {
     let (data, directory) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     write_documents(directory.path(), &["1.md", "2.md", "3.md"]);
-    let open = || Catalog::load(SqliteStore::open_at(data.path()), Disk).unwrap();
+    let open = || Catalog::load(SqliteStore::open_at(data.path()), Disk, MockEmbedder).unwrap();
 
     let mut catalog = open();
     let new = new_item(directory.path());
     let path = new.path.clone();
     catalog.create_item(new).unwrap();
     start(&mut catalog, &path);
-    assert!(catalog.process_next(&path).unwrap());
-    assert!(catalog.process_next(&path).unwrap());
+    assert!(take_step(&mut catalog, &path));
+    assert!(take_step(&mut catalog, &path));
     let left = |catalog: &Catalog| catalog.check(&path).unwrap().clone().unwrap().new;
     assert_eq!(left(&catalog), 1);
     // As if the app had quit.
@@ -96,10 +112,18 @@ fn interrupted_processing_continues_where_it_stopped() {
     assert_eq!(catalog.items()[0].document_count, 2);
     start(&mut catalog, &path);
     assert_eq!(left(&catalog), 1);
-    while catalog.process_next(&path).unwrap() {}
+    while take_step(&mut catalog, &path) {}
     assert_eq!(catalog.items()[0].document_count, 3);
     assert_eq!(catalog.items()[0].status, Status::Enabled);
     assert_eq!(open().items(), catalog.items());
+
+    let mut store = SqliteStore::open_at(data.path());
+    for name in ["1.md", "2.md", "3.md"] {
+        let text = format!("Text of {name}");
+        let embedding = vec![text.len() as f32];
+        let chunk = Chunk { text, embedding };
+        assert_eq!(store.chunks(&path, name), [("mock".into(), chunk)]);
+    }
 }
 
 #[cfg(unix)]
@@ -109,7 +133,7 @@ fn scans_know_where_the_drive_was_mounted() {
 
     // Nothing is mounted here, so it's what an unmounted drive leaves behind.
     let directory = tempfile::tempdir().unwrap();
-    let mut catalog = Catalog::load(MockStore::empty(), Disk).unwrap();
+    let mut catalog = Catalog::load(MockStore::empty(), Disk, MockEmbedder).unwrap();
     let new = new_item(directory.path());
     let path = new.path.clone();
     catalog.create_item(new).unwrap();
@@ -138,6 +162,14 @@ fn stores_behave_the_same() {
         document_count: 0,
         mount_point: None,
     };
+    let chunks = |texts: &[&str]| -> Vec<Chunk> {
+        let chunk = |text: &&str| Chunk {
+            text: (*text).into(),
+            embedding: vec![0.1, -1.0],
+        };
+        texts.iter().map(chunk).collect()
+    };
+    let (two, one) = (chunks(&["b", "a"]), chunks(&["c"]));
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
@@ -162,12 +194,22 @@ fn stores_behave_the_same() {
             false,
             Box::new(|store| store.set_mount_point("/unknown", None)),
         ),
-        (true, Box::new(|store| store.add_document("/a", "1.md"))),
-        (true, Box::new(|store| store.add_document("/a", "2.md"))),
-        (true, Box::new(|store| store.add_document("/a", "2.md"))),
+        (
+            true,
+            Box::new(|store| store.add_document("/a", "1.md", "x", &[])),
+        ),
+        (
+            true,
+            Box::new(move |store| store.add_document("/a", "2.md", "x", &two)),
+        ),
+        // It's already registered, so it keeps its chunks.
+        (
+            true,
+            Box::new(move |store| store.add_document("/a", "2.md", "y", &one)),
+        ),
         (
             false,
-            Box::new(|store| store.add_document("/unknown", "1.md")),
+            Box::new(|store| store.add_document("/unknown", "1.md", "x", &[])),
         ),
         (true, Box::new(|store| store.remove_document("/a", "1.md"))),
         (true, Box::new(|store| store.remove_document("/b", "1.md"))),
@@ -201,6 +243,10 @@ fn stores_behave_the_same() {
         for path in ["/a", "/b", "/unknown"] {
             let documents = (mock.documents(path), sqlite.documents(path));
             assert_eq!(documents.0.unwrap(), documents.1.unwrap(), "change {index}");
+            for name in ["1.md", "2.md"] {
+                let chunks = (mock.chunks(path, name), sqlite.chunks(path, name));
+                assert_eq!(chunks.0, chunks.1, "change {index}");
+            }
         }
     }
 }

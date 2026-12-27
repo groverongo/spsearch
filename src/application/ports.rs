@@ -3,9 +3,9 @@
 
 use std::{collections::HashSet, io, path::Path};
 
-use crate::domain::{ItemRecord, Scan, ScanError, Status, Tag};
+use crate::domain::{Chunk, ItemRecord, ReadError, Scan, ScanError, Status, Tag};
 
-/// Keeps items, their documents and tags.
+/// Keeps items, their documents with chunks, and tags.
 pub trait Store {
     /// All items and tags, in the order to show them.
     fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)>;
@@ -23,10 +23,21 @@ pub trait Store {
     fn set_mount_point(&mut self, path: &str, mount_point: Option<&str>) -> io::Result<()>;
     /// The names of all documents registered for the item at `path`.
     fn documents(&mut self, path: &str) -> io::Result<HashSet<String>>;
-    /// Registers a document of the item at `path`, which must exist. This is
-    /// saved before it returns, so that processing can continue from there.
-    fn add_document(&mut self, path: &str, name: &str) -> io::Result<()>;
-    /// Removes a document of the item at `path`, if it's registered.
+    /// Registers a document of the item at `path`, which must exist, with its
+    /// `chunks` in order. Their embeddings were made with `approach`. If the
+    /// document is already registered, it stays as it is.
+    ///
+    /// Either all of this is saved before it returns or nothing is, so that
+    /// processing can continue from there.
+    fn add_document(
+        &mut self,
+        path: &str,
+        name: &str,
+        approach: &str,
+        chunks: &[Chunk],
+    ) -> io::Result<()>;
+    /// Removes a document of the item at `path` and its chunks, if it's
+    /// registered.
     fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()>;
 }
 
@@ -53,4 +64,29 @@ pub trait DocumentSource: Send + Sync {
     /// - return where the drive is mounted now, if that can be known, as the next
     ///   scan gets it as `mount_point`.
     fn scan(&self, directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError>;
+    /// Reads the text of the document called `name`, as in [`Scan::names`].
+    ///
+    /// This must fail with [`ReadError::Directory`] whenever
+    /// [`Self::check_directory`] would, as other documents can't be read then
+    /// either. Characters that aren't valid are replaced rather than refused.
+    fn read_document(
+        &self,
+        directory: &Path,
+        mount_point: Option<&str>,
+        name: &str,
+    ) -> Result<String, ReadError>;
+}
+
+/// Turns text into embeddings, which are vectors that are close to each other
+/// if their texts mean something similar. This runs on other threads and may
+/// take long.
+pub trait Embedder: Send + Sync {
+    /// A name for the way embeddings are made, which is saved with each one. It
+    /// must change with anything that makes them impossible to compare with
+    /// those made before, such as the model or the number of dimensions.
+    fn approach(&self) -> &str;
+    /// Embeds parts of the document called `title`, to be found by searches.
+    /// Returns one embedding for each of the `texts`, in the same order. Errors
+    /// are messages for the user.
+    fn embed(&self, title: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>>;
 }

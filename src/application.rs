@@ -10,5 +10,5 @@ mod scan_queue;
 
 #[cfg(test)]
 pub use catalog::Pending;
-pub use catalog::{Catalog, Check, CheckError, NewItem};
+pub use catalog::{Catalog, Check, CheckError, NewItem, Step};
 pub use scan_queue::ScanQueue;

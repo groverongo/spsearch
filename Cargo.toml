@@ -6,22 +6,21 @@ rust-version = "1.100"
 
 [features]
 # Starts with the items and tags in mock/*.json, and saves nothing. Run with `cargo mock`.
-mock = ["dep:serde", "dep:serde_json", "jiff/serde"]
+mock = ["jiff/serde"]
 
 [dependencies]
 dirs = "6"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland"] }
 jiff = "0.2.46"
-serde = { version = "1.0.230", features = ["derive"], optional = true }
-serde_json = { version = "1.0.157", optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 smol = "2"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-smol", "sqlite-bundled", "migrate", "macros"] }
 unicode-segmentation = "1.14.0"
+ureq = { version = "3.6.1", features = ["json"] }
 walkdir = "2.5.1"
 
 [dev-dependencies]
 jiff = { version = "0.2.46", features = ["serde"] }
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
 tempfile = "3.27.0"

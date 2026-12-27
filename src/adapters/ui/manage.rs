@@ -23,7 +23,7 @@ use super::{
     theme,
 };
 use crate::{
-    application::{Catalog, ScanQueue},
+    application::{Catalog, ScanQueue, Step},
     domain::{ItemFilter, ItemRecord, Scan, ScanError, Status},
 };
 use date_range_picker::{DateRangePicker, RangeChanged};
@@ -159,8 +159,8 @@ impl Manage {
         cx.notify();
     }
 
-    /// Registers the documents of the item at `path` one by one, and then enables
-    /// it. It's locked meanwhile.
+    /// Embeds and registers the documents of the item at `path` one by one, and
+    /// then enables it. It's locked meanwhile.
     fn process(&mut self, path: String, cx: &mut Context<Self>) {
         let started = self.catalog.update(cx, |catalog, cx| {
             cx.notify();
@@ -181,47 +181,67 @@ impl Manage {
                     cx.notify();
                     catalog.plan_processing(&path, scan)
                 });
-                this.keep_going(planned.map(|()| true), cx)
+                this.show_error(planned, cx).is_some()
             });
-            // Fails once the app has quit, which may be at any time.
-            let mut going = planned.unwrap_or(false);
-            while going {
-                going = this
-                    .update(cx, |this, cx| this.process_slice(&path, cx))
-                    .unwrap_or(false);
+            // Updating fails once the app has quit, which may be at any time.
+            if !planned.unwrap_or(false) {
+                return;
+            }
+            while let Ok(Some(step)) = this.update(cx, |this, cx| this.process_slice(&path, cx)) {
+                match step {
+                    Step::Embed(job) => {
+                        // This mostly waits for the network, so it shouldn't
+                        // take up the threads that scans need.
+                        let chunks = smol::unblock(job).await;
+                        let finished = this.update(cx, |this, cx| {
+                            let finished = this.catalog.update(cx, |catalog, cx| {
+                                cx.notify();
+                                catalog.finish_document(&path, chunks)
+                            });
+                            this.show_error(finished, cx).is_some()
+                        });
+                        if !finished.unwrap_or(false) {
+                            break;
+                        }
+                    }
+                    Step::Continue => {}
+                    Step::Done => break,
+                }
                 cx.background_executor().timer(PROCESSING_PAUSE).await;
             }
+            // Files may have changed since the scan at the start.
+            this.update(cx, |this, cx| {
+                this.scan_where(cx, |_, scanned| scanned == path);
+            })
+            .ok();
         })
         .detach();
     }
 
-    /// Processes documents of the item at `path` for a moment. Returns whether
-    /// there are more.
-    fn process_slice(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+    /// Processes the item at `path` for a moment. Returns what it takes next,
+    /// unless there was an error.
+    fn process_slice(&mut self, path: &str, cx: &mut Context<Self>) -> Option<Step> {
         let start = Instant::now();
         let result = self.catalog.update(cx, |catalog, cx| {
             cx.notify();
             loop {
                 match catalog.process_next(path) {
-                    Ok(true) if start.elapsed() < PROCESSING_SLICE => {}
+                    Ok(Step::Continue) if start.elapsed() < PROCESSING_SLICE => {}
                     result => return result,
                 }
             }
         });
-        if result == Ok(false) {
-            // Files may have been added since the scan at the start.
-            self.scan_where(cx, |_, scanned| scanned == path);
-        }
-        self.keep_going(result, cx)
+        self.show_error(result, cx)
     }
 
     /// Shows the error if processing stopped because of one.
-    fn keep_going(&mut self, result: Result<bool, String>, cx: &mut Context<Self>) -> bool {
-        result.unwrap_or_else(|error| {
-            self.error = Some(error.into());
-            cx.notify();
-            false
-        })
+    fn show_error<T>(&mut self, result: Result<T, String>, cx: &mut Context<Self>) -> Option<T> {
+        result
+            .map_err(|error| {
+                self.error = Some(error.into());
+                cx.notify();
+            })
+            .ok()
     }
 
     /// Opens the directory at `path` in the system's file manager.
