@@ -1,13 +1,15 @@
+mod catalog;
 mod date_range_picker;
 mod filter;
 mod item;
-mod sample;
-
-use std::{collections::BTreeSet, rc::Rc};
+mod item_form;
+#[cfg(any(test, feature = "mock"))]
+mod mock_store;
+mod tag;
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    ParentElement, Render, Role, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px, rgb,
 };
 use jiff::tz::TimeZone;
@@ -16,23 +18,36 @@ use crate::{
     controls::{Icon, Label, action_button, popover, toggle_button},
     theme,
 };
+use catalog::Catalog;
 use date_range_picker::{DateRangePicker, RangeChanged};
 use filter::ItemFilter;
-use item::{Item, ItemRecord, Status};
+use item::{Item, Status};
+use item_form::{FormClosed, ItemForm};
+use tag::TagOption;
+
+#[cfg(not(feature = "mock"))]
+pub use catalog::MemoryStore;
+pub use catalog::Store;
+#[cfg(feature = "mock")]
+pub use mock_store::MockStore;
 
 const DATE_TIME_FORMAT: &str = "%-d %b %Y, %H:%M";
-const TAG_POPOVER_WIDTH: f32 = 240.0;
+const TAG_LIST_WIDTH: f32 = 260.0;
+const TAG_LIST_MAX_HEIGHT: f32 = 280.0;
 
 const TAGS_ICON: &[u8] = include_bytes!("../assets/icons/tags.svg");
 const CREATED_ICON: &[u8] = include_bytes!("../assets/icons/calendar-range.svg");
+const ADD_ICON: &[u8] = include_bytes!("../assets/icons/plus.svg");
 const CLEAR_ICON: &[u8] = include_bytes!("../assets/icons/funnel-x.svg");
 
 /// The Manage page: a table of items below a row of filters.
 pub struct Manage {
-    items: Vec<Rc<ItemRecord>>,
+    catalog: Entity<Catalog>,
     filter: ItemFilter,
     open_popover: Option<FilterPopover>,
     popover_focus: FocusHandle,
+    /// Open while an item is being added.
+    form: Option<Entity<ItemForm>>,
 }
 
 enum FilterPopover {
@@ -41,12 +56,18 @@ enum FilterPopover {
 }
 
 impl Manage {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(store: impl Store + 'static, cx: &mut Context<Self>) -> Self {
+        // Stop here if the data can't be read, before saving could overwrite it.
+        let catalog = Catalog::load(store).expect("stored items and tags should be readable");
+        let catalog = cx.new(|_| catalog);
+        cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
+
         Self {
-            items: sample::items().into_iter().map(Rc::new).collect(),
+            catalog,
             filter: ItemFilter::default(),
             open_popover: None,
             popover_focus: cx.focus_handle(),
+            form: None,
         }
     }
 
@@ -71,6 +92,21 @@ impl Manage {
         })
         .detach();
         self.open(FilterPopover::Created(picker), window, cx);
+    }
+
+    fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let form = self.form.get_or_insert_with(|| {
+            let form = cx.new(|cx| ItemForm::new(self.catalog.clone(), cx));
+            cx.subscribe(&form, |this, _, _: &FormClosed, cx| {
+                this.form = None;
+                cx.notify();
+            })
+            .detach();
+            form
+        });
+        form.clone()
+            .update(cx, |form, cx| form.focus_first_field(window, cx));
+        cx.notify();
     }
 
     fn render_popover(
@@ -118,13 +154,17 @@ impl Manage {
         div().flex().gap_2().child(enabled_group).child(disabled)
     }
 
+    fn render_add_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let icon = Icon::new(ADD_ICON, theme::TEXT);
+        action_button("add-item", Label::with_icon(icon, "Add item"))
+            .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx)))
+    }
+
     fn render_clear_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let icon = Icon::new(CLEAR_ICON, theme::TEXT);
-        action_button("clear-filters", Label::with_icon(icon, "Clear all"))
-            .ml_auto()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.update_filter(cx, |filter| *filter = ItemFilter::default())
-            }))
+        action_button("clear-filters", Label::with_icon(icon, "Clear all")).on_click(cx.listener(
+            |this, _, _, cx| this.update_filter(cx, |filter| *filter = ItemFilter::default()),
+        ))
     }
 
     fn render_tags_filter(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -147,30 +187,34 @@ impl Manage {
             .when(
                 matches!(self.open_popover, Some(FilterPopover::Tags)),
                 |filter| {
-                    let choices = self.render_tag_choices(cx);
-                    filter.child(self.render_popover(choices, window, cx))
+                    let list = self.render_tag_list(cx);
+                    filter.child(self.render_popover(list, window, cx))
                 },
             )
     }
 
-    fn render_tag_choices(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tags: BTreeSet<&SharedString> = self.items.iter().flat_map(|item| &item.tags).collect();
+    fn render_tag_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tags = self.catalog.read(cx).tags().to_vec();
+        let options = tags.into_iter().map(|tag| {
+            let name = tag.name.clone();
+            let selected = self.filter.tags.contains(&name);
+            let toggle = cx.listener(move |this, _, _, cx| {
+                this.update_filter(cx, |filter| filter.toggle_tag(name.clone()))
+            });
+            TagOption::new(tag, selected, toggle)
+        });
 
         div()
+            .id("tag-list")
+            .role(Role::ListBox)
+            .aria_label("Tags")
             .flex()
-            .flex_wrap()
-            .gap_2()
-            .w(px(TAG_POPOVER_WIDTH))
-            .text_sm()
-            .children(tags.into_iter().map(|tag| {
-                let selected = self.filter.tags.contains(tag);
-                let tag = tag.clone();
-                toggle_button(tag.clone(), tag.clone(), selected).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.update_filter(cx, |filter| filter.toggle_tag(tag.clone()))
-                    },
-                ))
-            }))
+            .flex_col()
+            .gap_1()
+            .w(px(TAG_LIST_WIDTH))
+            .max_h(px(TAG_LIST_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .children(options)
     }
 
     fn render_created_filter(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -202,11 +246,12 @@ impl Manage {
 
 impl Render for Manage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows: Vec<Item> = self
-            .items
+        let catalog = self.catalog.read(cx);
+        let rows: Vec<Item> = catalog
+            .items()
             .iter()
             .filter(|item| self.filter.matches(item))
-            .map(|item| Item::new(item.clone()))
+            .map(|item| Item::new(item.clone(), catalog))
             .collect();
         let is_empty = rows.is_empty();
 
@@ -229,27 +274,41 @@ impl Render for Manage {
                     .child(self.render_status_filter(cx))
                     .child(self.render_tags_filter(window, cx))
                     .child(self.render_created_filter(window, cx))
-                    .child(self.render_clear_button(cx)),
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .ml_auto()
+                            .child(self.render_clear_button(cx))
+                            .child(self.render_add_button(cx)),
+                    ),
             )
             .child(
                 div()
-                    .id("items")
-                    .role(Role::List)
-                    .aria_label("Items")
                     .flex()
-                    .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .when(is_empty, |list| {
-                        list.child(
-                            div()
-                                .p_4()
-                                .text_color(rgb(theme::MUTED_TEXT))
-                                .child("No items match these filters"),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .id("items")
+                            .role(Role::List)
+                            .aria_label("Items")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .children(rows)
+                            .when(is_empty, |list| {
+                                list.child(
+                                    div()
+                                        .p_4()
+                                        .text_color(rgb(theme::MUTED_TEXT))
+                                        .child("No items match these filters"),
+                                )
+                            }),
+                    )
+                    .children(self.form.clone()),
             )
     }
 }

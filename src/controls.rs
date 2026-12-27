@@ -88,6 +88,11 @@ pub fn action_button(id: impl Into<ElementId>, label: impl Into<Label>) -> State
     labelled_button(id, label.into(), false)
 }
 
+/// A button for the main action of a form.
+pub fn primary_button(id: impl Into<ElementId>, label: impl Into<Label>) -> Stateful<Div> {
+    labelled_button(id, label.into(), true)
+}
+
 fn labelled_button(id: impl Into<ElementId>, label: Label, highlighted: bool) -> Stateful<Div> {
     let hovered = if highlighted {
         theme::ACCENT

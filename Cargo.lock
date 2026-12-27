@@ -2393,6 +2393,10 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "jiff",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "unicode-segmentation",
 ]
 
 [[package]]

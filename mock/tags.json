@@ -1,0 +1,57 @@
+[
+  {
+    "name": "2026",
+    "description": "Anything from this year",
+    "color": "#89dcebff"
+  },
+  {
+    "name": "archive",
+    "description": "Kept, but no longer in use",
+    "color": "#9399b2ff"
+  },
+  {
+    "name": "code",
+    "description": "Source code and scripts",
+    "color": "#89b4faff"
+  },
+  {
+    "name": "design",
+    "description": "Mockups, assets and guidelines",
+    "color": "#f5c2e7ff"
+  },
+  {
+    "name": "finance",
+    "description": "Budgets, invoices and accounts",
+    "color": "#a6e3a1ff"
+  },
+  {
+    "name": "images",
+    "description": "Photos and illustrations",
+    "color": "#fab387ff"
+  },
+  {
+    "name": "notes",
+    "description": "Informal write-ups",
+    "color": "#f9e2afff"
+  },
+  {
+    "name": "pdf",
+    "description": "Mostly PDF documents",
+    "color": "#f38ba8ff"
+  },
+  {
+    "name": "reports",
+    "description": "Finished reports",
+    "color": "#cba6f7ff"
+  },
+  {
+    "name": "rust",
+    "description": "Projects written in Rust",
+    "color": "#eba0acff"
+  },
+  {
+    "name": "shared",
+    "description": "Shared with other people",
+    "color": "#94e2d5ff"
+  }
+]

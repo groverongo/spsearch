@@ -1,22 +1,24 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, InteractiveElement, IntoElement, ParentElement, RenderOnce, Role, SharedString,
+    App, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba, Role, SharedString,
     StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 use jiff::{Timestamp, tz::TimeZone};
+use serde::{Deserialize, Serialize};
 
-use super::DATE_TIME_FORMAT;
+use super::{DATE_TIME_FORMAT, catalog::Catalog, tag::tag_badge};
 use crate::{controls::Icon, theme};
 
-const MAX_VISIBLE_TAGS: usize = 5;
+pub const MAX_TAGS: usize = 5;
 
 const ENABLED_ICON: &[u8] = include_bytes!("../../assets/icons/circle-check.svg");
 const DISABLED_ICON: &[u8] = include_bytes!("../../assets/icons/circle-x.svg");
 const ENABLED_ROW_ICON: &[u8] = include_bytes!("../../assets/icons/folder-check.svg");
 const DISABLED_ROW_ICON: &[u8] = include_bytes!("../../assets/icons/folder-x.svg");
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Status {
     Enabled,
     /// Enabled, but idle.
@@ -60,6 +62,7 @@ impl Status {
     }
 }
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct ItemRecord {
     pub title: SharedString,
     /// Path of the item's directory, which identifies the item.
@@ -73,11 +76,16 @@ pub struct ItemRecord {
 #[derive(IntoElement)]
 pub struct Item {
     record: Rc<ItemRecord>,
+    tag_colors: Vec<Rgba>,
 }
 
 impl Item {
-    pub fn new(record: Rc<ItemRecord>) -> Self {
-        Self { record }
+    pub fn new(record: Rc<ItemRecord>, catalog: &Catalog) -> Self {
+        let tag_colors = record.tags.iter().map(|tag| catalog.tag_color(tag));
+        Self {
+            tag_colors: tag_colors.collect(),
+            record,
+        }
     }
 }
 
@@ -89,15 +97,12 @@ impl RenderOnce for Item {
             .to_zoned(TimeZone::system())
             .strftime(DATE_TIME_FORMAT)
             .to_string();
-        let tags = record.tags.iter().take(MAX_VISIBLE_TAGS).map(|tag| {
-            div()
-                .flex_shrink_0()
-                .px_2()
-                .rounded_full()
-                .bg(rgb(theme::BADGE_BACKGROUND))
-                .text_xs()
-                .child(tag.clone())
-        });
+        let tags = record
+            .tags
+            .iter()
+            .zip(self.tag_colors)
+            .take(MAX_TAGS)
+            .map(|(tag, color)| tag_badge(tag.clone(), color));
 
         div()
             .id(record.path.clone())

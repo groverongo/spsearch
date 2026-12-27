@@ -2,18 +2,19 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-A desktop app in Rust built directly on [GPUI](https://gpui.rs) 0.3 (`gpui` + `gpui_platform`), without a component library. Ask and History are still placeholder pages, and Manage shows made-up items from `src/manage/sample.rs`.
+A desktop app in Rust built directly on [GPUI](https://gpui.rs) 0.3 (`gpui` + `gpui_platform`), without a component library. Ask and History are still placeholder pages. There is no backend yet.
 
 ## Commands
 
 ```sh
-cargo run                      # opens a window; needs a display
+cargo mock                     # runs with the items and tags in mock/*.json, and saves to them
+cargo run                      # same without data; nothing is saved
 cargo clippy
 cargo fmt
 cargo test <name>              # single test, by name substring
 ```
 
-Tests cover plain logic only. GPUI's test helpers (`#[gpui::test]`, `TestAppContext`) need `gpui` as a dev-dependency with the `test-support` feature, which isn't set up.
+Both open a window, so they need a display. Tests cover plain logic only. GPUI's test helpers (`#[gpui::test]`, `TestAppContext`) need `gpui` as a dev-dependency with the `test-support` feature, which isn't set up.
 
 To check rendering without a display, `gpui::HeadlessAppContext::with_platform` can dispatch input events and save screenshots. It needs `test-support` on `gpui`, `gpui_platform` and `gpui_renderer_wgpu`, with `gpui_renderer_wgpu::CosmicTextSystem` as the text system and `gpui_platform::current_headless_renderer` as the renderer.
 
@@ -22,7 +23,9 @@ To check rendering without a display, `gpui::HeadlessAppContext::with_platform` 
 - `Shell` (`src/main.rs`) is the root view. It owns the `Entity<Sidebar<Page>>`, observes it, and renders the page given by `sidebar.selected()`. The sidebar is the only place the current page is stored.
 - `Page` (`src/main.rs`) defines each page's label and icon. A new variant must also be added to `Page::ALL`, which the compiler doesn't check.
 - `Sidebar<T>` (`src/sidebar.rs`) is generic over the item id and knows nothing about `Page`. `SidebarTrigger` is a separate component that toggles a sidebar entity, so it can be placed anywhere in the window.
-- `Manage` (`src/manage.rs`) owns the items, the `ItemFilter` and which filter popover is open. `ItemFilter` (`src/manage/filter.rs`) is meant to become a request: every change goes through `Manage::update_filter`, and `ItemFilter::matches` filters locally until there is a backend.
+- `Manage` (`src/manage.rs`) owns the `ItemFilter`, the open filter popover and the form for adding an item. `ItemFilter` (`src/manage/filter.rs`) is meant to become a request: every change goes through `Manage::update_filter`, and `ItemFilter::matches` filters locally until there is a backend.
+- `Catalog` (`src/manage/catalog.rs`) is the entity holding all items and tags, shared by `Manage` and `ItemForm`. It validates additions and saves them through the `Store` trait, which is where a backend belongs. `MockStore` is only compiled for tests and the `mock` feature. Items and `ItemFilter` refer to tags by name.
+- `src/text_input.rs` is adapted from GPUI's `input` example, since GPUI has no text field. It leaves Enter (`Confirm`) for a parent to handle.
 - `DateRangePicker` works in local time and emits `RangeChanged`; the filter stores UTC timestamps with an exclusive end. A new picker is created from the filter each time the popover opens.
 - `src/controls.rs` holds shared buttons and `popover`, whose backdrop swallows the outside click so that clicking the trigger closes the popover instead of reopening it.
 

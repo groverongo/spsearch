@@ -1,0 +1,62 @@
+[
+  {
+    "title": "Design notes",
+    "path": "/home/user/documents/design",
+    "tags": [
+      "design",
+      "notes"
+    ],
+    "created_at": "2026-12-26T14:30:00Z",
+    "status": "enabled"
+  },
+  {
+    "title": "Quarterly reports",
+    "path": "/home/user/documents/reports/2026",
+    "tags": [
+      "finance",
+      "pdf",
+      "reports",
+      "2026",
+      "shared"
+    ],
+    "created_at": "2026-12-18T09:05:00Z",
+    "status": "idle"
+  },
+  {
+    "title": "Source code",
+    "path": "/home/user/projects",
+    "tags": [
+      "code",
+      "rust"
+    ],
+    "created_at": "2026-12-02T21:45:00Z",
+    "status": "enabled"
+  },
+  {
+    "title": "Old photos",
+    "path": "/mnt/archive/photos",
+    "tags": [
+      "images",
+      "archive"
+    ],
+    "created_at": "2026-11-14T17:20:00Z",
+    "status": "disabled"
+  },
+  {
+    "title": "Meeting transcripts",
+    "path": "/home/user/documents/meetings",
+    "tags": [
+      "notes",
+      "shared"
+    ],
+    "created_at": "2026-10-30T12:00:00Z",
+    "status": "idle"
+  },
+  {
+    "title": "Downloads",
+    "path": "/home/user/downloads",
+    "tags": [],
+    "created_at": "2026-09-08T08:15:00Z",
+    "status": "disabled"
+  }
+]
