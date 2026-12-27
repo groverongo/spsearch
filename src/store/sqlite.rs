@@ -1,4 +1,4 @@
-use std::{fs, io, path::Path};
+use std::{fmt::Display, fs, io, path::Path, time::Duration};
 
 use gpui::{Rgba, rgba};
 use jiff::Timestamp;
@@ -6,7 +6,7 @@ use rusqlite::{
     Connection, Row, ToSql, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
-use rusqlite_migration::{M, Migrations};
+use rusqlite_migration::{Error as MigrationError, M, MigrationDefinitionError, Migrations};
 
 use super::{ItemRecord, Status, Store, Tag};
 
@@ -15,9 +15,19 @@ const DATABASE_PATH: &str = "indexer/indexer.sqlite3";
 
 /// Applied in order. Databases remember how many they have had, so only ever
 /// append to this list, and never change a migration that has been released.
-const MIGRATIONS: &[M] = &[M::up(include_str!(
-    "../../migrations/0001_create_directories_and_tags.sql"
-))];
+///
+/// Foreign keys aren't enforced meanwhile, so that tables can be replaced. Such
+/// migrations need `foreign_key_check`.
+const MIGRATIONS: &[M] = &[
+    M::up(include_str!(
+        "../../migrations/0001_create_directories_and_tags.sql"
+    )),
+    M::up(include_str!("../../migrations/0002_check_tag_colors.sql")).foreign_key_check(),
+];
+
+/// How long to wait while another program is writing to the database. Saving
+/// blocks the window, so this is much shorter than the default of 5 seconds.
+const LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Keeps items, as directories, and tags in an SQLite database.
 pub struct SqliteStore {
@@ -34,10 +44,19 @@ impl SqliteStore {
 
     /// Opens the database at `path`, which is created if it doesn't exist.
     fn open(path: &Path) -> io::Result<Self> {
-        if let Some(directory) = path.parent() {
-            fs::create_dir_all(directory)?;
-        }
-        Self::new(Connection::open(path).map_err(io::Error::other)?)
+        let open = || {
+            if let Some(directory) = path.parent() {
+                fs::create_dir_all(directory)?;
+            }
+            Self::new(Connection::open(path).map_err(io::Error::other)?)
+        };
+        open().map_err(|error| {
+            let path = path.display();
+            io::Error::new(
+                error.kind(),
+                format!("Couldn't open the database at {path}: {error}"),
+            )
+        })
     }
 
     #[cfg(test)]
@@ -46,13 +65,30 @@ impl SqliteStore {
     }
 
     fn new(mut connection: Connection) -> io::Result<Self> {
-        Migrations::from_slice(MIGRATIONS)
-            .to_latest(&mut connection)
+        // The bundled SQLite enforces foreign keys by default. Migrations can't
+        // change that themselves, as they run in a transaction.
+        connection
+            .pragma_update(None, "foreign_keys", false)
             .map_err(io::Error::other)?;
+        let migrations = Migrations::from_slice(MIGRATIONS);
+        migrations
+            .to_latest(&mut connection)
+            // Another instance may have just applied the same migrations, in
+            // which case there is nothing left to do the second time.
+            .or_else(|_| migrations.to_latest(&mut connection))
+            .map_err(migration_error)?;
         connection
             .pragma_update(None, "foreign_keys", true)
             .map_err(io::Error::other)?;
+        connection
+            .busy_timeout(LOCK_TIMEOUT)
+            .map_err(io::Error::other)?;
         Ok(Self { connection })
+    }
+
+    fn read_error(&self, error: impl Display) -> io::Error {
+        let path = self.connection.path().unwrap_or_default();
+        io::Error::other(format!("Couldn't read the database at {path}: {error}"))
     }
 
     fn load_items(&self) -> rusqlite::Result<Vec<ItemRecord>> {
@@ -136,8 +172,8 @@ impl SqliteStore {
 
 impl Store for SqliteStore {
     fn load(&self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
-        let items = self.load_items().map_err(io::Error::other)?;
-        let tags = self.load_tags().map_err(io::Error::other)?;
+        let items = self.load_items().map_err(|error| self.read_error(error))?;
+        let tags = self.load_tags().map_err(|error| self.read_error(error))?;
         Ok((items, tags))
     }
 
@@ -147,6 +183,18 @@ impl Store for SqliteStore {
 
     fn add_tag(&mut self, tag: &Tag) -> io::Result<()> {
         self.insert_tag(tag).map_err(io::Error::other)
+    }
+}
+
+/// Shortens the errors that are most likely to be shown to the user.
+fn migration_error(error: MigrationError) -> io::Error {
+    match error {
+        // Leaves out the query, which is the whole migration.
+        MigrationError::RusqliteError { err, .. } => io::Error::other(err),
+        MigrationError::MigrationDefinition(MigrationDefinitionError::DatabaseTooFarAhead) => {
+            io::Error::other("it was last used by a newer version of the app")
+        }
+        error => io::Error::other(error),
     }
 }
 
@@ -200,6 +248,8 @@ impl FromSql for Nanoseconds {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::Barrier, thread};
+
     use gpui::rgb;
 
     use super::*;
@@ -293,7 +343,68 @@ mod tests {
             .pragma_update(None, "user_version", i32::MAX)
             .unwrap();
         drop(store);
-        assert!(SqliteStore::open(&path).is_err());
+        let error = SqliteStore::open(&path).err().unwrap().to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(error.contains("newer version"), "{error}");
+    }
+
+    #[test]
+    fn migrations_keep_existing_data() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        Migrations::from_slice(&MIGRATIONS[..1])
+            .to_latest(&mut connection)
+            .unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO directories VALUES (1, 'Title', '/a', 'idle', 0);
+                 INSERT INTO tags VALUES (3, 'c', '', 0x010203FF), (7, 'a', '', -1);
+                 INSERT INTO directory_tags VALUES (1, 7, 0), (1, 3, 1);",
+            )
+            .unwrap();
+
+        let (items, tags) = SqliteStore::new(connection).unwrap().load().unwrap();
+        assert_eq!(items[0].tags, ["a", "c"]);
+        let tags: Vec<_> = tags.iter().map(|tag| (&*tag.name, tag.color)).collect();
+        assert_eq!(tags, [("c", rgb(0x010203)), ("a", rgb(0xffffff))]);
+    }
+
+    #[test]
+    fn foreign_keys_and_color_checks_are_enforced() {
+        let connection = SqliteStore::in_memory().connection;
+        let color = "INSERT INTO tags (name, description, color) VALUES ('a', '', ?1)";
+        assert!(connection.execute(color, [-1]).is_err());
+        assert!(connection.execute(color, [1_i64 << 32]).is_err());
+        assert!(connection.execute(color, [u32::MAX]).is_ok());
+        let link = "INSERT INTO directory_tags VALUES (1, 1, 0)";
+        assert!(connection.execute(link, []).is_err());
+    }
+
+    #[test]
+    fn instances_can_create_the_database_together() {
+        const ROUNDS: usize = 20;
+        let directory = tempfile::tempdir().unwrap();
+        for round in 0..ROUNDS {
+            let path = directory.path().join(format!("{round}.sqlite3"));
+            let start = Barrier::new(2);
+            let open = || {
+                start.wait();
+                SqliteStore::open(&path).map(drop)
+            };
+            thread::scope(|scope| {
+                let other = scope.spawn(open);
+                open().unwrap();
+                other.join().unwrap().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn unreadable_databases_are_named_in_the_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.sqlite3");
+        fs::write(&path, "This is text rather than a database. ".repeat(100)).unwrap();
+        let error = SqliteStore::open(&path).err().unwrap().to_string();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
     }
 
     #[test]

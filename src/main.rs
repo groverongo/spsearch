@@ -5,13 +5,15 @@ mod store;
 mod text_input;
 mod theme;
 
+use std::io;
+
 use gpui::{
     App, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement, Pixels, QuitMode, Render, Styled, TaskExt, Window, WindowBounds, WindowOptions,
-    actions, div, px, rgb, size,
+    ParentElement, Pixels, QuitMode, Render, Role, SharedString, StatefulInteractiveElement,
+    Styled, TaskExt, Window, WindowBounds, WindowOptions, actions, div, px, rgb, size,
 };
 use gpui_platform::application;
-use manage::Manage;
+use manage::{Catalog, Manage};
 use sidebar::{Sidebar, SidebarItem, SidebarTrigger};
 use store::Store;
 
@@ -57,13 +59,13 @@ fn bind_keys(cx: &mut App) {
 }
 
 #[cfg(feature = "mock")]
-fn open_store() -> impl Store {
-    store::MockStore::new()
+fn open_store() -> io::Result<impl Store> {
+    Ok(store::MockStore::new())
 }
 
 #[cfg(not(feature = "mock"))]
-fn open_store() -> impl Store {
-    store::SqliteStore::open_default().expect("the database should open")
+fn open_store() -> io::Result<impl Store> {
+    store::SqliteStore::open_default()
 }
 
 struct Shell {
@@ -72,7 +74,7 @@ struct Shell {
 }
 
 impl Shell {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(catalog: Catalog, cx: &mut Context<Self>) -> Self {
         let sidebar = cx.new(|_| {
             let items = Page::ALL.map(|page| SidebarItem::new(page, page.icon(), page.label()));
             Sidebar::new(items, Page::Ask)
@@ -81,7 +83,7 @@ impl Shell {
 
         Self {
             sidebar,
-            manage: cx.new(|cx| Manage::new(open_store(), cx)),
+            manage: cx.new(|cx| Manage::new(catalog, cx)),
         }
     }
 }
@@ -128,20 +130,57 @@ impl Render for Shell {
     }
 }
 
+/// Takes the place of [`Shell`] when the data can't be loaded.
+struct StartupError {
+    message: SharedString,
+}
+
+impl Render for StartupError {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("startup-error")
+            .role(Role::Alert)
+            .aria_label(self.message.clone())
+            .flex()
+            .flex_col()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_8()
+            .bg(rgb(theme::BACKGROUND))
+            .text_color(rgb(theme::TEXT))
+            .child(div().text_xl().child("Indexer couldn't start"))
+            .child(
+                div()
+                    .max_w_full()
+                    .text_color(rgb(theme::MUTED_TEXT))
+                    .child(self.message.clone()),
+            )
+    }
+}
+
 fn main() {
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
             bind_keys(cx);
             let bounds = Bounds::centered(None, size(WINDOW_WIDTH, WINDOW_HEIGHT), cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |_, cx| cx.new(Shell::new),
-            )
-            .detach_and_log_err(cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            };
+            match open_store().and_then(Catalog::load) {
+                Ok(catalog) => cx
+                    .open_window(options, |_, cx| cx.new(|cx| Shell::new(catalog, cx)))
+                    .detach_and_log_err(cx),
+                Err(error) => {
+                    eprintln!("{error}");
+                    let message = error.to_string().into();
+                    cx.open_window(options, |_, cx| cx.new(|_| StartupError { message }))
+                        .detach_and_log_err(cx);
+                }
+            }
             cx.activate(true);
         });
 }

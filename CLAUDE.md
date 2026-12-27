@@ -20,14 +20,14 @@ To check rendering without a display, `gpui::HeadlessAppContext::with_platform` 
 
 ## Architecture
 
-- `Shell` (`src/main.rs`) is the root view. It owns the `Entity<Sidebar<Page>>`, observes it, and renders the page given by `sidebar.selected()`. The sidebar is the only place the current page is stored.
+- `Shell` (`src/main.rs`) is the root view. It owns the `Entity<Sidebar<Page>>`, observes it, and renders the page given by `sidebar.selected()`. The sidebar is the only place the current page is stored. When the data can't be loaded, `main` opens a window with `StartupError` instead.
 - `Page` (`src/main.rs`) defines each page's label and icon. A new variant must also be added to `Page::ALL`, which the compiler doesn't check.
 - `Sidebar<T>` (`src/sidebar.rs`) is generic over the item id and knows nothing about `Page`. `SidebarTrigger` is a separate component that toggles a sidebar entity, so it can be placed anywhere in the window.
 - `Manage` (`src/manage.rs`) owns the `ItemFilter`, the open filter popover and the form for adding an item. `ItemFilter` (`src/manage/filter.rs`) is meant to become a request: every change goes through `Manage::update_filter`, and `ItemFilter::matches` filters locally until then.
 - `Catalog` (`src/manage/catalog.rs`) is the entity holding all items and tags, shared by `Manage` and `ItemForm`. It validates additions and saves them through the `Store` trait. Items and `ItemFilter` refer to tags by name.
 - `src/store.rs` defines the `Store` trait and the data it keeps (`ItemRecord`, `Status`, `Tag`). It's meant for every page, so it must not depend on `manage`; how the data is drawn stays with the pages. It has two providers, chosen by `open_store()` in `src/main.rs`: `SqliteStore` (`src/store/sqlite.rs`) by default and `MockStore` (`src/store/mock.rs`), which keeps additions in memory only, with the `mock` feature. `MockStore` is only compiled for tests and that feature, so run clippy with `--features mock` too.
 - In the database, items are `directories`. `directory_tags` links them to `tags`, which directories share.
-- `migrations/` holds the database schema as numbered SQL files, listed in `MIGRATIONS` in `src/store/sqlite.rs` and applied when the database opens. Never edit a committed migration: databases that already ran it won't run it again. Add a new file instead.
+- `migrations/` holds the database schema as numbered SQL files, listed in `MIGRATIONS` in `src/store/sqlite.rs` and applied when the database opens. Never edit a committed migration: databases that already ran it won't run it again. Add a new file instead. SQLite can only change a column's constraints by replacing the table; foreign keys are off during migrations to allow that, so give such a migration `.foreign_key_check()` and test it on a database with data.
 - `src/text_input.rs` is adapted from GPUI's `input` example, since GPUI has no text field. It leaves Enter (`Confirm`) for a parent to handle.
 - `DateRangePicker` works in local time and emits `RangeChanged`; the filter stores UTC timestamps with an exclusive end. A new picker is created from the filter each time the popover opens.
 - `src/controls.rs` holds shared buttons and `popover`, whose backdrop swallows the outside click so that clicking the trigger closes the popover instead of reopening it.

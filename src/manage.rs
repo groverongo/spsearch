@@ -14,10 +14,10 @@ use jiff::tz::TimeZone;
 
 use crate::{
     controls::{Icon, Label, action_button, popover, toggle_button},
-    store::{Status, Store},
+    store::Status,
     theme,
 };
-use catalog::Catalog;
+pub use catalog::Catalog;
 use date_range_picker::{DateRangePicker, RangeChanged};
 use filter::ItemFilter;
 use item::Item;
@@ -49,9 +49,7 @@ enum FilterPopover {
 }
 
 impl Manage {
-    pub fn new(store: impl Store + 'static, cx: &mut Context<Self>) -> Self {
-        // Stop here if the data can't be read, before saving could overwrite it.
-        let catalog = Catalog::load(store).expect("stored items and tags should be readable");
+    pub fn new(catalog: Catalog, cx: &mut Context<Self>) -> Self {
         let catalog = cx.new(|_| catalog);
         cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
 

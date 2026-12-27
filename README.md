@@ -43,8 +43,8 @@ erDiagram
 
 The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema:
 
-1. Add a file with the next number, such as `migrations/0002_add_notes.sql`.
-2. Add it to the end of `MIGRATIONS` in `src/store/sqlite.rs`.
+1. Add a file with the next number, such as `migrations/0003_add_notes.sql`.
+2. Add it to the end of `MIGRATIONS` in `src/store/sqlite.rs`. If it replaces a table, also add `.foreign_key_check()`.
 
 Never edit a migration that's already committed, because databases that have run it won't run it again.
 
