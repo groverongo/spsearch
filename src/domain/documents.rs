@@ -4,6 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::chunks::Chunk;
+
 /// Which files count as documents, in lowercase. Directories with files of a
 /// type added here become idle the next time they're scanned.
 const EXTENSIONS: [&str; 3] = ["txt", "md", "json"];
@@ -18,6 +20,25 @@ pub struct Scan {
     pub unreadable: Vec<PathBuf>,
     /// Where the drive with the directory is mounted, if that's known.
     pub mount_point: Option<String>,
+}
+
+/// What is kept of a document. That doesn't include its text, only where the
+/// chunks are in it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Document {
+    /// Its path, relative to the directory.
+    pub name: String,
+    /// The hash of the [`Contents`] that the chunks were made from.
+    pub hash: Vec<u8>,
+    pub chunks: Vec<Chunk>,
+}
+
+/// What a document has in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Contents {
+    pub text: String,
+    /// Differs from that of any other contents.
+    pub hash: Vec<u8>,
 }
 
 /// How the documents on disk differ from the registered ones.

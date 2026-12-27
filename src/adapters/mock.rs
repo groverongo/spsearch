@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::{
     application::ports::{Embedder, Store},
-    domain::{Chunk, Color, ItemRecord, Status, Tag},
+    domain::{Color, Document, ItemRecord, Status, Tag},
 };
 
 const ITEMS: &[u8] = include_bytes!("../../mock/items.json");
@@ -26,8 +26,8 @@ pub struct MockStore {
     documents: HashMap<String, Documents>,
 }
 
-/// The chunks of each document, by name, with the approach of their embeddings.
-type Documents = HashMap<String, Vec<(String, Chunk)>>;
+/// Each document, by name, with the approach of its embeddings.
+type Documents = HashMap<String, (Document, String)>;
 
 /// Makes embeddings that mean nothing, without going online.
 pub struct MockEmbedder;
@@ -95,8 +95,14 @@ impl MockStore {
             };
             // They look registered, but without any chunks.
             let names = mock.documents.into_iter();
-            let without_chunks = names.map(|name| (name, Vec::new())).collect();
-            documents.insert(item.path.clone(), without_chunks);
+            let without_chunks = names.map(|name| {
+                let document = Document {
+                    name: name.clone(),
+                    ..Document::default()
+                };
+                (name, (document, String::new()))
+            });
+            documents.insert(item.path.clone(), without_chunks.collect());
             item
         });
         let tags = mock_tags.into_iter().map(|mock| Tag {
@@ -121,12 +127,12 @@ impl MockStore {
         }
     }
 
-    /// The chunks of a document in order, with the approach of their embeddings.
+    /// A document with the approach of each of its chunks, if it's registered.
     #[cfg(test)]
-    pub fn chunks(&self, path: &str, name: &str) -> Vec<(String, Chunk)> {
-        let documents = self.documents.get(path);
-        let chunks = documents.and_then(|documents| documents.get(name));
-        chunks.cloned().unwrap_or_default()
+    pub fn document(&self, path: &str, name: &str) -> Option<(Document, Vec<String>)> {
+        let (document, approach) = self.documents.get(path)?.get(name)?;
+        let approaches = vec![approach.clone(); document.chunks.len()];
+        Some((document.clone(), approaches))
     }
 
     fn item_mut(&mut self, path: &str) -> io::Result<&mut ItemRecord> {
@@ -188,19 +194,12 @@ impl Store for MockStore {
             .unwrap_or_default())
     }
 
-    fn add_document(
-        &mut self,
-        path: &str,
-        name: &str,
-        approach: &str,
-        chunks: &[Chunk],
-    ) -> io::Result<()> {
+    fn add_document(&mut self, path: &str, document: &Document, approach: &str) -> io::Result<()> {
         let path = self.item_mut(path)?.path.clone();
         let documents = self.documents.entry(path.clone()).or_default();
-        documents.entry(name.to_owned()).or_insert_with(|| {
-            let chunks = chunks.iter().cloned();
-            chunks.map(|chunk| (approach.to_owned(), chunk)).collect()
-        });
+        documents
+            .entry(document.name.clone())
+            .or_insert_with(|| (document.clone(), approach.to_owned()));
         self.item_mut(&path)?.document_count = documents.len();
         Ok(())
     }
@@ -248,10 +247,18 @@ mod tests {
         };
         store.add_item(&item).unwrap();
         store.add_tag(&tag).unwrap();
-        store.add_document("/new", "1.md", "", &[]).unwrap();
-        store.add_document("/new", "2.md", "", &[]).unwrap();
+        let document = |name: &str| Document {
+            name: name.into(),
+            ..Document::default()
+        };
+        store.add_document("/new", &document("1.md"), "").unwrap();
+        store.add_document("/new", &document("2.md"), "").unwrap();
         store.remove_document("/new", "1.md").unwrap();
-        assert!(store.add_document("/unknown", "1.md", "", &[]).is_err());
+        assert!(
+            store
+                .add_document("/unknown", &document("1.md"), "")
+                .is_err()
+        );
         assert_eq!(store.documents("/new").unwrap(), ["2.md".into()].into());
         store.set_status("/new", Status::Disabled).unwrap();
         assert!(store.documents("/new").unwrap().is_empty());

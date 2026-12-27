@@ -192,11 +192,11 @@ impl Manage {
                     Step::Embed(job) => {
                         // This mostly waits for the network, so it shouldn't
                         // take up the threads that scans need.
-                        let chunks = smol::unblock(job).await;
+                        let document = smol::unblock(job).await;
                         let finished = this.update(cx, |this, cx| {
                             let finished = this.catalog.update(cx, |catalog, cx| {
                                 cx.notify();
-                                catalog.finish_document(&path, chunks)
+                                catalog.finish_document(&path, document)
                             });
                             this.show_error(finished, cx).is_some()
                         });

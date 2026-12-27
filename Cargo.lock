@@ -2565,6 +2565,7 @@ dependencies = [
  "jiff",
  "serde",
  "serde_json",
+ "sha2",
  "smol",
  "sqlx",
  "tempfile",

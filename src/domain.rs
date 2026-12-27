@@ -10,7 +10,7 @@ mod item;
 mod tag;
 
 pub use chunks::{Chunk, split};
-pub use documents::{ReadError, Scan, ScanError, is_document};
+pub use documents::{Contents, Document, ReadError, Scan, ScanError, is_document};
 pub use filter::{CreatedRange, ItemFilter};
 pub use item::{ItemRecord, MAX_TAGS, Status, check_details, simplified_path};
 pub use tag::{Color, Tag};

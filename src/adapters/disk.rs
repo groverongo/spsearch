@@ -1,10 +1,11 @@
 use std::{fs, io, path::Path};
 
+use sha2::{Digest, Sha256};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::{
     application::ports::DocumentSource,
-    domain::{ReadError, Scan, ScanError, is_document},
+    domain::{Contents, ReadError, Scan, ScanError, is_document},
 };
 
 /// Finds documents in directories on disk.
@@ -29,13 +30,16 @@ impl DocumentSource for Disk {
         directory: &Path,
         mount_point: Option<&str>,
         name: &str,
-    ) -> Result<String, ReadError> {
-        let text = fs::read(directory.join(name));
+    ) -> Result<Contents, ReadError> {
+        let bytes = fs::read(directory.join(name));
         // An unmounted drive looks as if the document had been deleted.
         self.check_directory(directory, mount_point)
             .map_err(ReadError::Directory)?;
-        let text = text.map_err(|error| ReadError::Document(error.to_string()))?;
-        Ok(String::from_utf8_lossy(&text).into_owned())
+        let bytes = bytes.map_err(|error| ReadError::Document(error.to_string()))?;
+        Ok(Contents {
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            hash: Sha256::digest(&bytes).to_vec(),
+        })
     }
 }
 
@@ -211,7 +215,7 @@ mod tests {
         let directory = directory_with(&["sub/a.txt"]);
         let read = |name| Disk.read_document(directory.path(), None, name);
         fs::write(directory.path().join("sub/a.txt"), b"caf\xE9 \xC3\xA9").unwrap();
-        assert_eq!(read("sub/a.txt").unwrap(), "caf\u{FFFD} é");
+        assert_eq!(read("sub/a.txt").unwrap().text, "caf\u{FFFD} é");
         assert!(matches!(read("missing.md"), Err(ReadError::Document(_))));
 
         let missing = directory.path().join("missing");
@@ -219,6 +223,21 @@ mod tests {
             Disk.read_document(&missing, None, "a.md"),
             Err(ReadError::Directory(ScanError::NotFound))
         );
+    }
+
+    #[test]
+    fn documents_are_hashed_with_sha_256() {
+        let directory = directory_with(&["a.md"]);
+        let hash = |contents: &str| {
+            fs::write(directory.path().join("a.md"), contents).unwrap();
+            let contents = Disk.read_document(directory.path(), None, "a.md");
+            contents.unwrap().hash
+        };
+        // The database keeps these, so they mustn't change.
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let digits = hash("abc").into_iter().map(|byte| format!("{byte:02x}"));
+        assert_eq!(digits.collect::<String>(), expected);
+        assert_ne!(hash("abc"), hash("abd"));
     }
 
     #[cfg(unix)]

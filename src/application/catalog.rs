@@ -11,8 +11,8 @@ use jiff::Timestamp;
 
 use super::ports::{DocumentSource, Embedder, Store};
 use crate::domain::{
-    Chunk, Color, ItemRecord, ReadError, Scan, ScanError, Status, Tag, check_details,
-    simplified_path, split,
+    Chunk, Color, Contents, Document, ItemRecord, ReadError, Scan, ScanError, Status, Tag,
+    check_details, simplified_path, split,
 };
 
 /// All items, and all tags they can have.
@@ -86,9 +86,9 @@ pub enum Step {
     Done,
 }
 
-pub type EmbedJob = Box<dyn FnOnce() -> Result<Vec<Chunk>, EmbedError> + Send>;
+pub type EmbedJob = Box<dyn FnOnce() -> Result<Document, EmbedError> + Send>;
 
-/// Why there are no chunks of a document.
+/// Why a document has no chunks.
 #[derive(Debug)]
 pub enum EmbedError {
     Read(ReadError),
@@ -235,30 +235,37 @@ impl Catalog {
         move || run(source.as_ref(), &path, mount_point.as_deref())
     }
 
-    /// Prepares the chunks of a document of the item at `path`.
+    /// Prepares a document of the item at `path` with its chunks.
     fn embed_job(&self, path: &str, name: &str) -> EmbedJob {
         let name = name.to_owned();
-        let title = name.clone();
+        let to_read = name.clone();
         let read = self.source_job(path, move |source, path, mount_point| {
-            source.read_document(path, mount_point, &name)
+            source.read_document(path, mount_point, &to_read)
         });
         let embedder = Arc::clone(&self.embedder);
         Box::new(move || {
-            let texts = split(&read().map_err(EmbedError::Read)?);
-            if texts.is_empty() {
-                return Ok(Vec::new());
-            }
-            let embeddings = embedder
-                .embed(&title, &texts)
-                .map_err(|error| EmbedError::Embedder(error.to_string()))?;
+            let Contents { text, hash } = read().map_err(EmbedError::Read)?;
+            let ranges = split(&text);
+            let texts = ranges.iter().map(|range| text[range.clone()].to_owned());
+            let texts: Vec<_> = texts.collect();
+            let embeddings = if texts.is_empty() {
+                Vec::new()
+            } else {
+                embedder
+                    .embed(&name, &texts)
+                    .map_err(|error| EmbedError::Embedder(error.to_string()))?
+            };
             if embeddings.len() != texts.len() {
                 let message = "There isn't one embedding for each chunk";
                 return Err(EmbedError::Embedder(message.into()));
             }
-            let chunks = texts.into_iter().zip(embeddings);
-            Ok(chunks
-                .map(|(text, embedding)| Chunk { text, embedding })
-                .collect())
+            let chunks = ranges.into_iter().zip(embeddings);
+            let chunks = chunks.map(|(range, embedding)| Chunk { range, embedding });
+            Ok(Document {
+                name,
+                hash,
+                chunks: chunks.collect(),
+            })
         })
     }
 
@@ -402,14 +409,13 @@ impl Catalog {
         }
     }
 
-    /// Registers the document of the item at `path` that [`Self::process_next`]
-    /// returned a job for, and saves it with the resulting `chunks`. If only this
-    /// document couldn't be read, it's skipped. Other errors are like those of
-    /// [`Self::process_next`].
+    /// Registers the `document` of the item at `path` that resulted from a job of
+    /// [`Self::process_next`]. If only this document couldn't be read, it's
+    /// skipped. Other errors are like those of [`Self::process_next`].
     pub fn finish_document(
         &mut self,
         path: &str,
-        chunks: Result<Vec<Chunk>, EmbedError>,
+        document: Result<Document, EmbedError>,
     ) -> Result<(), String> {
         let Some(processing) = self.processing.get_mut(path) else {
             return Err("This directory isn't being processed".into());
@@ -417,10 +423,10 @@ impl Catalog {
         let Some(Change::Add(name)) = processing.remaining.front() else {
             return Err("There is no document to register".into());
         };
-        match chunks {
-            Ok(chunks) => {
+        match document {
+            Ok(document) => {
                 let approach = self.embedder.approach();
-                let added = self.store.add_document(path, name, approach, &chunks);
+                let added = self.store.add_document(path, &document, approach);
                 self.finish_change(path, added)
             }
             Err(EmbedError::Read(ReadError::Document(error))) => {
@@ -586,6 +592,13 @@ mod tests {
         domain::MAX_TAGS,
     };
 
+    fn contents(text: &str) -> Contents {
+        Contents {
+            text: text.into(),
+            hash: text.into(),
+        }
+    }
+
     /// Finds no documents, but fails if there is an error.
     struct FakeSource(Option<ScanError>);
 
@@ -605,10 +618,10 @@ mod tests {
             directory: &Path,
             mount_point: Option<&str>,
             name: &str,
-        ) -> Result<String, ReadError> {
+        ) -> Result<Contents, ReadError> {
             self.check_directory(directory, mount_point)
                 .map_err(ReadError::Directory)?;
-            Ok(name.to_owned())
+            Ok(contents(name))
         }
     }
 
@@ -926,12 +939,12 @@ mod tests {
             _: &Path,
             _: Option<&str>,
             name: &str,
-        ) -> Result<String, ReadError> {
+        ) -> Result<Contents, ReadError> {
             match name {
                 "locked" | "secret" => Err(ReadError::Document("Permission denied".into())),
                 "unmounted" => Err(ReadError::Directory(ScanError::NotMounted("/mnt".into()))),
-                "blank" => Ok(" \n".into()),
-                _ => Ok(name.into()),
+                "blank" => Ok(contents(" \n")),
+                _ => Ok(contents(name)),
             }
         }
     }
@@ -1032,7 +1045,7 @@ mod tests {
             fn documents(&mut self, _: &str) -> io::Result<HashSet<String>> {
                 Ok(HashSet::new())
             }
-            fn add_document(&mut self, _: &str, _: &str, _: &str, _: &[Chunk]) -> io::Result<()> {
+            fn add_document(&mut self, _: &str, _: &Document, _: &str) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
             fn remove_document(&mut self, _: &str, _: &str) -> io::Result<()> {
@@ -1099,7 +1112,7 @@ mod tests {
             fn documents(&mut self, _: &str) -> io::Result<HashSet<String>> {
                 self.fail_if(Self::Documents).map(|()| HashSet::new())
             }
-            fn add_document(&mut self, _: &str, _: &str, _: &str, _: &[Chunk]) -> io::Result<()> {
+            fn add_document(&mut self, _: &str, _: &Document, _: &str) -> io::Result<()> {
                 Ok(())
             }
             fn remove_document(&mut self, _: &str, _: &str) -> io::Result<()> {

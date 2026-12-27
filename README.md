@@ -25,7 +25,7 @@ Next to its path, each row shows how many of the documents in the directory are 
 
 1. Reads its text and splits it into chunks of up to 2,000 characters, which overlap a little.
 2. Embeds each chunk, which means turning it into numbers that can be compared to find similar text. This uses [Gemini Embedding 2](https://ai.google.dev/gemini-api/docs/embeddings).
-3. Saves the document's name, its chunks and their embeddings.
+3. Saves the document's name and a hash of the file, and where each chunk is in it with its embedding. The text itself isn't saved.
 
 Each document is saved on its own, so if the app closes or embedding fails halfway, press **Process** again to continue with the rest. A document that can't be read is skipped, and its directory stays idle.
 
@@ -76,11 +76,11 @@ erDiagram
     documents ||--o{ chunks : "is split into"
 ```
 
-The chunks of a document are kept in order, with their text and embedding. `approach` says how the embedding was made, such as `gemini-embedding-2/768`, as only embeddings made the same way can be compared.
+The chunks of a document are kept in order, each with its embedding and where its text starts and ends. To get the text, the document has to be read again. If its SHA-256 hash is no longer the one in `documents`, it has changed and the chunks may be somewhere else. `approach` says how the embedding was made, such as `gemini-embedding-2/768`, as only embeddings made the same way can be compared.
 
 ### Changing the database schema
 
-The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0006_add_notes.up.sql`, which makes the change, and `migrations/0006_add_notes.down.sql`, which undoes it.
+The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0007_add_notes.up.sql`, which makes the change, and `migrations/0007_add_notes.down.sql`, which undoes it.
 
 The app uses [sqlx](https://github.com/launchbadge/sqlx) for this. Never edit a migration that's already committed, not even its comments, because the app refuses to open databases that ran the previous version of it.
 

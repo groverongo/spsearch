@@ -1,6 +1,6 @@
 //! Tests of the app together with its adapters, and of the borders between them.
 
-use std::{fs, path::Path};
+use std::{fs, ops::Range, path::Path};
 
 use crate::{
     adapters::{
@@ -8,8 +8,11 @@ use crate::{
         mock::{MockEmbedder, MockStore},
         sqlite::SqliteStore,
     },
-    application::{Catalog, NewItem, Step, ports::Store},
-    domain::{Chunk, Color, ItemRecord, Status, Tag},
+    application::{
+        Catalog, NewItem, Step,
+        ports::{DocumentSource, Store},
+    },
+    domain::{Chunk, Color, Document, ItemRecord, Status, Tag},
 };
 
 fn write_documents(directory: &Path, names: &[&str]) {
@@ -119,10 +122,14 @@ fn interrupted_processing_continues_where_it_stopped() {
 
     let mut store = SqliteStore::open_at(data.path());
     for name in ["1.md", "2.md", "3.md"] {
-        let text = format!("Text of {name}");
-        let embedding = vec![text.len() as f32];
-        let chunk = Chunk { text, embedding };
-        assert_eq!(store.chunks(&path, name), [("mock".into(), chunk)]);
+        let (document, approaches) = store.document(&path, name).unwrap();
+        assert_eq!(approaches, ["mock"]);
+        // The chunks can be found in the file, which hasn't changed since.
+        let contents = Disk.read_document(directory.path(), None, name).unwrap();
+        assert_eq!(document.hash, contents.hash);
+        let text = &contents.text[document.chunks[0].range.clone()];
+        assert_eq!(text, format!("Text of {name}"));
+        assert_eq!(document.chunks[0].embedding, [text.len() as f32]);
     }
 }
 
@@ -162,14 +169,21 @@ fn stores_behave_the_same() {
         document_count: 0,
         mount_point: None,
     };
-    let chunks = |texts: &[&str]| -> Vec<Chunk> {
-        let chunk = |text: &&str| Chunk {
-            text: (*text).into(),
-            embedding: vec![0.1, -1.0],
-        };
-        texts.iter().map(chunk).collect()
+    let document = |name: &str, hash: &[u8], ranges: &[Range<usize>]| Document {
+        name: name.into(),
+        hash: hash.to_vec(),
+        chunks: ranges
+            .iter()
+            .map(|range| Chunk {
+                range: range.clone(),
+                embedding: vec![0.1, -1.0],
+            })
+            .collect(),
     };
-    let (two, one) = (chunks(&["b", "a"]), chunks(&["c"]));
+    let empty = document("1.md", &[], &[]);
+    let unknown = empty.clone();
+    let first = document("2.md", &[1, 2], &[4..9, 0..5]);
+    let second = document("2.md", &[3], &[0..1, 1..2]);
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
@@ -196,20 +210,20 @@ fn stores_behave_the_same() {
         ),
         (
             true,
-            Box::new(|store| store.add_document("/a", "1.md", "x", &[])),
+            Box::new(move |store| store.add_document("/a", &empty, "x")),
         ),
         (
             true,
-            Box::new(move |store| store.add_document("/a", "2.md", "x", &two)),
+            Box::new(move |store| store.add_document("/a", &first, "x")),
         ),
-        // It's already registered, so it keeps its chunks.
+        // It's already registered, so it stays the same.
         (
             true,
-            Box::new(move |store| store.add_document("/a", "2.md", "y", &one)),
+            Box::new(move |store| store.add_document("/a", &second, "y")),
         ),
         (
             false,
-            Box::new(|store| store.add_document("/unknown", "1.md", "x", &[])),
+            Box::new(move |store| store.add_document("/unknown", &unknown, "x")),
         ),
         (true, Box::new(|store| store.remove_document("/a", "1.md"))),
         (true, Box::new(|store| store.remove_document("/b", "1.md"))),
@@ -244,8 +258,8 @@ fn stores_behave_the_same() {
             let documents = (mock.documents(path), sqlite.documents(path));
             assert_eq!(documents.0.unwrap(), documents.1.unwrap(), "change {index}");
             for name in ["1.md", "2.md"] {
-                let chunks = (mock.chunks(path, name), sqlite.chunks(path, name));
-                assert_eq!(chunks.0, chunks.1, "change {index}");
+                let documents = (mock.document(path, name), sqlite.document(path, name));
+                assert_eq!(documents.0, documents.1, "change {index}");
             }
         }
     }

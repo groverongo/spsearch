@@ -3,7 +3,7 @@
 
 use std::{collections::HashSet, io, path::Path};
 
-use crate::domain::{Chunk, ItemRecord, ReadError, Scan, ScanError, Status, Tag};
+use crate::domain::{Contents, Document, ItemRecord, ReadError, Scan, ScanError, Status, Tag};
 
 /// Keeps items, their documents with chunks, and tags.
 pub trait Store {
@@ -24,18 +24,12 @@ pub trait Store {
     /// The names of all documents registered for the item at `path`.
     fn documents(&mut self, path: &str) -> io::Result<HashSet<String>>;
     /// Registers a document of the item at `path`, which must exist, with its
-    /// `chunks` in order. Their embeddings were made with `approach`. If the
-    /// document is already registered, it stays as it is.
+    /// chunks in order. Their embeddings were made with `approach`. If there is
+    /// already a document with this name, that one stays as it is.
     ///
     /// Either all of this is saved before it returns or nothing is, so that
     /// processing can continue from there.
-    fn add_document(
-        &mut self,
-        path: &str,
-        name: &str,
-        approach: &str,
-        chunks: &[Chunk],
-    ) -> io::Result<()>;
+    fn add_document(&mut self, path: &str, document: &Document, approach: &str) -> io::Result<()>;
     /// Removes a document of the item at `path` and its chunks, if it's
     /// registered.
     fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()>;
@@ -64,17 +58,18 @@ pub trait DocumentSource: Send + Sync {
     /// - return where the drive is mounted now, if that can be known, as the next
     ///   scan gets it as `mount_point`.
     fn scan(&self, directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError>;
-    /// Reads the text of the document called `name`, as in [`Scan::names`].
+    /// Reads the document called `name`, as in [`Scan::names`].
     ///
     /// This must fail with [`ReadError::Directory`] whenever
     /// [`Self::check_directory`] would, as other documents can't be read then
-    /// either. Characters that aren't valid are replaced rather than refused.
+    /// either. Characters that aren't valid are replaced rather than refused, and
+    /// the same way each time, as chunks are found by their position.
     fn read_document(
         &self,
         directory: &Path,
         mount_point: Option<&str>,
         name: &str,
-    ) -> Result<String, ReadError>;
+    ) -> Result<Contents, ReadError>;
 }
 
 /// Turns text into embeddings, which are vectors that are close to each other
