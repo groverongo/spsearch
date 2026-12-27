@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, PathPromptOptions, Render, Rgba, Role, SharedString,
@@ -7,24 +5,22 @@ use gpui::{
 };
 use jiff::Timestamp;
 
-use super::{
-    catalog::Catalog,
-    item::MAX_TAGS,
-    tag::{TagOption, tag_badge},
-};
+use super::tag::{TagOption, tag_badge, tag_color};
 use crate::{
-    controls::{Icon, Label, TAB_INDEX, action_button, error_message, primary_button},
-    documents::check_directory,
-    store::{ItemRecord, Status, Tag},
-    text_input::{Confirm, TextInput},
-    theme,
+    adapters::ui::{
+        controls::{Icon, Label, TAB_INDEX, action_button, error_message, primary_button},
+        text_input::{Confirm, TextInput},
+        theme,
+    },
+    application::{Catalog, NewItem},
+    domain::{Color, ItemRecord, MAX_TAGS, Tag},
 };
 
 const FORM_WIDTH: f32 = 340.0;
 const TAG_LIST_MAX_HEIGHT: f32 = 200.0;
 const SWATCH_SIZE: f32 = 20.0;
 
-const ADD_ICON: &[u8] = include_bytes!("../../assets/icons/plus.svg");
+const ADD_ICON: &[u8] = include_bytes!("../../../../assets/icons/plus.svg");
 
 /// Emitted when the item was saved or the form was cancelled.
 pub struct FormClosed;
@@ -34,11 +30,11 @@ pub struct ItemForm {
     catalog: Entity<Catalog>,
     focus_handle: FocusHandle,
     /// Path of the item being edited, or nothing when adding one.
-    editing: Option<SharedString>,
+    editing: Option<String>,
     title: Entity<TextInput>,
     /// Only used when adding an item, as paths can't be changed.
     path: Entity<TextInput>,
-    tags: Vec<SharedString>,
+    tags: Vec<String>,
     /// Open while a tag is being created.
     new_tag: Option<NewTag>,
     error: Option<SharedString>,
@@ -87,7 +83,7 @@ impl ItemForm {
     }
 
     /// Path of the item being edited, or nothing when adding one.
-    pub fn editing(&self) -> Option<&SharedString> {
+    pub fn editing(&self) -> Option<&String> {
         self.editing.as_ref()
     }
 
@@ -103,31 +99,17 @@ impl ItemForm {
             cx.notify();
             match &self.editing {
                 Some(path) => catalog.edit_item(path, title, tags),
-                None => {
-                    let item = ItemRecord {
-                        title,
-                        path,
-                        tags,
-                        created_at: Timestamp::now(),
-                        // Every item starts out idle, until it's scanned.
-                        status: Status::Idle,
-                        document_count: 0,
-                        mount_point: None,
-                    };
-                    // Paths can't be corrected later, so refuse wrong ones.
-                    catalog
-                        .check_new_item(&item)
-                        .and_then(|()| {
-                            check_directory(Path::new(item.path.as_str()), None)
-                                .map_err(|error| error.to_string().into())
-                        })
-                        .and_then(|()| catalog.add_item(item))
-                }
+                None => catalog.create_item(NewItem {
+                    title,
+                    path,
+                    tags,
+                    created_at: Timestamp::now(),
+                }),
             }
         });
         match saved {
             Ok(()) => cx.emit(FormClosed),
-            Err(error) => self.error = Some(error),
+            Err(error) => self.error = Some(error.into()),
         }
         cx.notify();
     }
@@ -163,7 +145,7 @@ impl ItemForm {
         .detach();
     }
 
-    fn toggle_tag(&mut self, name: SharedString, cx: &mut Context<Self>) {
+    fn toggle_tag(&mut self, name: String, cx: &mut Context<Self>) {
         self.error = None;
         if let Some(index) = self.tags.iter().position(|tag| *tag == name) {
             self.tags.remove(index);
@@ -204,7 +186,7 @@ impl ItemForm {
         let tag = Tag {
             name: name.clone(),
             description: trimmed(&new_tag.description, cx),
-            color: rgb(new_tag.color),
+            color: Color::from_rgb(new_tag.color),
         };
         let added = self.catalog.update(cx, |catalog, cx| {
             cx.notify();
@@ -216,7 +198,7 @@ impl ItemForm {
                 self.toggle_tag(name, cx);
             }
             Err(error) => {
-                new_tag.error = Some(error);
+                new_tag.error = Some(error.into());
                 cx.notify();
             }
         }
@@ -246,7 +228,7 @@ impl ItemForm {
         let chosen: Vec<_> = self
             .tags
             .iter()
-            .map(|name| tag_badge(name.clone(), catalog.tag_color(name)))
+            .map(|name| tag_badge(name.clone(), tag_color(catalog, name)))
             .collect();
         let tags = catalog.tags().to_vec();
         let options = tags.into_iter().map(|tag| {
@@ -342,8 +324,8 @@ impl ItemForm {
     }
 }
 
-fn trimmed(input: &Entity<TextInput>, cx: &App) -> SharedString {
-    input.read(cx).text().trim().to_owned().into()
+fn trimmed(input: &Entity<TextInput>, cx: &App) -> String {
+    input.read(cx).text().trim().to_owned()
 }
 
 fn field(label: impl Into<SharedString>, control: impl IntoElement) -> impl IntoElement {

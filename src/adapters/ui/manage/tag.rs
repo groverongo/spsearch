@@ -1,12 +1,16 @@
 use gpui::{
     App, ClickEvent, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba, Role,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb,
+    rgba,
 };
 
 use crate::{
-    controls::{ClickListener, Icon, TAB_INDEX},
-    store::Tag,
-    theme,
+    adapters::ui::{
+        controls::{ClickListener, Icon, TAB_INDEX},
+        theme,
+    },
+    application::Catalog,
+    domain::Tag,
 };
 
 const DOT_SIZE: f32 = 8.0;
@@ -14,10 +18,16 @@ const DOT_GAP: f32 = 8.0;
 /// How strongly a badge is tinted with its tag's color.
 const BADGE_OPACITY: f32 = 0.2;
 
-const SELECTED_ICON: &[u8] = include_bytes!("../../assets/icons/check.svg");
+const SELECTED_ICON: &[u8] = include_bytes!("../../../../assets/icons/check.svg");
+
+/// The color of the tag called `name`, or a neutral one if it's unknown.
+pub fn tag_color(catalog: &Catalog, name: &str) -> Rgba {
+    let color = catalog.tag_color(name);
+    color.map_or(rgb(theme::MUTED_TEXT), |color| rgba(color.0))
+}
 
 /// A tag's name in its color.
-pub fn tag_badge(name: SharedString, color: Rgba) -> impl IntoElement {
+pub fn tag_badge(name: impl Into<SharedString>, color: Rgba) -> impl IntoElement {
     div()
         .flex_shrink_0()
         .px_2()
@@ -25,7 +35,7 @@ pub fn tag_badge(name: SharedString, color: Rgba) -> impl IntoElement {
         .bg(color.opacity(BADGE_OPACITY))
         .text_xs()
         .text_color(color)
-        .child(name)
+        .child(name.into())
 }
 
 /// An entry in the list of tags to filter by.
@@ -57,11 +67,12 @@ impl RenderOnce for TagOption {
             description,
             color,
         } = self.tag;
+        let name = SharedString::from(name);
         let dot = div()
             .flex_shrink_0()
             .size(px(DOT_SIZE))
             .rounded_full()
-            .bg(color);
+            .bg(rgba(color.0));
 
         div()
             .id(name.clone())
@@ -107,5 +118,18 @@ impl RenderOnce for TagOption {
             .when(self.selected, |option| {
                 option.child(Icon::new(SELECTED_ICON, theme::TEXT))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::Color;
+
+    #[test]
+    fn tags_are_drawn_in_the_color_that_was_chosen() {
+        for color in theme::TAG_COLORS {
+            assert_eq!(rgba(Color::from_rgb(color).0), rgb(color));
+        }
     }
 }

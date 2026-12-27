@@ -1,56 +1,27 @@
-//! Finds the documents in a directory on disk. It knows nothing about which of
-//! them are registered, or where that is kept.
+use std::{fs, io, path::Path};
 
-use std::{
-    collections::HashSet,
-    fmt, fs, io,
-    path::{Path, PathBuf},
-};
-
-use gpui::SharedString;
 use walkdir::{DirEntry, WalkDir};
 
-/// Which files count as documents, in lowercase. Directories with files of a
-/// type added here become idle the next time they're scanned.
-const EXTENSIONS: [&str; 3] = ["txt", "md", "json"];
+use crate::{
+    application::ports::DocumentSource,
+    domain::{Scan, ScanError, is_document},
+};
 
-/// The documents found in a directory and its subfolders.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Scan {
-    /// Paths of the documents, relative to the directory.
-    pub names: HashSet<SharedString>,
-    /// What couldn't be read, relative to the directory and spelled as in
-    /// `names`. There may be documents in it.
-    pub unreadable: Vec<PathBuf>,
-    /// Where the drive with the directory is mounted, if that's known.
-    pub mount_point: Option<SharedString>,
-}
+/// Finds documents in directories on disk.
+pub struct Disk;
 
-/// How the documents on disk differ from the registered ones.
-#[derive(Debug, Default, PartialEq)]
-pub struct Changes {
-    pub new: Vec<SharedString>,
-    pub deleted: Vec<SharedString>,
-}
+impl DocumentSource for Disk {
+    fn check_directory(
+        &self,
+        directory: &Path,
+        mount_point: Option<&str>,
+    ) -> Result<(), ScanError> {
+        check_directory_with(directory, mount_point, is_mount_point)
+    }
 
-/// Why a directory can't be scanned. This says nothing about its documents.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ScanError {
-    /// Nothing is mounted at this path, where the directory's drive used to be.
-    NotMounted(SharedString),
-    NotFound,
-    Unreadable(SharedString),
-}
-
-impl fmt::Display for ScanError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotMounted(mount_point) => {
-                write!(formatter, "No drive is mounted at {mount_point}")
-            }
-            Self::NotFound => write!(formatter, "Folder not found"),
-            Self::Unreadable(error) => write!(formatter, "Couldn't read the folder: {error}"),
-        }
+    /// Leaves out hidden files and folders, and symbolic links.
+    fn scan(&self, directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError> {
+        scan_with(directory, mount_point, is_mount_point)
     }
 }
 
@@ -58,38 +29,9 @@ impl From<io::Error> for ScanError {
     fn from(error: io::Error) -> Self {
         match error.kind() {
             io::ErrorKind::NotFound => Self::NotFound,
-            _ => Self::Unreadable(error.to_string().into()),
+            _ => Self::Unreadable(error.to_string()),
         }
     }
-}
-
-impl Scan {
-    /// Compares the documents found with the `registered` ones, in the order of
-    /// their names. Those in folders that couldn't be read aren't deleted.
-    pub fn changes(&self, registered: &HashSet<SharedString>) -> Changes {
-        let is_readable = |name: &SharedString| {
-            let name = Path::new(name.as_str());
-            !self.unreadable.iter().any(|path| name.starts_with(path))
-        };
-        let new = self.names.difference(registered).cloned();
-        let deleted = registered.difference(&self.names).cloned();
-        let mut changes = Changes {
-            new: new.collect(),
-            deleted: deleted.filter(is_readable).collect(),
-        };
-        changes.new.sort_unstable();
-        changes.deleted.sort_unstable();
-        changes
-    }
-}
-
-/// Checks that `directory` can be read, and that its drive is mounted if it was
-/// last seen at `mount_point`.
-///
-/// An unmounted drive usually leaves an empty folder, which would otherwise look
-/// as if all documents had been deleted.
-pub fn check_directory(directory: &Path, mount_point: Option<&str>) -> Result<(), ScanError> {
-    check_directory_with(directory, mount_point, is_mount_point)
 }
 
 fn check_directory_with(
@@ -100,16 +42,10 @@ fn check_directory_with(
     if let Some(mount_point) = mount_point
         && !is_mount_point(Path::new(mount_point))
     {
-        return Err(ScanError::NotMounted(mount_point.to_owned().into()));
+        return Err(ScanError::NotMounted(mount_point.to_owned()));
     }
     fs::read_dir(directory)?;
     Ok(())
-}
-
-/// Finds all documents in `directory`, apart from hidden files and folders and
-/// symbolic links. `mount_point` is where its drive was last seen.
-pub fn scan(directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError> {
-    scan_with(directory, mount_point, is_mount_point)
 }
 
 /// Lets tests unmount drives halfway, through `is_mount_point`.
@@ -133,7 +69,7 @@ fn scan_with(
     for entry in WalkDir::new(directory).into_iter().filter_entry(is_shown) {
         match entry {
             Ok(entry) if entry.file_type().is_file() && is_document(entry.path()) => {
-                scan.names.insert(relative(entry.path()).into());
+                scan.names.insert(relative(entry.path()));
             }
             Ok(_) => {}
             // An empty path stands for the whole directory.
@@ -154,29 +90,21 @@ fn is_hidden(entry: &DirEntry) -> bool {
     entry.file_name().as_encoded_bytes().starts_with(b".")
 }
 
-fn is_document(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| {
-        EXTENSIONS
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    })
-}
-
 /// The folder at which the drive with `path` is mounted. This is only known on
 /// Unix; elsewhere, directories on a missing drive aren't found.
 #[cfg(unix)]
 fn find_mount_point(
     path: &Path,
     is_mount_point: impl Fn(&Path) -> bool,
-) -> io::Result<Option<SharedString>> {
+) -> io::Result<Option<String>> {
     // The mount point is above what links lead to rather than above the links.
     let path = path.canonicalize()?;
     let mount_point = path.ancestors().find(|path| is_mount_point(path));
-    Ok(mount_point.map(|path| path.to_string_lossy().into_owned().into()))
+    Ok(mount_point.map(|path| path.to_string_lossy().into_owned()))
 }
 
 #[cfg(not(unix))]
-fn find_mount_point(_: &Path, _: impl Fn(&Path) -> bool) -> io::Result<Option<SharedString>> {
+fn find_mount_point(_: &Path, _: impl Fn(&Path) -> bool) -> io::Result<Option<String>> {
     Ok(None)
 }
 
@@ -202,9 +130,15 @@ fn is_mount_point(_: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
-    fn names(names: &[&'static str]) -> HashSet<SharedString> {
+    fn scan(directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError> {
+        Disk.scan(directory, mount_point)
+    }
+
+    fn names(names: &[&'static str]) -> HashSet<String> {
         names.iter().map(|name| (*name).into()).collect()
     }
 
@@ -250,32 +184,6 @@ mod tests {
     }
 
     #[test]
-    fn changes_are_what_differs_in_order() {
-        let scan = Scan {
-            names: names(&["b", "a", "kept"]),
-            ..Scan::default()
-        };
-        let changes = scan.changes(&names(&["kept", "z", "y"]));
-        assert_eq!(changes.new, ["a", "b"]);
-        assert_eq!(changes.deleted, ["y", "z"]);
-        assert_eq!(scan.changes(&scan.names), Changes::default());
-    }
-
-    #[test]
-    fn documents_in_unreadable_folders_are_not_deleted() {
-        let mut scan = Scan {
-            unreadable: vec!["locked".into()],
-            ..Scan::default()
-        };
-        let registered = names(&["locked/a.md", "locked2/a.md", "b.md"]);
-        let deleted = scan.changes(&registered).deleted;
-        assert_eq!(deleted, ["b.md", "locked2/a.md"]);
-
-        scan.unreadable = vec![PathBuf::new()];
-        assert_eq!(scan.changes(&registered), Changes::default());
-    }
-
-    #[test]
     fn missing_folders_and_files_cannot_be_scanned() {
         let directory = directory_with(&["a.md"]);
         let missing = scan(&directory.path().join("missing"), None);
@@ -309,7 +217,7 @@ mod tests {
         for scanned in [drive.clone(), drive.join("missing")] {
             assert_eq!(
                 scan(&scanned, Some(mount_point)),
-                Err(ScanError::NotMounted(mount_point.to_owned().into()))
+                Err(ScanError::NotMounted(mount_point.to_owned()))
             );
         }
 
@@ -355,7 +263,7 @@ mod tests {
             fs::set_permissions(&folder, fs::Permissions::from_mode(UNLOCKED)).unwrap();
             let scan = scan.unwrap();
             assert_eq!(scan.unreadable.len(), usize::from(is_locked));
-            assert_eq!(scan.changes(&registered), Changes::default());
+            assert_eq!(scan.changes(&registered), Default::default());
         }
     }
 
@@ -377,7 +285,7 @@ mod tests {
                 |path: &Path| path == Path::new("/") || (path == drive && is_mounted.take());
             assert_eq!(
                 scan_with(&drive, Some(last_seen), is_mount_point),
-                Err(ScanError::NotMounted(mount_point.to_owned().into()))
+                Err(ScanError::NotMounted(mount_point.to_owned()))
             );
         }
     }

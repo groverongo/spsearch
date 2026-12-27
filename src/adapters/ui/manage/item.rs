@@ -8,24 +8,23 @@ use jiff::tz::TimeZone;
 
 use super::{
     DATE_TIME_FORMAT,
-    catalog::{Catalog, Check, CheckError},
-    tag::tag_badge,
+    tag::{tag_badge, tag_color},
 };
 use crate::{
-    controls::{ClickListener, Icon, Label, action_button, error_message, locked_button},
-    documents::ScanError,
-    store::{ItemRecord, Status},
-    theme,
+    adapters::ui::{
+        controls::{ClickListener, Icon, Label, action_button, error_message, locked_button},
+        theme,
+    },
+    application::{Catalog, Check, CheckError},
+    domain::{ItemRecord, MAX_TAGS, ScanError, Status},
 };
 
-pub const MAX_TAGS: usize = 5;
-
-const ENABLED_ICON: &[u8] = include_bytes!("../../assets/icons/folder-check.svg");
-const DISABLED_ICON: &[u8] = include_bytes!("../../assets/icons/folder-x.svg");
-const NOT_MOUNTED_ICON: &[u8] = include_bytes!("../../assets/icons/unplug.svg");
-const OPEN_ICON: &[u8] = include_bytes!("../../assets/icons/folder-open.svg");
-const EDIT_ICON: &[u8] = include_bytes!("../../assets/icons/pencil.svg");
-const PROCESSING_ICON: &[u8] = include_bytes!("../../assets/icons/loader-circle.svg");
+const ENABLED_ICON: &[u8] = include_bytes!("../../../../assets/icons/folder-check.svg");
+const DISABLED_ICON: &[u8] = include_bytes!("../../../../assets/icons/folder-x.svg");
+const NOT_MOUNTED_ICON: &[u8] = include_bytes!("../../../../assets/icons/unplug.svg");
+const OPEN_ICON: &[u8] = include_bytes!("../../../../assets/icons/folder-open.svg");
+const EDIT_ICON: &[u8] = include_bytes!("../../../../assets/icons/pencil.svg");
+const PROCESSING_ICON: &[u8] = include_bytes!("../../../../assets/icons/loader-circle.svg");
 
 impl Status {
     pub fn label(self) -> &'static str {
@@ -33,15 +32,6 @@ impl Status {
             Status::Enabled => "Enabled",
             Status::Idle => "Idle",
             Status::Disabled => "Disabled",
-        }
-    }
-
-    /// The status after pressing the button on a directory's row.
-    pub fn toggled(self) -> Self {
-        match self {
-            Status::Enabled | Status::Idle => Status::Disabled,
-            // Like new items, it starts out idle.
-            Status::Disabled => Status::Idle,
         }
     }
 
@@ -99,7 +89,7 @@ impl Item {
         on_edit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        let tag_colors = record.tags.iter().map(|tag| catalog.tag_color(tag));
+        let tag_colors = record.tags.iter().map(|tag| tag_color(catalog, tag));
         Self {
             tag_colors: tag_colors.collect(),
             check: catalog.check(&record.path).cloned(),
@@ -305,7 +295,7 @@ impl RenderOnce for Item {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manage::catalog::Pending;
+    use crate::application::Pending;
 
     #[test]
     fn registered_documents_are_counted_out_of_those_on_disk() {

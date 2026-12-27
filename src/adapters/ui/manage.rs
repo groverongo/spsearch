@@ -1,12 +1,10 @@
-mod catalog;
 mod date_range_picker;
-mod filter;
 mod item;
 mod item_form;
 mod tag;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::HashMap,
     ops::Range,
     path::Path,
     rc::Rc,
@@ -20,15 +18,15 @@ use gpui::{
 };
 use jiff::tz::TimeZone;
 
-use crate::{
+use super::{
     controls::{Icon, Label, action_button, error_message, popover, toggle_button},
-    documents::{self, Scan, ScanError},
-    store::{ItemRecord, Status},
     theme,
 };
-pub use catalog::Catalog;
+use crate::{
+    application::{Catalog, ScanQueue},
+    domain::{ItemFilter, ItemRecord, Scan, ScanError, Status},
+};
 use date_range_picker::{DateRangePicker, RangeChanged};
-use filter::ItemFilter;
 use item::Item;
 use item_form::{FormClosed, ItemForm};
 use tag::TagOption;
@@ -38,18 +36,16 @@ const DATE_TIME_FORMAT: &str = "%-d %b %Y, %H:%M";
 /// and how long to leave for everything else in between.
 const PROCESSING_SLICE: Duration = Duration::from_millis(8);
 const PROCESSING_PAUSE: Duration = Duration::from_millis(4);
-/// How many directories to scan at the same time.
-const MAX_SCANS: usize = 4;
 /// How far beyond the visible part of the list to measure rows. They aren't
 /// drawn, but scrolling to the next one with Tab takes its height.
 const LIST_OVERDRAW: f32 = 200.0;
 const TAG_LIST_WIDTH: f32 = 260.0;
 const TAG_LIST_MAX_HEIGHT: f32 = 280.0;
 
-const TAGS_ICON: &[u8] = include_bytes!("../assets/icons/tags.svg");
-const CREATED_ICON: &[u8] = include_bytes!("../assets/icons/calendar-range.svg");
-const ADD_ICON: &[u8] = include_bytes!("../assets/icons/plus.svg");
-const CLEAR_ICON: &[u8] = include_bytes!("../assets/icons/funnel-x.svg");
+const TAGS_ICON: &[u8] = include_bytes!("../../../assets/icons/tags.svg");
+const CREATED_ICON: &[u8] = include_bytes!("../../../assets/icons/calendar-range.svg");
+const ADD_ICON: &[u8] = include_bytes!("../../../assets/icons/plus.svg");
+const CLEAR_ICON: &[u8] = include_bytes!("../../../assets/icons/funnel-x.svg");
 
 /// The Manage page: a table of items below a row of filters.
 pub struct Manage {
@@ -66,13 +62,11 @@ pub struct Manage {
     shown: Vec<Rc<ItemRecord>>,
     list: ListState,
     /// Contains the focus while a button of the row has it, by path.
-    row_focus: HashMap<SharedString, FocusHandle>,
+    row_focus: HashMap<String, FocusHandle>,
     /// What had the focus when the page was last drawn.
     last_focus: Option<FocusHandle>,
-    /// Paths of the items to scan, starting with the most urgent. Those in view
-    /// move to the front when they're drawn.
-    scan_queue: VecDeque<SharedString>,
-    scanning: HashSet<SharedString>,
+    /// The items in view move to the front when they're drawn.
+    scans: ScanQueue,
 }
 
 enum FilterPopover {
@@ -108,8 +102,7 @@ impl Manage {
             list: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
             row_focus: HashMap::new(),
             last_focus: None,
-            scan_queue: VecDeque::new(),
-            scanning: HashSet::new(),
+            scans: ScanQueue::default(),
         };
         this.scan_unchecked(cx);
         this
@@ -122,49 +115,27 @@ impl Manage {
 
     /// Scans the items for which `is_needed`, apart from those that can't be
     /// scanned now or are about to be.
-    fn scan_where(
-        &mut self,
-        cx: &mut Context<Self>,
-        is_needed: impl Fn(&Catalog, &SharedString) -> bool,
-    ) {
+    fn scan_where(&mut self, cx: &mut Context<Self>, is_needed: impl Fn(&Catalog, &str) -> bool) {
         let catalog = self.catalog.read(cx);
-        let waiting: HashSet<&SharedString> = self.scan_queue.iter().collect();
-        let needed: Vec<_> = catalog
-            .items()
-            .iter()
-            .map(|item| &item.path)
-            .filter(|path| {
-                !self.scanning.contains(*path)
-                    && !waiting.contains(path)
-                    && is_needed(catalog, path)
-                    && catalog.can_be_scanned(path)
-            })
-            .cloned()
-            .collect();
-        self.scan_queue.extend(needed);
+        self.scans
+            .add_where(catalog, |path| is_needed(catalog, path));
         self.run_scans(cx);
     }
 
     /// Starts as many of the waiting scans as allowed.
     fn run_scans(&mut self, cx: &mut Context<Self>) {
-        while self.scanning.len() < MAX_SCANS
-            && let Some(path) = self.scan_queue.pop_front()
-        {
-            if !self.catalog.read(cx).can_be_scanned(&path) {
-                continue;
-            }
-            self.scanning.insert(path.clone());
+        while let Some(path) = self.scans.start_next(self.catalog.read(cx)) {
             let scan = self.scan(&path, cx);
             cx.spawn(async move |this, cx| {
                 let scan = scan.await;
                 this.update(cx, |this, cx| {
-                    this.scanning.remove(&path);
+                    this.scans.finish(&path);
                     let applied = this.catalog.update(cx, |catalog, cx| {
                         cx.notify();
                         catalog.apply_scan(&path, scan)
                     });
                     if let Err(error) = applied {
-                        this.error = Some(error);
+                        this.error = Some(error.into());
                     }
                     this.run_scans(cx);
                 })
@@ -176,7 +147,7 @@ impl Manage {
     }
 
     /// Looks for the documents of the item at `path`, without blocking.
-    fn scan(&self, path: &SharedString, cx: &Context<Self>) -> Task<Result<Scan, ScanError>> {
+    fn scan(&self, path: &str, cx: &Context<Self>) -> Task<Result<Scan, ScanError>> {
         let scan = self.catalog.read(cx).scan_job(path);
         cx.background_executor().spawn(async move { scan() })
     }
@@ -190,12 +161,12 @@ impl Manage {
 
     /// Registers the documents of the item at `path` one by one, and then enables
     /// it. It's locked meanwhile.
-    fn process(&mut self, path: SharedString, cx: &mut Context<Self>) {
+    fn process(&mut self, path: String, cx: &mut Context<Self>) {
         let started = self.catalog.update(cx, |catalog, cx| {
             cx.notify();
             catalog.start_processing(&path)
         });
-        self.error = started.err();
+        self.error = started.err().map(Into::into);
         cx.notify();
         if self.error.is_some() {
             return;
@@ -245,31 +216,24 @@ impl Manage {
     }
 
     /// Shows the error if processing stopped because of one.
-    fn keep_going(&mut self, result: Result<bool, SharedString>, cx: &mut Context<Self>) -> bool {
+    fn keep_going(&mut self, result: Result<bool, String>, cx: &mut Context<Self>) -> bool {
         result.unwrap_or_else(|error| {
-            self.error = Some(error);
+            self.error = Some(error.into());
             cx.notify();
             false
         })
     }
 
     /// Opens the directory at `path` in the system's file manager.
-    fn open_folder(&mut self, path: SharedString, cx: &mut Context<Self>) {
+    fn open_folder(&mut self, path: String, cx: &mut Context<Self>) {
         self.error = None;
         cx.notify();
-        let item = self.catalog.read(cx).item(&path);
-        let mount_point = item.and_then(|item| item.mount_point.clone());
-        let checked =
-            cx.background_executor().spawn({
-                let path = path.clone();
-                async move {
-                    documents::check_directory(Path::new(path.as_str()), mount_point.as_deref())
-                }
-            });
+        let check = self.catalog.read(cx).check_job(&path);
+        let checked = cx.background_executor().spawn(async move { check() });
         cx.spawn(async move |this, cx| {
             let checked = checked.await;
             this.update(cx, |this, cx| match checked {
-                Ok(()) => cx.open_with_system(Path::new(path.as_str())),
+                Ok(()) => cx.open_with_system(Path::new(&path)),
                 Err(error) => {
                     this.error = Some(format!("Couldn't open {path}: {error}").into());
                     cx.notify();
@@ -286,7 +250,7 @@ impl Manage {
             cx.notify();
             catalog.toggle_disabled(path)
         });
-        self.error = toggled.err();
+        self.error = toggled.err().map(Into::into);
         cx.notify();
     }
 
@@ -539,11 +503,7 @@ impl Manage {
         let Some(focus) = self.row_focus.get(&item.path).cloned() else {
             return div().into_any_element();
         };
-        if let Some(position) = self.scan_queue.iter().position(|path| *path == item.path)
-            && let Some(path) = self.scan_queue.remove(position)
-        {
-            self.scan_queue.push_front(path);
-        }
+        self.scans.prioritize(&item.path);
 
         let path = item.path.clone();
         let process = cx.listener(move |this, _, _, cx| this.process(path.clone(), cx));
