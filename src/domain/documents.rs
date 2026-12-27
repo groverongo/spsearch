@@ -4,6 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::chunks::Chunk;
+
 /// Which files count as documents, in lowercase. Directories with files of a
 /// type added here become idle the next time they're scanned.
 const EXTENSIONS: [&str; 3] = ["txt", "md", "json"];
@@ -13,11 +15,30 @@ const EXTENSIONS: [&str; 3] = ["txt", "md", "json"];
 pub struct Scan {
     /// Paths of the documents, relative to the directory.
     pub names: HashSet<String>,
-    /// What couldn't be read, relative to the directory and spelled as in
-    /// `names`. There may be documents in it.
+    /// Files and folders that couldn't be read, relative to the directory and
+    /// spelled as in `names`. There may be documents in the folders.
     pub unreadable: Vec<PathBuf>,
     /// Where the drive with the directory is mounted, if that's known.
     pub mount_point: Option<String>,
+}
+
+/// What is kept of a document. That doesn't include its text, only where the
+/// chunks are in it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Document {
+    /// Its path, relative to the directory.
+    pub name: String,
+    /// The hash of the [`Contents`] that the chunks were made from.
+    pub hash: Vec<u8>,
+    pub chunks: Vec<Chunk>,
+}
+
+/// What a document has in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Contents {
+    pub text: String,
+    /// Differs from that of any other contents.
+    pub hash: Vec<u8>,
 }
 
 /// How the documents on disk differ from the registered ones.
@@ -34,6 +55,15 @@ pub enum ScanError {
     NotMounted(String),
     NotFound,
     Unreadable(String),
+}
+
+/// Why the text of a document can't be read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReadError {
+    /// The whole directory can't be read, so it's of no use to try others in it.
+    Directory(ScanError),
+    /// Only this document can't be read. This is a message for the user.
+    Document(String),
 }
 
 impl fmt::Display for ScanError {

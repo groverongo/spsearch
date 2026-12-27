@@ -125,8 +125,9 @@ fn describe_problem(check: &Check) -> Option<String> {
     match check {
         Ok(pending) if pending.unreadable == 0 => None,
         Ok(pending) => {
-            let folders = counted(pending.unreadable, "subfolder");
-            Some(format!("{folders} couldn't be read"))
+            let files = counted(pending.unreadable, "file");
+            let plural = if pending.unreadable == 1 { "" } else { "s" };
+            Some(format!("{files} or subfolder{plural} couldn't be read"))
         }
         Err(CheckError::Scan(ScanError::NotMounted(mount_point))) => {
             Some(format!("Drive not mounted: mount {mount_point} to process"))
@@ -363,8 +364,11 @@ mod tests {
         let failed_scan = |error| Err(CheckError::Scan(error));
         for (check, expected) in [
             (unreadable(0), None),
-            (unreadable(1), Some("1 subfolder couldn't be read")),
-            (unreadable(2), Some("2 subfolders couldn't be read")),
+            (unreadable(1), Some("1 file or subfolder couldn't be read")),
+            (
+                unreadable(2),
+                Some("2 files or subfolders couldn't be read"),
+            ),
             (
                 failed_scan(ScanError::NotMounted("/mnt".into())),
                 Some("Drive not mounted: mount /mnt to process"),

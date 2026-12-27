@@ -67,7 +67,10 @@ impl ScanQueue {
 mod tests {
     use super::*;
     use crate::{
-        adapters::{disk::Disk, mock::MockStore},
+        adapters::{
+            disk::Disk,
+            mock::{MockEmbedder, MockStore},
+        },
         application::ports::Store,
         domain::{ItemRecord, Status},
     };
@@ -87,7 +90,7 @@ mod tests {
             };
             store.add_item(&item).unwrap();
         }
-        Catalog::load(store, Disk).unwrap()
+        Catalog::load(store, Disk, MockEmbedder).unwrap()
     }
 
     #[test]

@@ -1,1 +1,5 @@
 /target
+# Holds the API key. `.env.template` shows what goes in it.
+/.env
+# The local CodeGraph index.
+/.codegraph/

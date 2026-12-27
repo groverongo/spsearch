@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
+    fmt::Display,
     io,
     path::{Path, PathBuf},
     rc::Rc,
@@ -8,9 +9,10 @@ use std::{
 
 use jiff::Timestamp;
 
-use super::ports::{DocumentSource, Store};
+use super::ports::{DocumentSource, Embedder, Store};
 use crate::domain::{
-    Color, ItemRecord, Scan, ScanError, Status, Tag, check_details, simplified_path,
+    Chunk, Color, Contents, Document, ItemRecord, ReadError, Scan, ScanError, Status, Tag,
+    check_details, simplified_path, split,
 };
 
 /// All items, and all tags they can have.
@@ -30,6 +32,7 @@ pub struct Catalog {
     processing: HashMap<String, Processing>,
     store: Box<dyn Store>,
     source: Arc<dyn DocumentSource>,
+    embedder: Arc<dyn Embedder>,
 }
 
 /// What is needed to add an item.
@@ -68,6 +71,44 @@ struct Processing {
     remaining: VecDeque<Change>,
     /// How many documents there were to register or remove at the start.
     total: usize,
+    /// Why some documents couldn't be read. They're left for the next time.
+    skipped: Vec<String>,
+}
+
+impl Processing {
+    /// A message about the skipped documents of the item called `title`, if
+    /// there are any.
+    fn describe_skipped(&self, title: &str) -> Option<String> {
+        match self.skipped.as_slice() {
+            [] => None,
+            [skipped] => Some(format!("Couldn't read a document of {title}: {skipped}")),
+            [first, ..] => Some(format!(
+                "Couldn't read {} documents of {title}, such as {first}",
+                self.skipped.len()
+            )),
+        }
+    }
+}
+
+/// What processing an item takes next.
+pub enum Step {
+    /// Run this on another thread, as it may take long, and pass its result to
+    /// [`Catalog::finish_document`].
+    Embed(EmbedJob),
+    /// A change was saved, and there may be more to do.
+    Continue,
+    /// The item is enabled and unlocked.
+    Done,
+}
+
+pub type EmbedJob = Box<dyn FnOnce() -> Result<Document, EmbedError> + Send>;
+
+/// Why a document has no chunks.
+#[derive(Debug)]
+pub enum EmbedError {
+    Read(ReadError),
+    /// This is a message for the user.
+    Embedder(String),
 }
 
 enum Change {
@@ -79,6 +120,7 @@ impl Catalog {
     pub fn load(
         mut store: impl Store + 'static,
         source: impl DocumentSource + 'static,
+        embedder: impl Embedder + 'static,
     ) -> io::Result<Self> {
         let (items, tags) = store.load()?;
         Ok(Self {
@@ -88,6 +130,7 @@ impl Catalog {
             processing: HashMap::new(),
             store: Box::new(store),
             source: Arc::new(source),
+            embedder: Arc::new(embedder),
         })
     }
 
@@ -197,15 +240,48 @@ impl Catalog {
     }
 
     /// Passes on where the drive with the item at `path` was last mounted.
-    fn source_job<T>(
-        &self,
-        path: &str,
-        run: fn(&dyn DocumentSource, &Path, Option<&str>) -> T,
-    ) -> impl FnOnce() -> T + Send + use<T> {
+    fn source_job<T, F>(&self, path: &str, run: F) -> impl FnOnce() -> T + Send + use<T, F>
+    where
+        F: FnOnce(&dyn DocumentSource, &Path, Option<&str>) -> T + Send,
+    {
         let mount_point = self.item(path).and_then(|item| item.mount_point.clone());
         let path = PathBuf::from(path);
         let source = Arc::clone(&self.source);
         move || run(source.as_ref(), &path, mount_point.as_deref())
+    }
+
+    /// Prepares a document of the item at `path` with its chunks.
+    fn embed_job(&self, path: &str, name: &str) -> EmbedJob {
+        let name = name.to_owned();
+        let to_read = name.clone();
+        let read = self.source_job(path, move |source, path, mount_point| {
+            source.read_document(path, mount_point, &to_read)
+        });
+        let embedder = Arc::clone(&self.embedder);
+        Box::new(move || {
+            let Contents { text, hash } = read().map_err(EmbedError::Read)?;
+            let ranges = split(&text);
+            let texts = ranges.iter().map(|range| text[range.clone()].to_owned());
+            let texts: Vec<_> = texts.collect();
+            let embeddings = if texts.is_empty() {
+                Vec::new()
+            } else {
+                embedder
+                    .embed(&name, &texts)
+                    .map_err(|error| EmbedError::Embedder(error.to_string()))?
+            };
+            if embeddings.len() != texts.len() {
+                let message = "There isn't one embedding for each chunk";
+                return Err(EmbedError::Embedder(message.into()));
+            }
+            let chunks = ranges.into_iter().zip(embeddings);
+            let chunks = chunks.map(|(range, embedding)| Chunk { range, embedding });
+            Ok(Document {
+                name,
+                hash,
+                chunks: chunks.collect(),
+            })
+        })
     }
 
     /// Keeps the result of scanning the item at `path`. It's idle if there are
@@ -276,13 +352,15 @@ impl Catalog {
             unreadable: scan.unreadable.len(),
         };
         self.checks.insert(item.path.clone(), Ok(pending));
-        let new = changes.new.into_iter().map(Change::Add);
-        let remaining: VecDeque<_> = new
-            .chain(changes.deleted.into_iter().map(Change::Remove))
+        // Removing comes first, as embedding can fail.
+        let deleted = changes.deleted.into_iter().map(Change::Remove);
+        let remaining: VecDeque<_> = deleted
+            .chain(changes.new.into_iter().map(Change::Add))
             .collect();
         let processing = Processing {
             total: remaining.len(),
             remaining,
+            skipped: Vec::new(),
         };
         // Another instance may have changed them.
         if item.document_count != registered.len() {
@@ -327,37 +405,71 @@ impl Catalog {
         }
     }
 
-    /// Registers or removes one document of the item at `path`, and saves that.
-    /// Returns whether there may be more to do; if not, the item is unlocked and
-    /// enabled.
+    /// Removes one document of the item at `path`, or returns how to prepare one
+    /// to register. Once nothing is left, the item is unlocked and enabled. If
+    /// documents were skipped, that's an error instead.
     ///
     /// After an error, the item is unlocked and stays idle. What was done until
     /// then is kept, so processing it again continues from there.
-    pub fn process_next(&mut self, path: &str) -> Result<bool, String> {
-        let item = find_item(&mut self.items, path)?;
+    pub fn process_next(&mut self, path: &str) -> Result<Step, String> {
+        let Some(processing) = self.processing.get(path) else {
+            return Err("This directory isn't being processed".into());
+        };
+        match processing.remaining.front() {
+            Some(Change::Add(name)) => Ok(Step::Embed(self.embed_job(path, name))),
+            Some(Change::Remove(name)) => {
+                let removed = self.store.remove_document(path, name);
+                self.finish_change(path, removed)?;
+                Ok(Step::Continue)
+            }
+            None => self.finish_processing(path).map(|()| Step::Done),
+        }
+    }
+
+    /// Registers the `document` of the item at `path` that resulted from a job of
+    /// [`Self::process_next`]. If only this document couldn't be read, it's
+    /// skipped. Other errors are like those of [`Self::process_next`].
+    pub fn finish_document(
+        &mut self,
+        path: &str,
+        document: Result<Document, EmbedError>,
+    ) -> Result<(), String> {
         let Some(processing) = self.processing.get_mut(path) else {
             return Err("This directory isn't being processed".into());
         };
-        let Some(change) = processing.remaining.front() else {
-            self.processing.remove(path);
-            return self.set_status(path, Status::Enabled).map(|()| false);
+        let Some(Change::Add(name)) = processing.remaining.front() else {
+            return Err("There is no document to register".into());
         };
-
-        let saved = match change {
-            Change::Add(name) => self.store.add_document(path, name),
-            Change::Remove(name) => self.store.remove_document(path, name),
-        };
-        if let Err(error) = saved {
-            let total = processing.total;
-            let done = total - processing.remaining.len();
-            let message = format!(
-                "Processing {} stopped after {done} of {total} documents: {error}. \
-                 Process it again to continue",
-                item.title
-            );
-            self.processing.remove(path);
-            return Err(message);
+        match document {
+            Ok(document) => {
+                let approach = self.embedder.approach();
+                let added = self.store.add_document(path, &document, approach);
+                self.finish_change(path, added)
+            }
+            Err(EmbedError::Read(ReadError::Document(error))) => {
+                processing.skipped.push(format!("{name}: {error}"));
+                processing.remaining.pop_front();
+                Ok(())
+            }
+            Err(EmbedError::Read(ReadError::Directory(error))) => {
+                Err(self.stop_processing(path, error))
+            }
+            Err(EmbedError::Embedder(error)) => {
+                let error = format!("Couldn't embed {name}: {error}");
+                Err(self.stop_processing(path, error))
+            }
         }
+    }
+
+    /// Counts the first of the remaining changes to the item at `path` as done,
+    /// if it was `saved`.
+    fn finish_change(&mut self, path: &str, saved: io::Result<()>) -> Result<(), String> {
+        if let Err(error) = saved {
+            return Err(self.stop_processing(path, error));
+        }
+        let item = find_item(&mut self.items, path)?;
+        let processing = self.processing.get_mut(path);
+        let change = processing.and_then(|processing| processing.remaining.pop_front());
         let count = &mut Rc::make_mut(item).document_count;
         let mut unknown = Pending::default();
         let pending = match self.checks.get_mut(path) {
@@ -365,18 +477,45 @@ impl Catalog {
             _ => &mut unknown,
         };
         let left = match change {
-            Change::Add(_) => {
+            Some(Change::Add(_)) => {
                 *count += 1;
                 &mut pending.new
             }
-            Change::Remove(_) => {
+            Some(Change::Remove(_)) => {
                 *count = count.saturating_sub(1);
                 &mut pending.deleted
             }
+            None => return Ok(()),
         };
         *left = left.saturating_sub(1);
-        processing.remaining.pop_front();
-        Ok(true)
+        Ok(())
+    }
+
+    /// Unlocks the item at `path`, and enables it if no documents were skipped.
+    fn finish_processing(&mut self, path: &str) -> Result<(), String> {
+        let processing = self.processing.remove(path).unwrap_or_default();
+        let title = &find_item(&mut self.items, path)?.title;
+        match processing.describe_skipped(title) {
+            Some(message) => Err(message),
+            None => self.set_status(path, Status::Enabled),
+        }
+    }
+
+    /// Unlocks the item at `path`, which stays idle, and returns a message about
+    /// the `error` and the documents skipped before.
+    fn stop_processing(&mut self, path: &str, error: impl Display) -> String {
+        let processing = self.processing.remove(path).unwrap_or_default();
+        let title = self.item(path).map_or(path, |item| &item.title);
+        let total = processing.total;
+        let done = total - processing.remaining.len() - processing.skipped.len();
+        let stopped = format!(
+            "Processing {title} stopped after {done} of {total} documents: {error}. \
+             Process it again to continue"
+        );
+        match processing.describe_skipped(title) {
+            Some(skipped) => format!("{stopped}. {skipped}"),
+            None => stopped,
+        }
     }
 
     fn check_unlocked(&self, path: &str) -> Result<(), String> {
@@ -465,7 +604,17 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::{adapters::mock::MockStore, domain::MAX_TAGS};
+    use crate::{
+        adapters::mock::{MockEmbedder, MockStore},
+        domain::MAX_TAGS,
+    };
+
+    fn contents(text: &str) -> Contents {
+        Contents {
+            text: text.into(),
+            hash: text.into(),
+        }
+    }
 
     /// Finds no documents, but fails if there is an error.
     struct FakeSource(Option<ScanError>);
@@ -479,10 +628,22 @@ mod tests {
             self.check_directory(directory, mount_point)?;
             Ok(Scan::default())
         }
+
+        /// The text of each document is its name.
+        fn read_document(
+            &self,
+            directory: &Path,
+            mount_point: Option<&str>,
+            name: &str,
+        ) -> Result<Contents, ReadError> {
+            self.check_directory(directory, mount_point)
+                .map_err(ReadError::Directory)?;
+            Ok(contents(name))
+        }
     }
 
     fn catalog_from(store: impl Store + 'static) -> Catalog {
-        Catalog::load(store, FakeSource(None)).unwrap()
+        Catalog::load(store, FakeSource(None), MockEmbedder).unwrap()
     }
 
     fn empty_catalog() -> Catalog {
@@ -518,8 +679,17 @@ mod tests {
     fn process(catalog: &mut Catalog, path: &str, names: &[&'static str]) -> Result<(), String> {
         catalog.start_processing(path)?;
         catalog.plan_processing(path, scan(names))?;
-        while catalog.process_next(path)? {}
+        while take_step(catalog, path)? {}
         Ok(())
+    }
+
+    /// Returns whether there may be more to do.
+    fn take_step(catalog: &mut Catalog, path: &str) -> Result<bool, String> {
+        match catalog.process_next(path)? {
+            Step::Embed(job) => catalog.finish_document(path, job()).map(|()| true),
+            Step::Continue => Ok(true),
+            Step::Done => Ok(false),
+        }
     }
 
     fn tag(name: &'static str) -> Tag {
@@ -630,7 +800,7 @@ mod tests {
         catalog.apply_scan("/a", scan(&[])).unwrap();
         assert_eq!(catalog.items()[0].status, Status::Idle);
         catalog.plan_processing("/a", scan(&[])).unwrap();
-        assert!(!catalog.process_next("/a").unwrap());
+        assert!(!take_step(&mut catalog, "/a").unwrap());
 
         catalog.toggle_disabled("/a").unwrap();
         catalog.apply_scan("/a", scan(&["1"])).unwrap();
@@ -672,7 +842,7 @@ mod tests {
         assert_saved(&mut catalog);
 
         let source = FakeSource(Some(ScanError::NotFound));
-        let mut catalog = Catalog::load(MockStore::empty(), source).unwrap();
+        let mut catalog = Catalog::load(MockStore::empty(), source, MockEmbedder).unwrap();
         let mut error = |path| catalog.create_item(new(path)).unwrap_err();
         assert_eq!(error("/a"), "Folder not found");
         // Other mistakes are reported first.
@@ -762,10 +932,144 @@ mod tests {
         catalog.toggle_disabled("/b").unwrap();
 
         catalog.plan_processing("/a", scan(&[])).unwrap();
-        assert!(!catalog.process_next("/a").unwrap());
+        assert!(!take_step(&mut catalog, "/a").unwrap());
         assert!(!catalog.is_processing("/a"));
         assert_eq!(*catalog.items()[1], item("A", "/a"));
         catalog.toggle_disabled("/a").unwrap();
+    }
+
+    /// Has documents that can't be read or embedded, and one at which its drive
+    /// goes missing.
+    struct Unreliable;
+
+    impl DocumentSource for Unreliable {
+        fn check_directory(&self, _: &Path, _: Option<&str>) -> Result<(), ScanError> {
+            Ok(())
+        }
+
+        fn scan(&self, _: &Path, _: Option<&str>) -> Result<Scan, ScanError> {
+            Ok(Scan::default())
+        }
+
+        fn read_document(
+            &self,
+            _: &Path,
+            _: Option<&str>,
+            name: &str,
+        ) -> Result<Contents, ReadError> {
+            match name {
+                "locked" | "secret" => Err(ReadError::Document("Permission denied".into())),
+                "unmounted" => Err(ReadError::Directory(ScanError::NotMounted("/mnt".into()))),
+                "blank" => Ok(contents(" \n")),
+                _ => Ok(contents(name)),
+            }
+        }
+    }
+
+    impl Embedder for Unreliable {
+        fn approach(&self) -> &str {
+            "unreliable"
+        }
+
+        fn embed(&self, _: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
+            assert_ne!(texts.len(), 0, "blank documents need no embeddings");
+            match texts[0].as_str() {
+                "refused" => Err(io::Error::other("Quota exceeded")),
+                "miscounted" => Ok(Vec::new()),
+                _ => Ok(vec![vec![1.0]; texts.len()]),
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_documents_are_skipped_and_other_errors_stop_processing() {
+        let processed = |names: &[&'static str]| {
+            let mut store = MockStore::empty();
+            store.add_item(&idle_item("A", "/a")).unwrap();
+            let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
+            let result = process(&mut catalog, "/a", names);
+            assert!(!catalog.is_processing("/a"));
+            assert_saved(&mut catalog);
+            let item = &catalog.items()[0];
+            assert_eq!(item.status == Status::Enabled, result.is_ok());
+            let pending = catalog.check("/a").unwrap().clone().unwrap();
+            assert_eq!(item.document_count + pending.new, names.len());
+            (item.document_count, result.err().unwrap_or_default())
+        };
+        assert_eq!(processed(&["a", "blank"]), (2, String::new()));
+        let one = "Couldn't read a document of A: locked: Permission denied";
+        assert_eq!(processed(&["a", "locked", "z"]), (2, one.into()));
+        let two = "Couldn't read 2 documents of A, such as locked: Permission denied";
+        assert_eq!(processed(&["a", "locked", "secret"]), (1, two.into()));
+
+        let miscounted = "Couldn't embed miscounted: There isn't one embedding for each chunk";
+        for (name, reason) in [
+            ("refused", "Couldn't embed refused: Quota exceeded"),
+            ("unmounted", "No drive is mounted at /mnt"),
+            ("miscounted", miscounted),
+        ] {
+            // The locked one was skipped rather than done.
+            let stopped = format!(
+                "Processing A stopped after 1 of 4 documents: {reason}. \
+                 Process it again to continue"
+            );
+            let expected = format!("{stopped}. {one}");
+            assert_eq!(processed(&["a", "locked", name, "z"]), (1, expected));
+            let expected = stopped.replace("of 4", "of 3");
+            assert_eq!(processed(&["a", name, "z"]), (1, expected));
+        }
+    }
+
+    #[test]
+    fn deleted_documents_are_removed_even_if_embedding_fails() {
+        let mut store = MockStore::empty();
+        store.add_item(&idle_item("A", "/a")).unwrap();
+        let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
+        process(&mut catalog, "/a", &["a", "z"]).unwrap();
+        let names = ["a", "refused"];
+        catalog.apply_scan("/a", scan(&names)).unwrap();
+        assert!(process(&mut catalog, "/a", &names).is_err());
+        assert_eq!(catalog.store.documents("/a").unwrap(), ["a".into()].into());
+        assert_eq!(catalog.items()[0].document_count, 1);
+    }
+
+    #[test]
+    fn chunks_are_embedded_with_the_name_of_their_document() {
+        /// Embeds each text as its length.
+        struct Titled(String);
+        impl Embedder for Titled {
+            fn approach(&self) -> &str {
+                "titled"
+            }
+            fn embed(&self, title: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
+                assert_eq!(title, self.0);
+                Ok(texts.iter().map(|text| vec![text.len() as f32]).collect())
+            }
+        }
+
+        // The text is the same, and long enough for several chunks.
+        let name = "word ".repeat(1000);
+        let mut store = MockStore::empty();
+        store.add_item(&idle_item("A", "/a")).unwrap();
+        let embedder = Titled(name.clone());
+        let mut catalog = Catalog::load(store, FakeSource(None), embedder).unwrap();
+        let found = Scan {
+            names: [name.clone()].into(),
+            ..Scan::default()
+        };
+        catalog.start_processing("/a").unwrap();
+        catalog.plan_processing("/a", Ok(found)).unwrap();
+        let Step::Embed(job) = catalog.process_next("/a").unwrap() else {
+            panic!("the document has to be embedded");
+        };
+        let document = job().unwrap();
+        assert_eq!(document.name, name);
+        let mut lengths = HashSet::new();
+        for chunk in document.chunks {
+            assert_eq!(chunk.embedding, [chunk.range.len() as f32]);
+            lengths.insert(chunk.range.len());
+        }
+        assert!(lengths.len() > 1, "mixed up chunks wouldn't be noticed");
     }
 
     #[test]
@@ -813,7 +1117,7 @@ mod tests {
             fn documents(&mut self, _: &str) -> io::Result<HashSet<String>> {
                 Ok(HashSet::new())
             }
-            fn add_document(&mut self, _: &str, _: &str) -> io::Result<()> {
+            fn add_document(&mut self, _: &str, _: &Document, _: &str) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
             fn remove_document(&mut self, _: &str, _: &str) -> io::Result<()> {
@@ -880,7 +1184,7 @@ mod tests {
             fn documents(&mut self, _: &str) -> io::Result<HashSet<String>> {
                 self.fail_if(Self::Documents).map(|()| HashSet::new())
             }
-            fn add_document(&mut self, _: &str, _: &str) -> io::Result<()> {
+            fn add_document(&mut self, _: &str, _: &Document, _: &str) -> io::Result<()> {
                 Ok(())
             }
             fn remove_document(&mut self, _: &str, _: &str) -> io::Result<()> {

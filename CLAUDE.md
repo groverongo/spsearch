@@ -2,18 +2,19 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-A desktop app in Rust built directly on [GPUI](https://gpui.rs) 0.3 (`gpui` + `gpui_platform`), without a component library. Ask and History are still placeholder pages. Items, the names of their documents and tags are kept in a local SQLite database.
+A desktop app in Rust built directly on [GPUI](https://gpui.rs) 0.3 (`gpui` + `gpui_platform`), without a component library. Ask and History are still placeholder pages. Items, tags, and documents with their embedded chunks are kept in a local SQLite database.
 
 ## Commands
 
 ```sh
 cargo mock                     # starts with the items and tags in mock/*.json; nothing is saved
-cargo run                      # runs with the SQLite database in the user's data folder
+cargo run                      # runs with the SQLite database in the user's data folder; embedding needs GEMINI_API_KEY, such as in .env
 cargo migrate up               # applies all missing migrations without opening the app
 cargo migrate down             # undoes the last migration; undoing the first deletes all data
 cargo clippy
 cargo fmt
 cargo test <name>              # single test, by name substring
+cargo test live -- --ignored   # sends text to Gemini; needs GEMINI_API_KEY
 ```
 
 `cargo mock` and `cargo run` open a window, so they need a display. To leave the user's own database alone, set `XDG_DATA_HOME` to another folder. Tests cover plain logic only, not drawing. GPUI's test helpers (`#[gpui::test]`, `TestAppContext`) need `gpui` as a dev-dependency with the `test-support` feature, which isn't set up.
@@ -26,9 +27,9 @@ The code follows hexagonal architecture (ports and adapters). Dependencies only 
 
 | Layer | Contents | May depend on |
 |---|---|---|
-| `src/domain/` | Items, tags, documents, `ItemFilter` and their rules | The standard library and jiff, but no I/O |
-| `src/application/` | `Catalog`, `ScanQueue` and the ports, which are the `Store` and `DocumentSource` traits | `domain`, the standard library and jiff, but no I/O |
-| `src/adapters/` | `ui` drives the app; `sqlite`, `mock` and `disk` implement the ports | Both, and any crate |
+| `src/domain/` | Items, tags, documents, chunks, `ItemFilter` and their rules | The standard library and jiff, but no I/O |
+| `src/application/` | `Catalog`, `ScanQueue` and the ports, which are the `Store`, `DocumentSource` and `Embedder` traits | `domain`, the standard library and jiff, but no I/O |
+| `src/adapters/` | `ui` drives the app; `sqlite`, `mock`, `disk` and `gemini` implement the ports | Both, and any crate |
 | `src/main.rs` | Chooses the adapters, and handles `migrate` | Everything |
 
 - All layers are in one crate, so the compiler doesn't check this. `inner_layers_do_not_depend_on_outer_ones` in `src/integration_tests.rs` does, by looking for the names of all crates in `Cargo.toml` except jiff, and of ways to do I/O with the standard library. It only looks for names, so it can't find everything.
@@ -44,12 +45,20 @@ The code follows hexagonal architecture (ports and adapters). Dependencies only 
 - `Catalog` (`src/application/catalog.rs`) holds all items and tags. `Manage` and `ItemForm` share it as a GPUI entity. It validates changes and saves them through the `Store` trait. Paths are unique among all items, including disabled ones, so enabling an item can't cause a duplicate. They must be absolute, and `create_item` saves them without trailing or repeated separators, so a directory can't be added twice with another spelling. They identify items and can't be edited. It also locks items while they're processed. Items and `ItemFilter` refer to tags by name.
 - `Disk` (`src/adapters/disk.rs`) finds documents on disk, and `Scan::changes` (`src/domain/documents.rs`) compares them with the registered names. Neither knows the store or the pages. Failing to read something must never look like a deletion: `ScanError` leaves an item as it is, and documents in unreadable subfolders are kept. A drive can also be unmounted during a scan, so mount points are checked again at the end. Each item remembers its drive's mount point, because an unmounted drive usually leaves an empty folder behind. Mount points are recognized by device number, so bind mounts within one file system aren't.
 - An item is `Idle` when documents have to be registered or removed, and `Enabled` otherwise. `Catalog::apply_scan` decides that; nothing else should switch between the two, apart from finishing processing.
-- `Catalog::process_next` saves one document at a time. The `documents` table is the only checkpoint: to continue after an interruption, scan again and process what differs. Don't store a position. `Manage::process` calls it in short slices, as saving blocks the window, and never starts without the user.
+- `Catalog::process_next` removes one document, or returns a `Step::Embed` job that reads, splits and embeds one. `Manage::process` runs the job on another thread and passes the result to `Catalog::finish_document`, which saves the document. It never starts without the user, and removes documents in short slices, as saving blocks the window.
+- The `documents` table is the only checkpoint: to continue after an interruption, scan again and process what differs. Don't store a position. A document must therefore be saved in one transaction with all its chunks.
+- While processing, a document that can't be read is skipped, so that it doesn't keep others from being processed. Everything else stops processing: a missing drive (`ReadError::Directory`), the embedder and the store.
+- `split` (`src/domain/chunks.rs`) makes chunks that fit in the 8,192 tokens Gemini reads. Gemini cuts off longer text without an error.
+- `Embedder` (`src/application/ports.rs`) has one provider per approach: `Gemini` (`src/adapters/gemini.rs`), and `MockEmbedder` for tests and the `mock` feature, which must never go online. `choose_embedder()` in `src/main.rs` picks one. `approach()` is saved with each chunk and must change with anything that makes embeddings impossible to compare. A registered document counts as done whatever its approach, so switching doesn't embed it again yet.
+- `Gemini` sends one request per chunk within a batch, as it merges the parts of a single request into one embedding. This model has no `task_type`; what the text is for goes in its prefix, and searches will need `task: search result | query: …`.
+- The database has no copy of a chunk's text, only its byte range in the text that `DocumentSource::read_document` returns. That isn't always the range in the file, as invalid UTF-8 is replaced. Before using a range, compare the hash with the one in `documents`: if it differs, the range may be wrong or not even at a character boundary.
+- `Gemini::from_environment` prefers the key in the environment to the one in `.env`. It takes nothing else from that file, and doesn't add anything to the environment, as changing that isn't safe once there are other threads. When adding a variable, add it to `.env.template` too.
+- Scans only compare names, not hashes, so editing a registered document doesn't update its chunks yet.
 - `Manage` scans in the background. `ScanQueue` (`src/application/scan_queue.rs`) decides what comes next: up to `MAX_SCANS` at a time, starting with the rows in view. Any item without a `Catalog::check` is scanned automatically, so every scan has to leave one, even if it or the store fails. Scans start from `Catalog::scan_job`, which passes on the last known mount point.
 - The rows are in a GPUI `list`, which only draws those in view and doesn't stretch them, so rows need `w_full`. `Manage::update_shown` tells it which rows changed. Tab only reaches drawn rows, so `Manage::follow_focus` scrolls the rows next to the focused one into view; it needs each row's focus handle.
 - The `Store` trait (`src/application/ports.rs`) keeps `ItemRecord`s and `Tag`s from `domain`. It's meant for every page; how the data is drawn stays with the pages. It has two providers, chosen by `open_store()` in `src/main.rs`: `SqliteStore` (`src/adapters/sqlite.rs`) by default and `MockStore` (`src/adapters/mock.rs`), which keeps changes in memory only, with the `mock` feature. `MockStore` is only compiled for tests and that feature, so run clippy with `--features mock` too.
 - `MockStore` finds relative paths in `mock/items.json` within `mock/`, where there are sample documents.
-- In the database, items are `directories`, and `documents` holds the names registered for each. `directory_tags` links them to `tags`, which directories share. `SqliteStore` sets `updated_at` when an item's title, tags or status changes; the app doesn't load it yet.
+- In the database, items are `directories`, `documents` holds the names registered for each, and `chunks` their embeddings, which are deleted with the document. `directory_tags` links them to `tags`, which directories share. `SqliteStore` sets `updated_at` when an item's title, tags or status changes; the app doesn't load it yet.
 - `SqliteStore` uses sqlx, which is async, but waits for each query with `smol::block_on`, as `Store` isn't async. Saving therefore blocks the window. `save_quickly` makes that short with WAL mode and `synchronous = NORMAL`; SQLite doesn't wait for locks when switching to WAL, so it retries.
 - `migrations/` holds the database schema as numbered pairs of SQL files, `.up.sql` and `.down.sql`. `sqlx::migrate!` embeds them, and they're applied when the database opens. Never edit a committed migration, not even its comments: sqlx compares checksums and refuses databases that ran it before. Add a new pair instead; the down file must restore the exact previous schema, which `each_migration_can_be_undone` checks. SQLite can only change a column's constraints by replacing the table; foreign keys are off during migrations to allow that and checked before committing. Test such a migration on a database with data.
 - `migrate` in `src/adapters/sqlite.rs` runs all migrations in one transaction, because sqlx doesn't lock SQLite databases, so `-- no-transaction` migrations don't work. `adopt` converts databases from before the app used sqlx.

@@ -14,9 +14,11 @@ use sqlx::{
     sqlite::SqliteConnectOptions,
 };
 
+#[cfg(test)]
+use crate::domain::Chunk;
 use crate::{
     application::ports::Store,
-    domain::{Color, ItemRecord, Status, Tag},
+    domain::{Color, Document, ItemRecord, Status, Tag},
 };
 
 /// Within the user's data folder.
@@ -35,7 +37,8 @@ const JOURNAL_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 /// are refused if one of those has changed since.
 static MIGRATOR: Migrator = sqlx::migrate!();
 
-/// Keeps items, as directories, their documents and tags in an SQLite database.
+/// Keeps items, as directories, their documents with chunks, and tags in an
+/// SQLite database.
 ///
 /// Waits for each query, as [`Store`] isn't async.
 pub struct SqliteStore {
@@ -111,6 +114,38 @@ impl SqliteStore {
     pub fn open_at(directory: &Path) -> Self {
         Self::open(&directory.join("test.sqlite3")).unwrap()
     }
+
+    /// A document with the approach of each of its chunks, if it's registered.
+    #[cfg(test)]
+    pub fn document(&mut self, path: &str, name: &str) -> Option<(Document, Vec<String>)> {
+        let document = query_as(
+            "SELECT id, hash FROM documents
+             WHERE directory_id = (SELECT id FROM directories WHERE path = ?) AND name = ?",
+        )
+        .bind(path)
+        .bind(name)
+        .fetch_optional(&mut self.connection);
+        let (id, hash): (i64, Vec<u8>) = block_on(document).unwrap()?;
+        let chunks = query_as(
+            "SELECT approach, start_byte, end_byte, embedding FROM chunks
+             WHERE document_id = ? ORDER BY position",
+        )
+        .bind(id)
+        .fetch_all(&mut self.connection);
+        let chunks: Vec<(String, i64, i64, Vec<u8>)> = block_on(chunks).unwrap();
+        let chunks = chunks.into_iter().map(|(approach, start, end, embedding)| {
+            let (values, rest) = embedding.as_chunks();
+            assert!(rest.is_empty());
+            let chunk = Chunk {
+                range: start.try_into().unwrap()..end.try_into().unwrap(),
+                embedding: values.iter().copied().map(f32::from_le_bytes).collect(),
+            };
+            (chunk, approach)
+        });
+        let (chunks, approaches) = chunks.unzip();
+        let name = name.to_owned();
+        Some((Document { name, hash, chunks }, approaches))
+    }
 }
 
 impl Store for SqliteStore {
@@ -147,8 +182,9 @@ impl Store for SqliteStore {
         block_on(load_documents(&mut self.connection, path)).map_err(io_error)
     }
 
-    fn add_document(&mut self, path: &str, name: &str) -> io::Result<()> {
-        block_on(insert_document(&mut self.connection, path, name)).map_err(io_error)
+    fn add_document(&mut self, path: &str, document: &Document, approach: &str) -> io::Result<()> {
+        let connection = &mut self.connection;
+        block_on(insert_document(connection, path, document, approach)).map_err(io_error)
     }
 
     fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
@@ -351,22 +387,48 @@ async fn load_documents(
 async fn insert_document(
     connection: &mut SqliteConnection,
     path: &str,
-    name: &str,
+    document: &Document,
+    approach: &str,
 ) -> sqlx::Result<()> {
-    // Without such a directory, its id is null and the insertion fails. Another
-    // instance may have registered the document already.
-    query(
-        "INSERT INTO documents (directory_id, name)
-         VALUES ((SELECT id FROM directories WHERE path = ?), ?)
-         ON CONFLICT (directory_id, name) DO NOTHING",
+    // Rolled back when dropped without a commit.
+    let mut transaction = connection.begin().await?;
+    // Without such a directory, its id is null and the insertion fails.
+    let id: Option<i64> = query_scalar(
+        "INSERT INTO documents (directory_id, name, hash)
+         VALUES ((SELECT id FROM directories WHERE path = ?), ?, ?)
+         ON CONFLICT (directory_id, name) DO NOTHING
+         RETURNING id",
     )
     .bind(path)
-    .bind(name)
-    .execute(connection)
+    .bind(document.name.as_str())
+    .bind(document.hash.as_slice())
+    .fetch_optional(&mut *transaction)
     .await?;
-    Ok(())
+    let Some(id) = id else {
+        // Another instance has registered the document already.
+        return Ok(());
+    };
+    for (position, chunk) in document.chunks.iter().enumerate() {
+        let values = chunk.embedding.iter();
+        let embedding: Vec<u8> = values.flat_map(|value| value.to_le_bytes()).collect();
+        query(
+            "INSERT INTO chunks
+             (document_id, approach, position, start_byte, end_byte, embedding)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(approach)
+        .bind(position as i64)
+        .bind(chunk.range.start as i64)
+        .bind(chunk.range.end as i64)
+        .bind(embedding)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    transaction.commit().await
 }
 
+/// Its chunks are deleted with it.
 async fn delete_document(
     connection: &mut SqliteConnection,
     path: &str,
@@ -589,6 +651,14 @@ mod tests {
         }
     }
 
+    /// A document without any chunks.
+    fn document(name: &str) -> Document {
+        Document {
+            name: name.into(),
+            ..Document::default()
+        }
+    }
+
     fn execute(connection: &mut SqliteConnection, sql: impl Into<String>) -> sqlx::Result<()> {
         block_on(connection.execute(AssertSqlSafe(sql.into()))).map(drop)
     }
@@ -744,11 +814,15 @@ mod tests {
         store.add_item(&item("/a", &[], Status::Idle)).unwrap();
         store.add_item(&item("/b", &[], Status::Idle)).unwrap();
         for name in ["1.md", "2.md", "2.md"] {
-            store.add_document("/a", name).unwrap();
+            store.add_document("/a", &document(name), "").unwrap();
         }
-        store.add_document("/b", "1.md").unwrap();
+        store.add_document("/b", &document("1.md"), "").unwrap();
         store.remove_document("/b", "2.md").unwrap();
-        assert!(store.add_document("/unknown", "1.md").is_err());
+        assert!(
+            store
+                .add_document("/unknown", &document("1.md"), "")
+                .is_err()
+        );
         assert_eq!(store.documents("/a").unwrap(), names(&["1.md", "2.md"]));
         assert_eq!(store.documents("/b").unwrap(), names(&["1.md"]));
         let counts = store.load().unwrap().0.into_iter();
@@ -761,11 +835,97 @@ mod tests {
     }
 
     #[test]
+    fn documents_are_not_saved_without_all_their_chunks() {
+        let mut store = SqliteStore::in_memory();
+        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
+        execute(
+            &mut store.connection,
+            "CREATE TRIGGER fail BEFORE INSERT ON chunks WHEN NEW.position = 1
+             BEGIN SELECT RAISE(ABORT, 'full'); END",
+        )
+        .unwrap();
+        let chunk = Chunk {
+            range: 0..1,
+            embedding: vec![1.0],
+        };
+        let document = Document {
+            chunks: vec![chunk; 2],
+            ..document("1.md")
+        };
+        let error = store.add_document("/a", &document, "test").unwrap_err();
+        assert!(error.to_string().contains("full"), "{error}");
+        assert!(store.documents("/a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn chunks_are_deleted_with_their_document() {
+        let chunk = |range, embedding: &[f32]| Chunk {
+            range,
+            embedding: embedding.to_vec(),
+        };
+        let chunks = vec![
+            chunk(5..9, &[0.1, -2.5, f32::MIN_POSITIVE]),
+            chunk(0..7, &[1.0]),
+        ];
+        let mut store = SqliteStore::in_memory();
+        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
+        for name in ["1.md", "2.md", "3.md"] {
+            let document = Document {
+                name: name.into(),
+                hash: vec![0, 1, 255],
+                chunks: chunks.clone(),
+            };
+            store.add_document("/a", &document, "test").unwrap();
+            let expected = (document, vec!["test".to_owned(); 2]);
+            assert_eq!(store.document("/a", name), Some(expected));
+        }
+
+        let mut count_after = |change: fn(&mut SqliteStore) -> io::Result<()>| -> i64 {
+            change(&mut store).unwrap();
+            let count = query_scalar("SELECT count(*) FROM chunks");
+            block_on(count.fetch_one(&mut store.connection)).unwrap()
+        };
+        assert_eq!(count_after(|_| Ok(())), 6);
+        assert_eq!(count_after(|store| store.remove_document("/a", "1.md")), 4);
+        assert_eq!(
+            count_after(|store| store.set_status("/a", Status::Disabled)),
+            0
+        );
+    }
+
+    #[test]
+    fn documents_from_before_chunks_had_a_location_are_registered_again() {
+        const WITHOUT_CHUNKS: i64 = 4;
+        const WITH_TEXT: i64 = 5;
+        for version in [WITHOUT_CHUNKS, WITH_TEXT] {
+            let mut connection = empty_database();
+            block_on(MIGRATOR.run_to(version, &mut connection)).unwrap();
+            execute(
+                &mut connection,
+                "INSERT INTO directories VALUES (1, 'A', '/a', 'enabled', 10, 20, '/mnt');
+                 INSERT INTO documents VALUES (1, 1, '1.md');",
+            )
+            .unwrap();
+            if version == WITH_TEXT {
+                let chunk = "INSERT INTO chunks VALUES (1, 1, 'test', 0, 'Text', x'00000000')";
+                execute(&mut connection, chunk).unwrap();
+            }
+            block_on(prepare(&mut connection)).unwrap();
+            let items = block_on(load_items(&mut connection)).unwrap();
+            assert_eq!(items[0].document_count, 0);
+            assert_eq!(items[0].mount_point.as_deref(), Some("/mnt"));
+            let chunks = query_scalar("SELECT count(*) FROM chunks").fetch_one(&mut connection);
+            let chunks: i64 = block_on(chunks).unwrap();
+            assert_eq!(chunks, 0);
+        }
+    }
+
+    #[test]
     fn only_disabling_removes_documents_and_the_mount_point() {
         let mut store = SqliteStore::in_memory();
         for path in ["/a", "/b"] {
             store.add_item(&item(path, &[], Status::Idle)).unwrap();
-            store.add_document(path, "1.md").unwrap();
+            store.add_document(path, &document("1.md"), "").unwrap();
             store.set_mount_point(path, Some("/mnt")).unwrap();
         }
         assert!(store.set_mount_point("/unknown", None).is_err());

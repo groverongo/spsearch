@@ -8,8 +8,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 
 use crate::{
-    application::ports::Store,
-    domain::{Color, ItemRecord, Status, Tag},
+    application::ports::{Embedder, Store},
+    domain::{Color, Document, ItemRecord, Status, Tag},
 };
 
 const ITEMS: &[u8] = include_bytes!("../../mock/items.json");
@@ -22,8 +22,25 @@ const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/mock");
 pub struct MockStore {
     items: Vec<ItemRecord>,
     tags: Vec<Tag>,
-    /// The names of registered documents, by the path of their item.
-    documents: HashMap<String, HashSet<String>>,
+    /// The registered documents, by the path of their item.
+    documents: HashMap<String, Documents>,
+}
+
+/// Each document, by name, with the approach of its embeddings.
+type Documents = HashMap<String, (Document, String)>;
+
+/// Makes embeddings that mean nothing, without going online.
+pub struct MockEmbedder;
+
+impl Embedder for MockEmbedder {
+    fn approach(&self) -> &str {
+        "mock"
+    }
+
+    /// They only tell texts of different lengths apart.
+    fn embed(&self, _: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|text| vec![text.len() as f32]).collect())
+    }
 }
 
 /// An item in `mock/items.json`.
@@ -76,7 +93,16 @@ impl MockStore {
                 document_count: mock.documents.len(),
                 mount_point: mock.mount_point,
             };
-            documents.insert(item.path.clone(), mock.documents);
+            // They look registered, but without any chunks.
+            let names = mock.documents.into_iter();
+            let without_chunks = names.map(|name| {
+                let document = Document {
+                    name: name.clone(),
+                    ..Document::default()
+                };
+                (name, (document, String::new()))
+            });
+            documents.insert(item.path.clone(), without_chunks.collect());
             item
         });
         let tags = mock_tags.into_iter().map(|mock| Tag {
@@ -99,6 +125,14 @@ impl MockStore {
             tags: Vec::new(),
             documents: HashMap::new(),
         }
+    }
+
+    /// A document with the approach of each of its chunks, if it's registered.
+    #[cfg(test)]
+    pub fn document(&self, path: &str, name: &str) -> Option<(Document, Vec<String>)> {
+        let (document, approach) = self.documents.get(path)?.get(name)?;
+        let approaches = vec![approach.clone(); document.chunks.len()];
+        Some((document.clone(), approaches))
     }
 
     fn item_mut(&mut self, path: &str) -> io::Result<&mut ItemRecord> {
@@ -154,13 +188,18 @@ impl Store for MockStore {
     }
 
     fn documents(&mut self, path: &str) -> io::Result<HashSet<String>> {
-        Ok(self.documents.get(path).cloned().unwrap_or_default())
+        let documents = self.documents.get(path);
+        Ok(documents
+            .map(|documents| documents.keys().cloned().collect())
+            .unwrap_or_default())
     }
 
-    fn add_document(&mut self, path: &str, name: &str) -> io::Result<()> {
+    fn add_document(&mut self, path: &str, document: &Document, approach: &str) -> io::Result<()> {
         let path = self.item_mut(path)?.path.clone();
         let documents = self.documents.entry(path.clone()).or_default();
-        documents.insert(name.to_owned());
+        documents
+            .entry(document.name.clone())
+            .or_insert_with(|| (document.clone(), approach.to_owned()));
         self.item_mut(&path)?.document_count = documents.len();
         Ok(())
     }
@@ -208,10 +247,18 @@ mod tests {
         };
         store.add_item(&item).unwrap();
         store.add_tag(&tag).unwrap();
-        store.add_document("/new", "1.md").unwrap();
-        store.add_document("/new", "2.md").unwrap();
+        let document = |name: &str| Document {
+            name: name.into(),
+            ..Document::default()
+        };
+        store.add_document("/new", &document("1.md"), "").unwrap();
+        store.add_document("/new", &document("2.md"), "").unwrap();
         store.remove_document("/new", "1.md").unwrap();
-        assert!(store.add_document("/unknown", "1.md").is_err());
+        assert!(
+            store
+                .add_document("/unknown", &document("1.md"), "")
+                .is_err()
+        );
         assert_eq!(store.documents("/new").unwrap(), ["2.md".into()].into());
         store.set_status("/new", Status::Disabled).unwrap();
         assert!(store.documents("/new").unwrap().is_empty());

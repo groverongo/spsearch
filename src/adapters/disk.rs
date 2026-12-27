@@ -1,10 +1,11 @@
 use std::{fs, io, path::Path};
 
+use sha2::{Digest, Sha256};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::{
     application::ports::DocumentSource,
-    domain::{Scan, ScanError, is_document},
+    domain::{Contents, ReadError, Scan, ScanError, is_document},
 };
 
 /// Finds documents in directories on disk.
@@ -22,6 +23,23 @@ impl DocumentSource for Disk {
     /// Leaves out hidden files and folders, and symbolic links.
     fn scan(&self, directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError> {
         scan_with(directory, mount_point, is_mount_point)
+    }
+
+    fn read_document(
+        &self,
+        directory: &Path,
+        mount_point: Option<&str>,
+        name: &str,
+    ) -> Result<Contents, ReadError> {
+        let bytes = fs::read(directory.join(name));
+        // An unmounted drive looks as if the document had been deleted.
+        self.check_directory(directory, mount_point)
+            .map_err(ReadError::Directory)?;
+        let bytes = bytes.map_err(|error| ReadError::Document(error.to_string()))?;
+        Ok(Contents {
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            hash: Sha256::digest(&bytes).to_vec(),
+        })
     }
 }
 
@@ -59,8 +77,8 @@ fn scan_with(
         mount_point: find_mount_point(directory, &is_mount_point)?,
         ..Scan::default()
     };
-    // Names have to be UTF-8. What can't be read is spelled the same way, or
-    // the documents in it wouldn't be recognized.
+    // What can't be read is spelled the same way as names, or the documents in
+    // it wouldn't be recognized.
     let relative = |path: &Path| {
         let path = path.strip_prefix(directory).unwrap_or(path);
         path.to_string_lossy().into_owned()
@@ -69,7 +87,14 @@ fn scan_with(
     for entry in WalkDir::new(directory).into_iter().filter_entry(is_shown) {
         match entry {
             Ok(entry) if entry.file_type().is_file() && is_document(entry.path()) => {
-                scan.names.insert(relative(entry.path()));
+                let name = relative(entry.path());
+                // Names have to be UTF-8. Other files couldn't be found again
+                // by their names to read them.
+                if entry.path().to_str().is_some() {
+                    scan.names.insert(name);
+                } else {
+                    scan.unreadable.push(name.into());
+                }
             }
             Ok(_) => {}
             // An empty path stands for the whole directory.
@@ -192,6 +217,51 @@ mod tests {
         assert!(matches!(file, Err(ScanError::Unreadable(_))), "{file:?}");
     }
 
+    #[test]
+    fn documents_are_read_even_if_their_text_is_not_valid() {
+        let directory = directory_with(&["sub/a.txt"]);
+        let read = |name| Disk.read_document(directory.path(), None, name);
+        fs::write(directory.path().join("sub/a.txt"), b"caf\xE9 \xC3\xA9").unwrap();
+        assert_eq!(read("sub/a.txt").unwrap().text, "caf\u{FFFD} é");
+        assert!(matches!(read("missing.md"), Err(ReadError::Document(_))));
+
+        let missing = directory.path().join("missing");
+        assert_eq!(
+            Disk.read_document(&missing, None, "a.md"),
+            Err(ReadError::Directory(ScanError::NotFound))
+        );
+    }
+
+    #[test]
+    fn documents_are_hashed_with_sha_256() {
+        let directory = directory_with(&["a.md"]);
+        let hash = |contents: &str| {
+            fs::write(directory.path().join("a.md"), contents).unwrap();
+            let contents = Disk.read_document(directory.path(), None, "a.md");
+            contents.unwrap().hash
+        };
+        // The database keeps these, so they mustn't change.
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let digits = hash("abc").into_iter().map(|byte| format!("{byte:02x}"));
+        assert_eq!(digits.collect::<String>(), expected);
+        assert_ne!(hash("abc"), hash("abd"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn documents_on_unmounted_drives_are_not_mistaken_for_deleted_ones() {
+        // Nothing is mounted here, so it's what an unmounted drive leaves behind.
+        let directory = directory_with(&["a.md"]);
+        let mount_point = directory.path().to_str().unwrap();
+        let not_mounted = ScanError::NotMounted(mount_point.to_owned());
+        for name in ["a.md", "missing.md"] {
+            assert_eq!(
+                Disk.read_document(directory.path(), Some(mount_point), name),
+                Err(ReadError::Directory(not_mounted.clone()))
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn links_are_not_followed_within_a_directory() {
@@ -240,31 +310,46 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn scans_do_not_delete_documents_they_cannot_read() {
-        use std::{
-            ffi::OsStr,
-            os::unix::{ffi::OsStrExt, fs::PermissionsExt},
-        };
+        use std::os::unix::fs::PermissionsExt;
 
         const LOCKED: u32 = 0o000;
         const UNLOCKED: u32 = 0o700;
-        // The second name isn't valid UTF-8.
-        for name in [&b"sub"[..], b"caf\xE9"] {
-            let directory = directory_with(&["a.md"]);
-            let folder = directory.path().join(OsStr::from_bytes(name));
-            fs::create_dir(&folder).unwrap();
-            fs::write(folder.join("b.md"), "").unwrap();
-            let registered = scan(directory.path(), None).unwrap().names;
-            assert_eq!(registered.len(), 2);
+        let directory = directory_with(&["a.md", "sub/b.md"]);
+        let folder = directory.path().join("sub");
+        let registered = scan(directory.path(), None).unwrap().names;
+        assert_eq!(registered.len(), 2);
 
-            fs::set_permissions(&folder, fs::Permissions::from_mode(LOCKED)).unwrap();
-            // Root can read everything.
-            let is_locked = fs::read_dir(&folder).is_err();
-            let scan = scan(directory.path(), None);
-            fs::set_permissions(&folder, fs::Permissions::from_mode(UNLOCKED)).unwrap();
-            let scan = scan.unwrap();
-            assert_eq!(scan.unreadable.len(), usize::from(is_locked));
-            assert_eq!(scan.changes(&registered), Default::default());
-        }
+        fs::set_permissions(&folder, fs::Permissions::from_mode(LOCKED)).unwrap();
+        // Root can read everything.
+        let is_locked = fs::read_dir(&folder).is_err();
+        let scan = scan(directory.path(), None);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(UNLOCKED)).unwrap();
+        let scan = scan.unwrap();
+        assert_eq!(scan.unreadable.len(), usize::from(is_locked));
+        assert_eq!(scan.changes(&registered), Default::default());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn documents_with_names_that_are_not_utf_8_are_unreadable() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let directory = directory_with(&["a.md"]);
+        let invalid = |name| directory.path().join(OsStr::from_bytes(name));
+        fs::write(invalid(b"caf\xE9.md"), "").unwrap();
+        // This isn't a document, so it doesn't matter.
+        fs::write(invalid(b"caf\xE9.png"), "").unwrap();
+        fs::create_dir(invalid(b"\xE9t\xE9")).unwrap();
+        fs::write(invalid(b"\xE9t\xE9/b.md"), "").unwrap();
+
+        let mut scan = scan(directory.path(), None).unwrap();
+        assert_eq!(scan.names, names(&["a.md"]));
+        scan.unreadable.sort_unstable();
+        let expected = ["caf\u{FFFD}.md", "\u{FFFD}t\u{FFFD}/b.md"];
+        assert_eq!(
+            scan.unreadable,
+            expected.map(Into::<std::path::PathBuf>::into)
+        );
     }
 
     #[cfg(unix)]
