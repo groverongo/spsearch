@@ -1,12 +1,12 @@
 //! Controls shared between views.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use gpui::{
-    Anchor, AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, InteractiveElement,
-    IntoElement, ParentElement, Point, RenderOnce, Role, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Toggled, Window, anchored, deferred, div,
-    prelude::FluentBuilder, px, rgb, svg,
+    Anchor, Animation, AnimationExt, AnyElement, App, ClickEvent, Div, ElementId, FocusHandle,
+    InteractiveElement, IntoElement, ParentElement, Point, RenderOnce, Role, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Toggled, Transformation, Window, anchored,
+    deferred, div, percentage, prelude::FluentBuilder, px, rgb, svg,
 };
 
 use crate::theme;
@@ -16,6 +16,9 @@ pub const TAB_INDEX: isize = 0;
 
 const ICON_SIZE: f32 = 16.0;
 const WINDOW_MARGIN: f32 = 8.0;
+/// How long a spinning icon takes to go around once.
+const SPIN_TIME: Duration = Duration::from_secs(1);
+const LOCKED_OPACITY: f32 = 0.5;
 
 /// Popovers draw above the page, and above the backdrop that closes them.
 const BACKDROP_PRIORITY: usize = 1;
@@ -28,21 +31,42 @@ pub type ClickListener = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub struct Icon {
     data: &'static [u8],
     color: u32,
+    spinning: bool,
 }
 
 impl Icon {
     pub fn new(data: &'static [u8], color: u32) -> Self {
-        Self { data, color }
+        Self {
+            data,
+            color,
+            spinning: false,
+        }
+    }
+
+    /// Keeps the icon turning, to show that something is in progress.
+    pub fn spinning(self) -> Self {
+        Self {
+            spinning: true,
+            ..self
+        }
     }
 }
 
 impl RenderOnce for Icon {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        svg()
+        let icon = svg()
             .data(self.data)
             .size(px(ICON_SIZE))
             .flex_shrink_0()
-            .text_color(rgb(self.color))
+            .text_color(rgb(self.color));
+        if !self.spinning {
+            return icon.into_any_element();
+        }
+        let animation = Animation::new(SPIN_TIME).repeat();
+        icon.with_animation("spin", animation, |icon, delta| {
+            icon.with_transformation(Transformation::rotate(percentage(delta)))
+        })
+        .into_any_element()
     }
 }
 
@@ -96,6 +120,15 @@ pub fn primary_button(id: impl Into<ElementId>, label: impl Into<Label>) -> Stat
     labelled_button(id, label.into(), true)
 }
 
+/// Takes the place of an [`action_button`] that can't be used for now.
+pub fn locked_button(id: impl Into<ElementId>, label: impl Into<Label>) -> Stateful<Div> {
+    let label = label.into();
+    let button = button_base(id, label.text.clone());
+    with_label(button, label, false)
+        .opacity(LOCKED_OPACITY)
+        .cursor_not_allowed()
+}
+
 fn labelled_button(id: impl Into<ElementId>, label: Label, highlighted: bool) -> Stateful<Div> {
     let hovered = if highlighted {
         theme::ACCENT
@@ -103,7 +136,12 @@ fn labelled_button(id: impl Into<ElementId>, label: Label, highlighted: bool) ->
         theme::HOVERED
     };
 
-    button(id, label.text.clone(), hovered)
+    let button = button(id, label.text.clone(), hovered);
+    with_label(button, label, highlighted)
+}
+
+fn with_label(button: Stateful<Div>, label: Label, highlighted: bool) -> Stateful<Div> {
+    button
         .gap_2()
         .px_2()
         .py_1()
@@ -136,18 +174,23 @@ pub fn icon_button(
 }
 
 fn button(id: impl Into<ElementId>, label: SharedString, hovered: u32) -> Stateful<Div> {
+    button_base(id, label)
+        .tab_index(TAB_INDEX)
+        .cursor_pointer()
+        .hover(move |style| style.bg(rgb(hovered)))
+        .focus_visible(|style| style.bg(rgb(theme::HOVERED)))
+}
+
+/// What buttons have in common whether or not they can be used.
+fn button_base(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Button)
         .aria_label(label)
-        .tab_index(TAB_INDEX)
         .flex()
         .flex_shrink_0()
         .items_center()
         .rounded_md()
-        .cursor_pointer()
-        .hover(move |style| style.bg(rgb(hovered)))
-        .focus_visible(|style| style.bg(rgb(theme::HOVERED)))
 }
 
 /// Tells the user what went wrong.

@@ -5,7 +5,7 @@ mod item;
 mod item_form;
 mod tag;
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
@@ -27,6 +27,8 @@ use item_form::{FormClosed, ItemForm};
 use tag::TagOption;
 
 const DATE_TIME_FORMAT: &str = "%-d %b %Y, %H:%M";
+/// How long processing an item pretends to take, until it does something.
+const PROCESSING_TIME: Duration = Duration::from_secs(3);
 const TAG_LIST_WIDTH: f32 = 260.0;
 const TAG_LIST_MAX_HEIGHT: f32 = 280.0;
 
@@ -43,7 +45,7 @@ pub struct Manage {
     popover_focus: FocusHandle,
     /// Open while an item is being added or edited.
     form: Option<Entity<ItemForm>>,
-    /// Why the last attempt to disable or enable an item failed.
+    /// Why the last attempt to process, disable or enable an item failed.
     error: Option<SharedString>,
 }
 
@@ -72,6 +74,37 @@ impl Manage {
     fn update_filter(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut ItemFilter)) {
         update(&mut self.filter);
         cx.notify();
+    }
+
+    /// Locks the item at `path` while it's processed, and then enables it.
+    fn process(&mut self, path: SharedString, cx: &mut Context<Self>) {
+        let started = self.catalog.update(cx, |catalog, cx| {
+            cx.notify();
+            catalog.start_processing(&path)
+        });
+        self.error = started.err();
+        cx.notify();
+        if self.error.is_some() {
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            // Stands in for the actual processing.
+            cx.background_executor().timer(PROCESSING_TIME).await;
+            this.update(cx, |this, cx| {
+                let finished = this.catalog.update(cx, |catalog, cx| {
+                    cx.notify();
+                    catalog.finish_processing(&path)
+                });
+                if let Err(error) = finished {
+                    this.error = Some(error);
+                    cx.notify();
+                }
+            })
+            // The app may have quit in the meantime.
+            .ok();
+        })
+        .detach();
     }
 
     fn toggle_disabled(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -273,12 +306,14 @@ impl Render for Manage {
             .iter()
             .filter(|item| self.filter.matches(item))
             .map(|item| {
+                let path = item.path.clone();
+                let process = cx.listener(move |this, _, _, cx| this.process(path.clone(), cx));
                 let edited = Rc::clone(item);
                 let edit = cx
                     .listener(move |this, _, window, cx| this.open_form(Some(&edited), window, cx));
                 let path = item.path.clone();
                 let toggle = cx.listener(move |this, _, _, cx| this.toggle_disabled(&path, cx));
-                Item::new(item.clone(), catalog, edit, toggle)
+                Item::new(item.clone(), catalog, process, edit, toggle)
             })
             .collect();
         let is_empty = rows.is_empty();

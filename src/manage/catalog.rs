@@ -1,4 +1,4 @@
-use std::{io, rc::Rc};
+use std::{collections::HashSet, io, rc::Rc};
 
 use gpui::{Rgba, SharedString, rgb};
 
@@ -14,6 +14,9 @@ use crate::{
 pub struct Catalog {
     items: Vec<Rc<ItemRecord>>,
     tags: Vec<Tag>,
+    /// Paths of the items being processed, which can't be changed meanwhile.
+    /// This isn't saved, so they're idle again if the app closes.
+    processing: HashSet<SharedString>,
     store: Box<dyn Store>,
 }
 
@@ -23,6 +26,7 @@ impl Catalog {
         Ok(Self {
             items: items.into_iter().map(Rc::new).collect(),
             tags,
+            processing: HashSet::new(),
             store: Box::new(store),
         })
     }
@@ -67,6 +71,35 @@ impl Catalog {
         Ok(())
     }
 
+    pub fn is_processing(&self, path: &str) -> bool {
+        self.processing.contains(path)
+    }
+
+    /// Locks the idle item at `path` until [`Self::finish_processing`].
+    pub fn start_processing(&mut self, path: &str) -> Result<(), SharedString> {
+        self.check_unlocked(path)?;
+        let item = find_item(&mut self.items, path)?;
+        if item.status != Status::Idle {
+            return Err("Only idle directories can be processed".into());
+        }
+        self.processing.insert(item.path.clone());
+        Ok(())
+    }
+
+    /// Unlocks the item at `path` and enables it. If that can't be saved, the
+    /// item is idle again.
+    pub fn finish_processing(&mut self, path: &str) -> Result<(), SharedString> {
+        self.processing.remove(path);
+        self.set_status(path, Status::Enabled)
+    }
+
+    fn check_unlocked(&self, path: &str) -> Result<(), SharedString> {
+        if self.is_processing(path) {
+            return Err("This directory is being processed. Try again once it's done".into());
+        }
+        Ok(())
+    }
+
     /// Replaces the title and tags of the item at `path`. The path itself can't
     /// be changed, as it identifies the item.
     pub fn edit_item(
@@ -75,6 +108,7 @@ impl Catalog {
         title: SharedString,
         tags: Vec<SharedString>,
     ) -> Result<(), SharedString> {
+        self.check_unlocked(path)?;
         check_details(&title, &tags)?;
         let item = find_item(&mut self.items, path)?;
         // Saving this would make the item look recently updated.
@@ -92,8 +126,13 @@ impl Catalog {
 
     /// Disables the item at `path`, or enables it again if it's disabled.
     pub fn toggle_disabled(&mut self, path: &str) -> Result<(), SharedString> {
+        self.check_unlocked(path)?;
+        let status = find_item(&mut self.items, path)?.status.toggled();
+        self.set_status(path, status)
+    }
+
+    fn set_status(&mut self, path: &str, status: Status) -> Result<(), SharedString> {
         let item = find_item(&mut self.items, path)?;
-        let status = item.status.toggled();
         self.store
             .set_status(path, status)
             .map_err(|error| format!("Couldn't change the status of {}: {error}", item.title))?;
@@ -212,6 +251,33 @@ mod tests {
     }
 
     #[test]
+    fn processing_locks_idle_items_and_enables_them() {
+        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let idle = ItemRecord {
+            status: Status::Idle,
+            ..item("A", "/a")
+        };
+        catalog.add_item(idle.clone()).unwrap();
+        catalog.add_item(item("B", "/b")).unwrap();
+        assert!(catalog.start_processing("/b").is_err());
+        assert!(catalog.start_processing("/c").is_err());
+
+        catalog.start_processing("/a").unwrap();
+        assert!(catalog.is_processing("/a") && !catalog.is_processing("/b"));
+        assert!(catalog.start_processing("/a").is_err());
+        assert!(catalog.toggle_disabled("/a").is_err());
+        assert!(catalog.edit_item("/a", "X".into(), Vec::new()).is_err());
+        assert_eq!(*catalog.items()[1], idle);
+        // Other items aren't locked.
+        catalog.toggle_disabled("/b").unwrap();
+
+        catalog.finish_processing("/a").unwrap();
+        assert!(!catalog.is_processing("/a"));
+        assert_eq!(*catalog.items()[1], item("A", "/a"));
+        catalog.toggle_disabled("/a").unwrap();
+    }
+
+    #[test]
     fn disabled_items_cannot_be_added_again() {
         let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
         catalog.add_item(item("A", "/a")).unwrap();
@@ -235,7 +301,11 @@ mod tests {
         struct BrokenStore;
         impl Store for BrokenStore {
             fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
-                Ok((vec![item("Saved", "/saved")], Vec::new()))
+                let idle = ItemRecord {
+                    status: Status::Idle,
+                    ..item("Idle", "/idle")
+                };
+                Ok((vec![item("Saved", "/saved"), idle], Vec::new()))
             }
             fn add_item(&mut self, _: &ItemRecord) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
@@ -252,6 +322,7 @@ mod tests {
         }
 
         let mut catalog = Catalog::load(BrokenStore).unwrap();
+        let before = catalog.items().to_vec();
         assert!(catalog.add_item(item("A", "/a")).is_err());
         assert!(catalog.add_tag(tag("a")).is_err());
         assert!(catalog.toggle_disabled("/saved").is_err());
@@ -260,7 +331,10 @@ mod tests {
         // There is nothing to save here.
         let unchanged = catalog.edit_item("/saved", "Saved".into(), Vec::new());
         assert!(unchanged.is_ok());
-        assert_eq!(catalog.items(), [Rc::new(item("Saved", "/saved"))]);
+        catalog.start_processing("/idle").unwrap();
+        assert!(catalog.finish_processing("/idle").is_err());
+        assert!(!catalog.is_processing("/idle"));
+        assert_eq!(catalog.items(), before);
         assert!(catalog.tags().is_empty());
     }
 }
