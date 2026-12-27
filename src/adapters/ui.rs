@@ -34,7 +34,9 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 4] = [Page::Ask, Page::History, Page::Manage, Page::Settings];
+    const MAIN: [Page; 3] = [Page::Ask, Page::History, Page::Manage];
+    /// At the bottom of the sidebar.
+    const FOOTER: [Page; 1] = [Page::Settings];
 
     fn label(self) -> &'static str {
         match self {
@@ -74,8 +76,8 @@ struct Shell {
 impl Shell {
     fn new(catalog: Catalog, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sidebar = cx.new(|_| {
-            let items = Page::ALL.map(|page| SidebarItem::new(page, page.icon(), page.label()));
-            Sidebar::new(items, Page::Ask)
+            let item = |page: Page| SidebarItem::new(page, page.icon(), page.label());
+            Sidebar::new(Page::MAIN.map(item), Page::FOOTER.map(item), Page::Ask)
         });
         cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
 
