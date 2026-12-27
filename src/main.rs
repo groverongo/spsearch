@@ -1,4 +1,5 @@
 mod controls;
+mod documents;
 mod manage;
 mod sidebar;
 mod store;
@@ -112,7 +113,7 @@ struct Shell {
 }
 
 impl Shell {
-    fn new(catalog: Catalog, cx: &mut Context<Self>) -> Self {
+    fn new(catalog: Catalog, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sidebar = cx.new(|_| {
             let items = Page::ALL.map(|page| SidebarItem::new(page, page.icon(), page.label()));
             Sidebar::new(items, Page::Ask)
@@ -121,7 +122,7 @@ impl Shell {
 
         Self {
             sidebar,
-            manage: cx.new(|cx| Manage::new(catalog, cx)),
+            manage: cx.new(|cx| Manage::new(catalog, window, cx)),
         }
     }
 }
@@ -215,7 +216,9 @@ fn main() -> ExitCode {
             };
             match open_store().and_then(Catalog::load) {
                 Ok(catalog) => cx
-                    .open_window(options, |_, cx| cx.new(|cx| Shell::new(catalog, cx)))
+                    .open_window(options, |window, cx| {
+                        cx.new(|cx| Shell::new(catalog, window, cx))
+                    })
                     .detach_and_log_err(cx),
                 Err(error) => {
                     eprintln!("{error}");

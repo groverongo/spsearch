@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, ParentElement, PathPromptOptions, Render, Rgba, Role, SharedString,
@@ -12,6 +14,7 @@ use super::{
 };
 use crate::{
     controls::{Icon, Label, TAB_INDEX, action_button, error_message, primary_button},
+    documents::check_directory,
     store::{ItemRecord, Status, Tag},
     text_input::{Confirm, TextInput},
     theme,
@@ -100,14 +103,26 @@ impl ItemForm {
             cx.notify();
             match &self.editing {
                 Some(path) => catalog.edit_item(path, title, tags),
-                None => catalog.add_item(ItemRecord {
-                    title,
-                    path,
-                    tags,
-                    created_at: Timestamp::now(),
-                    // Every item starts out idle.
-                    status: Status::Idle,
-                }),
+                None => {
+                    let item = ItemRecord {
+                        title,
+                        path,
+                        tags,
+                        created_at: Timestamp::now(),
+                        // Every item starts out idle, until it's scanned.
+                        status: Status::Idle,
+                        document_count: 0,
+                        mount_point: None,
+                    };
+                    // Paths can't be corrected later, so refuse wrong ones.
+                    catalog
+                        .check_new_item(&item)
+                        .and_then(|()| {
+                            check_directory(Path::new(item.path.as_str()), None)
+                                .map_err(|error| error.to_string().into())
+                        })
+                        .and_then(|()| catalog.add_item(item))
+                }
             }
         });
         match saved {

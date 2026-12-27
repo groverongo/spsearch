@@ -7,7 +7,25 @@ The app is at an early stage. It has three pages:
 - **Manage** lists your directories. You can add directories and tags, edit a directory's title and tags, process idle directories, disable directories and enable them again, and filter the list by status, tag and creation date.
 - **Ask** and **History** are placeholders for now.
 
-Processing doesn't do anything yet either: it waits three seconds and then changes the directory from idle to enabled.
+## Documents
+
+The app looks for `.txt`, `.md` and `.json` files in each directory and its subfolders. It skips hidden files and folders, and symbolic links. To support another type, add its extension to `EXTENSIONS` in `src/documents.rs`.
+
+Each directory has a status:
+
+| Status | Meaning |
+|---|---|
+| Enabled | All documents are registered. |
+| Idle | Some documents aren't registered yet, or registered ones were deleted from the directory. |
+| Disabled | The directory isn't checked. Disabling it removes its registered documents. |
+
+Next to its path, each row shows how many of the documents in the directory are registered, such as "2 / 4 registered". Registered documents that were deleted from the directory are counted separately.
+
+**Process** registers new documents and removes deleted ones. For now, only their names are saved. Each document is saved on its own, so if the app closes halfway, press **Process** again to continue with the rest.
+
+The app checks directories when it starts, when you add or re-enable one, after processing, and when you return to its window.
+
+If a directory's drive isn't mounted, its row says so. The directory keeps its status and documents, and can't be processed until you mount the drive again. This works on Linux and macOS.
 
 ## Getting started
 
@@ -39,11 +57,12 @@ A directory can have up to five tags, and directories can share tags:
 erDiagram
     directories ||--o{ directory_tags : has
     tags ||--o{ directory_tags : "is used in"
+    directories ||--o{ documents : contains
 ```
 
 ### Changing the database schema
 
-The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0004_add_notes.up.sql`, which makes the change, and `migrations/0004_add_notes.down.sql`, which undoes it.
+The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0005_add_notes.up.sql`, which makes the change, and `migrations/0005_add_notes.down.sql`, which undoes it.
 
 The app uses [sqlx](https://github.com/launchbadge/sqlx) for this. Never edit a migration that's already committed, not even its comments, because the app refuses to open databases that ran the previous version of it.
 
@@ -57,7 +76,7 @@ cargo migrate down    # undoes the last migration
 Starting the app applies all migrations again, so `cargo migrate down` is for going back to an older version of the app. Run it before you switch, because the older version doesn't know how to undo newer migrations.
 
 > [!WARNING]
-> Undoing a migration deletes the data it made room for. Undoing the first one deletes all directories and tags. Copy the database file first if you want to keep them.
+> Undoing a migration deletes the data it made room for. Undoing the first one deletes all directories and tags. Close the app and copy the database first if you want to keep them. Include the files ending in `-wal` and `-shm` next to it, if there are any, as they can hold the latest changes.
 
 ## Development
 
@@ -71,6 +90,7 @@ cargo test
 | Path | Contents |
 |---|---|
 | `src/main.rs` | The window, the pages and the choice of provider |
+| `src/documents.rs` | Finding documents on disk |
 | `src/store.rs`, `src/store/` | The data types and the providers, for use by any page |
 | `src/manage.rs`, `src/manage/` | The Manage page |
 | `src/sidebar.rs`, `src/controls.rs`, `src/text_input.rs` | Shared interface components |

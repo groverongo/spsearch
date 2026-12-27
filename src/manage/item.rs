@@ -1,14 +1,19 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba, Role,
-    StatefulInteractiveElement, Styled, Window, div, rgb,
+    App, ClickEvent, FocusHandle, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba,
+    Role, StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 use jiff::tz::TimeZone;
 
-use super::{DATE_TIME_FORMAT, catalog::Catalog, tag::tag_badge};
+use super::{
+    DATE_TIME_FORMAT,
+    catalog::{Catalog, Check, CheckError},
+    tag::tag_badge,
+};
 use crate::{
-    controls::{ClickListener, Icon, Label, action_button, locked_button},
+    controls::{ClickListener, Icon, Label, action_button, error_message, locked_button},
+    documents::ScanError,
     store::{ItemRecord, Status},
     theme,
 };
@@ -17,6 +22,8 @@ pub const MAX_TAGS: usize = 5;
 
 const ENABLED_ICON: &[u8] = include_bytes!("../../assets/icons/folder-check.svg");
 const DISABLED_ICON: &[u8] = include_bytes!("../../assets/icons/folder-x.svg");
+const NOT_MOUNTED_ICON: &[u8] = include_bytes!("../../assets/icons/unplug.svg");
+const OPEN_ICON: &[u8] = include_bytes!("../../assets/icons/folder-open.svg");
 const EDIT_ICON: &[u8] = include_bytes!("../../assets/icons/pencil.svg");
 const PROCESSING_ICON: &[u8] = include_bytes!("../../assets/icons/loader-circle.svg");
 
@@ -68,39 +75,111 @@ impl Status {
 #[derive(IntoElement)]
 pub struct Item {
     record: Rc<ItemRecord>,
+    /// Contains the focus while one of the buttons has it.
+    focus: FocusHandle,
     tag_colors: Vec<Rgba>,
-    /// Locks the buttons.
+    check: Option<Check>,
+    /// Locks the buttons that change the item.
     processing: bool,
     on_process: ClickListener,
+    on_open: ClickListener,
     on_edit: ClickListener,
     on_toggle: ClickListener,
 }
 
 impl Item {
-    /// `on_process` is called to process the item, `on_edit` to edit it, and
-    /// `on_toggle` to disable it or to enable it again.
+    /// `on_process` is called to process the item, `on_open` to open its folder,
+    /// `on_edit` to edit it, and `on_toggle` to disable it or to enable it again.
     pub fn new(
         record: Rc<ItemRecord>,
+        focus: FocusHandle,
         catalog: &Catalog,
         on_process: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_edit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         let tag_colors = record.tags.iter().map(|tag| catalog.tag_color(tag));
         Self {
             tag_colors: tag_colors.collect(),
+            check: catalog.check(&record.path).cloned(),
             processing: catalog.is_processing(&record.path),
             record,
+            focus,
             on_process: Box::new(on_process),
+            on_open: Box::new(on_open),
             on_edit: Box::new(on_edit),
             on_toggle: Box::new(on_toggle),
         }
     }
 }
 
+/// How many of the documents on disk are registered, as far as that's known.
+fn count_documents(registered: usize, check: Option<&Check>) -> String {
+    let Some(Ok(pending)) = check else {
+        return format!("{registered} registered");
+    };
+    // Deleted documents are still registered, but no longer on disk.
+    let registered = registered.saturating_sub(pending.deleted);
+    let total = registered + pending.new;
+    let count = format!("{registered} / {total} registered");
+    if pending.deleted > 0 {
+        format!("{count} · {} deleted", pending.deleted)
+    } else {
+        count
+    }
+}
+
+/// Why documents of an item can't be found, if that's the case.
+fn describe_problem(check: &Check) -> Option<String> {
+    match check {
+        Ok(pending) if pending.unreadable == 0 => None,
+        Ok(pending) => {
+            let folders = counted(pending.unreadable, "subfolder");
+            Some(format!("{folders} couldn't be read"))
+        }
+        Err(CheckError::Scan(ScanError::NotMounted(mount_point))) => {
+            Some(format!("Drive not mounted: mount {mount_point} to process"))
+        }
+        Err(CheckError::Scan(error)) => Some(error.to_string()),
+        Err(CheckError::Store(message)) => Some(message.to_string()),
+    }
+}
+
+fn status_label(record: &ItemRecord, processing: bool) -> &'static str {
+    if processing {
+        "Processing"
+    } else {
+        record.status.label()
+    }
+}
+
+fn counted(count: usize, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{plural}")
+}
+
 impl RenderOnce for Item {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let record = self.record;
+        let processing = self.processing;
+        let documents = count_documents(record.document_count, self.check.as_ref());
+        let problem = self.check.as_ref().and_then(describe_problem);
+        let description = [
+            Some(status_label(&record, processing)),
+            Some(&documents),
+            problem.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(". ");
+        let icon = match self.check {
+            Some(Err(CheckError::Scan(ScanError::NotMounted(_)))) => {
+                Icon::new(NOT_MOUNTED_ICON, theme::ERROR)
+            }
+            _ => record.status.icon(),
+        };
         let created_at = record
             .created_at
             .to_zoned(TimeZone::system())
@@ -114,7 +193,7 @@ impl RenderOnce for Item {
             .map(|(tag, color)| tag_badge(tag.clone(), color));
         let title = &record.title;
         let button = |id: &'static str, label: Label, action: &str, on_click: ClickListener| {
-            let button = if self.processing {
+            let button = if processing {
                 locked_button(id, label)
             } else {
                 action_button(id, label).on_click(on_click)
@@ -122,7 +201,7 @@ impl RenderOnce for Item {
             button.aria_label(format!("{action} {title}")).text_sm()
         };
         let process_button = (record.status == Status::Idle).then(|| {
-            let (icon, label) = if self.processing {
+            let (icon, label) = if processing {
                 (
                     Icon::new(PROCESSING_ICON, theme::TEXT).spinning(),
                     "Processing",
@@ -137,6 +216,12 @@ impl RenderOnce for Item {
                 self.on_process,
             )
         });
+        // This changes nothing, so it's never locked.
+        let open_label = Label::with_icon(Icon::new(OPEN_ICON, theme::TEXT), "Open");
+        let open_button = action_button("open-folder", open_label)
+            .on_click(self.on_open)
+            .aria_label(format!("Open folder of {title}"))
+            .text_sm();
         let edit_label = Label::with_icon(Icon::new(EDIT_ICON, theme::TEXT), "Edit");
         let edit_button = button("edit", edit_label, "Edit", self.on_edit);
         let toggle_action = record.status.toggle_label();
@@ -147,18 +232,17 @@ impl RenderOnce for Item {
             toggle_action,
             self.on_toggle,
         );
-        let status = if self.processing {
-            "Processing"
-        } else {
-            record.status.label()
-        };
-
         div()
             .id(record.path.clone())
             .role(Role::ListItem)
             .aria_label(record.title.clone())
-            .aria_description(status)
+            .aria_description(description)
+            .track_focus(&self.focus)
+            // Clicking the row itself doesn't take the focus from elsewhere.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .flex()
+            // Lists don't stretch their rows.
+            .w_full()
             .flex_shrink_0()
             .items_center()
             .gap_4()
@@ -166,7 +250,7 @@ impl RenderOnce for Item {
             .py_3()
             .border_b_1()
             .border_color(rgb(theme::BORDER))
-            .child(record.status.icon())
+            .child(icon)
             .child(
                 div()
                     .flex()
@@ -187,11 +271,15 @@ impl RenderOnce for Item {
                     )
                     .child(
                         div()
-                            .truncate()
+                            .flex()
+                            .gap_2()
                             .text_sm()
                             .text_color(rgb(theme::MUTED_TEXT))
-                            .child(record.path.clone()),
-                    ),
+                            .child(div().min_w_0().truncate().child(record.path.clone()))
+                            // Long paths are cut off rather than the count.
+                            .child(div().flex_shrink_0().child(documents)),
+                    )
+                    .children(problem.map(|problem| error_message(problem.into()))),
             )
             .child(
                 div()
@@ -207,8 +295,67 @@ impl RenderOnce for Item {
                     .items_center()
                     .gap_2()
                     .children(process_button)
+                    .child(open_button)
                     .child(edit_button)
                     .child(toggle_button),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manage::catalog::Pending;
+
+    #[test]
+    fn registered_documents_are_counted_out_of_those_on_disk() {
+        let pending = |new, deleted| {
+            Some(Ok(Pending {
+                new,
+                deleted,
+                unreadable: 0,
+            }))
+        };
+        for (registered, check, expected) in [
+            (3, None, "3 registered"),
+            (
+                3,
+                Some(Err(CheckError::Scan(ScanError::NotFound))),
+                "3 registered",
+            ),
+            (0, pending(0, 0), "0 / 0 registered"),
+            (3, pending(0, 0), "3 / 3 registered"),
+            (3, pending(2, 0), "3 / 5 registered"),
+            (3, pending(2, 1), "2 / 4 registered · 1 deleted"),
+        ] {
+            assert_eq!(count_documents(registered, check.as_ref()), expected);
+        }
+    }
+
+    #[test]
+    fn problems_are_described() {
+        let unreadable = |unreadable| {
+            Ok(Pending {
+                unreadable,
+                ..Pending::default()
+            })
+        };
+        let failed_scan = |error| Err(CheckError::Scan(error));
+        for (check, expected) in [
+            (unreadable(0), None),
+            (unreadable(1), Some("1 subfolder couldn't be read")),
+            (unreadable(2), Some("2 subfolders couldn't be read")),
+            (
+                failed_scan(ScanError::NotMounted("/mnt".into())),
+                Some("Drive not mounted: mount /mnt to process"),
+            ),
+            (failed_scan(ScanError::NotFound), Some("Folder not found")),
+            (
+                Err(CheckError::Store("Database is locked".into())),
+                Some("Database is locked"),
+            ),
+        ] {
+            assert_eq!(describe_problem(&check).as_deref(), expected);
+        }
     }
 }

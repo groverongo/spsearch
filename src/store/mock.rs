@@ -1,23 +1,52 @@
-use std::io;
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::Path,
+};
 
 use gpui::SharedString;
+use serde::Deserialize;
 
 use super::{ItemRecord, Status, Store, Tag};
 
 const ITEMS: &[u8] = include_bytes!("../../mock/items.json");
 const TAGS: &[u8] = include_bytes!("../../mock/tags.json");
+/// Relative paths of mock items start here, so that their files can be found.
+const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/mock");
 
 /// Starts with the items and tags in `mock/`, to try the app with sample data.
 /// Changes are only kept in memory.
 pub struct MockStore {
     items: Vec<ItemRecord>,
     tags: Vec<Tag>,
+    /// The names of registered documents, by the path of their item.
+    documents: HashMap<SharedString, HashSet<SharedString>>,
+}
+
+#[derive(Deserialize)]
+struct MockItem {
+    #[serde(flatten)]
+    item: ItemRecord,
+    #[serde(default)]
+    documents: HashSet<SharedString>,
 }
 
 impl MockStore {
     pub fn new() -> Self {
+        let mock_items: Vec<MockItem> =
+            serde_json::from_slice(ITEMS).expect("mock items should be valid");
+        let mut documents = HashMap::new();
+        let items = mock_items.into_iter().map(|mock| {
+            let mut item = mock.item;
+            let path = Path::new(DIRECTORY).join(item.path.as_str());
+            item.path = path.to_string_lossy().into_owned().into();
+            item.document_count = mock.documents.len();
+            documents.insert(item.path.clone(), mock.documents);
+            item
+        });
         Self {
-            items: serde_json::from_slice(ITEMS).expect("mock items should be valid"),
+            items: items.collect(),
+            documents,
             tags: serde_json::from_slice(TAGS).expect("mock tags should be valid"),
         }
     }
@@ -51,7 +80,38 @@ impl Store for MockStore {
     }
 
     fn set_status(&mut self, path: &str, status: Status) -> io::Result<()> {
-        self.item_mut(path)?.status = status;
+        let item = self.item_mut(path)?;
+        item.status = status;
+        if status == Status::Disabled {
+            item.document_count = 0;
+            item.mount_point = None;
+            self.documents.remove(path);
+        }
+        Ok(())
+    }
+
+    fn set_mount_point(&mut self, path: &str, mount_point: Option<&str>) -> io::Result<()> {
+        self.item_mut(path)?.mount_point = mount_point.map(|path| path.to_owned().into());
+        Ok(())
+    }
+
+    fn documents(&mut self, path: &str) -> io::Result<HashSet<SharedString>> {
+        Ok(self.documents.get(path).cloned().unwrap_or_default())
+    }
+
+    fn add_document(&mut self, path: &str, name: &str) -> io::Result<()> {
+        let path = self.item_mut(path)?.path.clone();
+        let documents = self.documents.entry(path.clone()).or_default();
+        documents.insert(name.to_owned().into());
+        self.item_mut(&path)?.document_count = documents.len();
+        Ok(())
+    }
+
+    fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
+        if let Some(documents) = self.documents.get_mut(path) {
+            documents.remove(name);
+            self.item_mut(path)?.document_count = documents.len();
+        }
         Ok(())
     }
 }
@@ -82,7 +142,13 @@ mod tests {
         };
         store.add_item(&item).unwrap();
         store.add_tag(&tag).unwrap();
+        store.add_document("/new", "1.md").unwrap();
+        store.add_document("/new", "2.md").unwrap();
+        store.remove_document("/new", "1.md").unwrap();
+        assert!(store.add_document("/unknown", "1.md").is_err());
+        assert_eq!(store.documents("/new").unwrap(), ["2.md".into()].into());
         store.set_status("/new", Status::Disabled).unwrap();
+        assert!(store.documents("/new").unwrap().is_empty());
         assert!(store.set_status("/unknown", Status::Idle).is_err());
         let new_tags = ["new".into()];
         store.edit_item("/new", "New", &new_tags).unwrap();
@@ -92,6 +158,8 @@ mod tests {
         items[0].title = "New".into();
         items[0].tags = new_tags.to_vec();
         items[0].status = Status::Disabled;
+        items[0].document_count = 0;
+        items[0].mount_point = None;
         tags.push(tag);
         assert_eq!(store.load().unwrap(), (items, tags));
     }

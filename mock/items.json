@@ -1,17 +1,22 @@
 [
   {
     "title": "Design notes",
-    "path": "/home/user/documents/design",
+    "path": "directories/design",
     "tags": [
       "design",
       "notes"
     ],
     "created_at": "2026-12-26T14:30:00Z",
-    "status": "enabled"
+    "status": "enabled",
+    "documents": [
+      "colors.md",
+      "layout.md",
+      "palette.json"
+    ]
   },
   {
     "title": "Quarterly reports",
-    "path": "/home/user/documents/reports/2026",
+    "path": "directories/reports",
     "tags": [
       "finance",
       "pdf",
@@ -20,21 +25,43 @@
       "shared"
     ],
     "created_at": "2026-12-18T09:05:00Z",
-    "status": "idle"
+    "status": "idle",
+    "documents": [
+      "q1.txt",
+      "q2.txt",
+      "draft.txt"
+    ]
   },
   {
     "title": "Source code",
-    "path": "/home/user/projects",
+    "path": "directories/projects",
     "tags": [
       "code",
       "rust"
     ],
     "created_at": "2026-12-02T21:45:00Z",
-    "status": "enabled"
+    "status": "enabled",
+    "documents": [
+      "indexer/README.md"
+    ]
+  },
+  {
+    "title": "Backup drive",
+    "path": "/mnt/indexer-mock-drive/notes",
+    "tags": [
+      "archive"
+    ],
+    "created_at": "2026-11-20T10:00:00Z",
+    "status": "idle",
+    "mount_point": "/mnt/indexer-mock-drive",
+    "documents": [
+      "2024.md",
+      "2025.md"
+    ]
   },
   {
     "title": "Old photos",
-    "path": "/mnt/archive/photos",
+    "path": "directories/photos",
     "tags": [
       "images",
       "archive"
@@ -44,7 +71,7 @@
   },
   {
     "title": "Meeting transcripts",
-    "path": "/home/user/documents/meetings",
+    "path": "directories/meetings",
     "tags": [
       "notes",
       "shared"
@@ -54,7 +81,7 @@
   },
   {
     "title": "Downloads",
-    "path": "/home/user/downloads",
+    "path": "directories/downloads",
     "tags": [],
     "created_at": "2026-09-08T08:15:00Z",
     "status": "disabled"
