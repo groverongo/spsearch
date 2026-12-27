@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "gpui": {
+      "commit": "123d1f567b03cd221ed82976d75ad0b13f653db3",
+      "computedHash": "64f09bb5b179103c822620ebf4f12544a19f38c867b1ebb35c06d8179c039708",
+      "skillPath": ".codex/skills/gpui/SKILL.md",
+      "source": "feigeCode/navop",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
