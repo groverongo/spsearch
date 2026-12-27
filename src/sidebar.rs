@@ -5,7 +5,7 @@ use gpui::{
     prelude::FluentBuilder, px, rgb, svg,
 };
 
-use crate::theme;
+use crate::{controls::TAB_INDEX, theme};
 
 // Plain numbers because `Pixels` arithmetic isn't available in constants.
 const ICON_SIZE: f32 = 16.0;
@@ -28,9 +28,6 @@ const LABEL_WIDTH: f32 = EXPANDED_WIDTH - COLLAPSED_WIDTH - ICON_LABEL_GAP;
 
 const SPRING_STIFFNESS: f32 = 400.0;
 const SPRING_MASS: f32 = 1.0;
-
-/// All buttons share one index, so Tab follows their visual order.
-const TAB_INDEX: isize = 0;
 
 const TOGGLE_ICON: &[u8] = include_bytes!("../assets/icons/panel-left.svg");
 

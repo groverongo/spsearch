@@ -1,0 +1,39 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+A desktop app in Rust built directly on [GPUI](https://gpui.rs) 0.3 (`gpui` + `gpui_platform`), without a component library. Ask and History are still placeholder pages, and Manage shows made-up items from `src/manage/sample.rs`.
+
+## Commands
+
+```sh
+cargo run                      # opens a window; needs a display
+cargo clippy
+cargo fmt
+cargo test <name>              # single test, by name substring
+```
+
+Tests cover plain logic only. GPUI's test helpers (`#[gpui::test]`, `TestAppContext`) need `gpui` as a dev-dependency with the `test-support` feature, which isn't set up.
+
+To check rendering without a display, `gpui::HeadlessAppContext::with_platform` can dispatch input events and save screenshots. It needs `test-support` on `gpui`, `gpui_platform` and `gpui_renderer_wgpu`, with `gpui_renderer_wgpu::CosmicTextSystem` as the text system and `gpui_platform::current_headless_renderer` as the renderer.
+
+## Architecture
+
+- `Shell` (`src/main.rs`) is the root view. It owns the `Entity<Sidebar<Page>>`, observes it, and renders the page given by `sidebar.selected()`. The sidebar is the only place the current page is stored.
+- `Page` (`src/main.rs`) defines each page's label and icon. A new variant must also be added to `Page::ALL`, which the compiler doesn't check.
+- `Sidebar<T>` (`src/sidebar.rs`) is generic over the item id and knows nothing about `Page`. `SidebarTrigger` is a separate component that toggles a sidebar entity, so it can be placed anywhere in the window.
+- `Manage` (`src/manage.rs`) owns the items, the `ItemFilter` and which filter popover is open. `ItemFilter` (`src/manage/filter.rs`) is meant to become a request: every change goes through `Manage::update_filter`, and `ItemFilter::matches` filters locally until there is a backend.
+- `DateRangePicker` works in local time and emits `RangeChanged`; the filter stores UTC timestamps with an exclusive end. A new picker is created from the filter each time the popover opens.
+- `src/controls.rs` holds shared buttons and `popover`, whose backdrop swallows the outside click so that clicking the trigger closes the popover instead of reopening it.
+
+## Conventions
+
+- No magic numbers. Colors go in `src/theme.rs`; sizes are named constants, and sizes that depend on others are computed from them (see the top of `src/sidebar.rs`). GPUI's named styles such as `text_sm` and `flex_1` are fine.
+- In `src/sidebar.rs`, use `px` for spacing rather than rem-based helpers like `p_2`: the collapsed width is derived from the padding and must fit exactly one icon.
+- Icons are unmodified [Lucide](https://lucide.dev) 1.96.0 SVGs in `assets/icons/`, under their Lucide names. Get new ones from the same release tag of `lucide-icons/lucide`. They're embedded with `include_bytes!` and drawn with `svg().data(..)`, so no GPUI `AssetSource` is registered.
+
+## GPUI reference
+
+Calling `.hover()` twice on one element panics in debug builds, only when that element renders. Pick the color first and call it once.
+
+The `gpui` skill in `.claude/skills/gpui` covers GPUI concepts, but parts of it describe `gpui-component` (`h_flex`, `v_flex`, `cx.theme()`), which this project doesn't use. When it disagrees with the compiler, check the crate source and its `examples/` under `~/.cargo/registry/src/*/gpui-0.3.0/`.

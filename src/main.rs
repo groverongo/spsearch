@@ -1,3 +1,5 @@
+mod controls;
+mod manage;
 mod sidebar;
 mod theme;
 
@@ -6,10 +8,11 @@ use gpui::{
     Styled, TaskExt, Window, WindowBounds, WindowOptions, div, px, rgb, size,
 };
 use gpui_platform::application;
+use manage::Manage;
 use sidebar::{Sidebar, SidebarItem, SidebarTrigger};
 
-const WINDOW_WIDTH: Pixels = px(640.0);
-const WINDOW_HEIGHT: Pixels = px(400.0);
+const WINDOW_WIDTH: Pixels = px(1200.0);
+const WINDOW_HEIGHT: Pixels = px(720.0);
 const HEADER_PADDING: Pixels = px(8.0);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -41,6 +44,7 @@ impl Page {
 
 struct Shell {
     sidebar: Entity<Sidebar<Page>>,
+    manage: Entity<Manage>,
 }
 
 impl Shell {
@@ -51,13 +55,28 @@ impl Shell {
         });
         cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
 
-        Self { sidebar }
+        Self {
+            sidebar,
+            manage: cx.new(Manage::new),
+        }
     }
 }
 
 impl Render for Shell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.sidebar.read(cx).selected();
+        let content = match page {
+            Page::Manage => self.manage.clone().into_any_element(),
+            // Placeholders until these pages have their own views.
+            Page::Ask | Page::History => div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_3xl()
+                .child(page.label())
+                .into_any_element(),
+        };
 
         div()
             .flex()
@@ -78,16 +97,7 @@ impl Render for Shell {
                             .p(HEADER_PADDING)
                             .child(SidebarTrigger::new(self.sidebar.clone())),
                     )
-                    .child(
-                        // Placeholder until the pages have their own views.
-                        div()
-                            .flex()
-                            .flex_1()
-                            .items_center()
-                            .justify_center()
-                            .text_3xl()
-                            .child(page.label()),
-                    ),
+                    .child(div().flex_1().min_h_0().child(content)),
             )
     }
 }
