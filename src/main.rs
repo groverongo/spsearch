@@ -1,65 +1,92 @@
+mod sidebar;
+mod theme;
+
 use gpui::{
-    App, AppContext, Bounds, Context, InteractiveElement, IntoElement, ParentElement, QuitMode,
-    Render, StatefulInteractiveElement, Styled, TaskExt, Window, WindowBounds, WindowOptions, div,
-    px, rgb, size,
+    App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Pixels, QuitMode, Render,
+    Styled, TaskExt, Window, WindowBounds, WindowOptions, div, px, rgb, size,
 };
 use gpui_platform::application;
+use sidebar::{Sidebar, SidebarItem, SidebarTrigger};
 
-struct Counter {
-    count: i32,
+const WINDOW_WIDTH: Pixels = px(640.0);
+const WINDOW_HEIGHT: Pixels = px(400.0);
+const HEADER_PADDING: Pixels = px(8.0);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Ask,
+    History,
+    Manage,
 }
 
-impl Render for Counter {
+impl Page {
+    const ALL: [Page; 3] = [Page::Ask, Page::History, Page::Manage];
+
+    fn label(self) -> &'static str {
+        match self {
+            Page::Ask => "Ask",
+            Page::History => "History",
+            Page::Manage => "Manage",
+        }
+    }
+
+    fn icon(self) -> &'static [u8] {
+        match self {
+            Page::Ask => include_bytes!("../assets/icons/message-circle.svg"),
+            Page::History => include_bytes!("../assets/icons/rotate-ccw-clock.svg"),
+            Page::Manage => include_bytes!("../assets/icons/settings-2.svg"),
+        }
+    }
+}
+
+struct Shell {
+    sidebar: Entity<Sidebar<Page>>,
+}
+
+impl Shell {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let sidebar = cx.new(|_| {
+            let items = Page::ALL.map(|page| SidebarItem::new(page, page.icon(), page.label()));
+            Sidebar::new(items, Page::Ask)
+        });
+        cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
+
+        Self { sidebar }
+    }
+}
+
+impl Render for Shell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.sidebar.read(cx).selected();
+
         div()
             .flex()
-            .flex_col()
-            .gap_4()
-            .bg(rgb(0x1e1e2e))
             .size_full()
-            .justify_center()
-            .items_center()
-            .child(
-                div()
-                    .text_3xl()
-                    .text_color(rgb(0xcdd6f4))
-                    .child(self.count.to_string()),
-            )
+            .bg(rgb(theme::BACKGROUND))
+            .text_color(rgb(theme::TEXT))
+            .child(self.sidebar.clone())
             .child(
                 div()
                     .flex()
-                    .gap_2()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .child(
                         div()
-                            .id("decrement")
-                            .px_4()
-                            .py_2()
-                            .bg(rgb(0x313244))
-                            .hover(|style| style.bg(rgb(0x45475a)))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_color(rgb(0xcdd6f4))
-                            .on_click(cx.listener(|counter, _, _, cx| {
-                                counter.count -= 1;
-                                cx.notify();
-                            }))
-                            .child("−"),
+                            .flex()
+                            .p(HEADER_PADDING)
+                            .child(SidebarTrigger::new(self.sidebar.clone())),
                     )
                     .child(
+                        // Placeholder until the pages have their own views.
                         div()
-                            .id("increment")
-                            .px_4()
-                            .py_2()
-                            .bg(rgb(0x313244))
-                            .hover(|style| style.bg(rgb(0x45475a)))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_color(rgb(0xcdd6f4))
-                            .on_click(cx.listener(|counter, _, _, cx| {
-                                counter.count += 1;
-                                cx.notify();
-                            }))
-                            .child("+"),
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .text_3xl()
+                            .child(page.label()),
                     ),
             )
     }
@@ -69,13 +96,13 @@ fn main() {
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(300.0), px(200.0)), cx);
+            let bounds = Bounds::centered(None, size(WINDOW_WIDTH, WINDOW_HEIGHT), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|_| Counter { count: 0 }),
+                |_, cx| cx.new(Shell::new),
             )
             .detach_and_log_err(cx);
             cx.activate(true);
