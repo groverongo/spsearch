@@ -1,4 +1,9 @@
-use std::{collections::HashSet, io, rc::Rc};
+use std::{
+    collections::HashSet,
+    io,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui::{Rgba, SharedString, rgb};
 
@@ -47,14 +52,21 @@ impl Catalog {
             .map_or(rgb(theme::MUTED_TEXT), |tag| tag.color)
     }
 
-    /// Adds an item before the others.
-    pub fn add_item(&mut self, item: ItemRecord) -> Result<(), SharedString> {
+    /// Adds an item before the others. Its path is saved in its simplest form.
+    pub fn add_item(&mut self, mut item: ItemRecord) -> Result<(), SharedString> {
         check_details(&item.title, &item.tags)?;
         if item.path.is_empty() {
             return Err("Enter a directory path".into());
         }
+        let path = Path::new(item.path.as_str());
+        if !path.is_absolute() {
+            return Err("Enter the full path of the directory".into());
+        }
         // Disabled items count too, so enabling one can't cause a duplicate.
-        if let Some(other) = self.items.iter().find(|other| other.path == item.path) {
+        // Comparing them as paths also finds those saved before paths were
+        // simplified.
+        let same_path = |other: &&Rc<ItemRecord>| Path::new(other.path.as_str()) == path;
+        if let Some(other) = self.items.iter().find(same_path) {
             return Err(match other.status {
                 Status::Enabled | Status::Idle => "This directory has already been added",
                 Status::Disabled => {
@@ -63,6 +75,7 @@ impl Catalog {
             }
             .into());
         }
+        item.path = simplified(path);
 
         self.store
             .add_item(&item)
@@ -168,6 +181,14 @@ fn check_details(title: &str, tags: &[SharedString]) -> Result<(), SharedString>
     Ok(())
 }
 
+/// Leaves out repeated and trailing separators and `.`, so that a directory is
+/// always written the same way. Links and `..` stay, as resolving them would
+/// need the directory to exist.
+fn simplified(path: &Path) -> SharedString {
+    let path: PathBuf = path.components().collect();
+    path.to_string_lossy().into_owned().into()
+}
+
 fn find_item<'a>(
     items: &'a mut [Rc<ItemRecord>],
     path: &str,
@@ -199,6 +220,62 @@ mod tests {
             description: "".into(),
             color: rgb(theme::TAG_COLORS[0]),
         }
+    }
+
+    /// Checks that the store has the same items and tags as the catalog.
+    fn assert_saved(catalog: &mut Catalog) {
+        let (items, tags) = catalog.store.load().unwrap();
+        let items: Vec<_> = items.into_iter().map(Rc::new).collect();
+        assert_eq!(catalog.items(), items);
+        assert_eq!(catalog.tags(), tags);
+    }
+
+    #[test]
+    fn changes_are_saved_as_shown() {
+        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        catalog.add_tag(tag("a")).unwrap();
+        catalog.add_item(item("A", "/a/")).unwrap();
+        assert_saved(&mut catalog);
+        catalog
+            .edit_item("/a", "New".into(), vec!["a".into()])
+            .unwrap();
+        assert_saved(&mut catalog);
+        // From enabled to disabled, idle and enabled again.
+        catalog.toggle_disabled("/a").unwrap();
+        assert_saved(&mut catalog);
+        catalog.toggle_disabled("/a").unwrap();
+        assert_saved(&mut catalog);
+        catalog.start_processing("/a").unwrap();
+        catalog.finish_processing("/a").unwrap();
+        assert_saved(&mut catalog);
+    }
+
+    #[test]
+    fn directories_cannot_be_added_again_with_another_spelling() {
+        const SPELLINGS: [&str; 4] = ["/a/b", "/a/b/", "//a//b", "/a/./b"];
+        for saved in SPELLINGS {
+            let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+            catalog.add_item(item("A", saved)).unwrap();
+            assert_eq!(catalog.items()[0].path, "/a/b");
+
+            // Older versions of the app saved paths as they were entered.
+            let mut store = SqliteStore::in_memory();
+            store.add_item(&item("A", saved)).unwrap();
+            let mut older = Catalog::load(store).unwrap();
+            for added in SPELLINGS {
+                assert!(catalog.add_item(item("B", added)).is_err(), "{added}");
+                assert!(older.add_item(item("B", added)).is_err(), "{added}");
+            }
+        }
+    }
+
+    #[test]
+    fn relative_paths_are_rejected() {
+        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        for path in ["a", "./a", "../a", "~/a"] {
+            assert!(catalog.add_item(item("A", path)).is_err(), "{path}");
+        }
+        assert!(catalog.items().is_empty());
     }
 
     #[test]
@@ -233,6 +310,11 @@ mod tests {
             ..item("New", "/a")
         };
         assert_eq!(catalog.items(), [item("B", "/b"), edited].map(Rc::new));
+
+        // The tags can change without the title.
+        catalog.edit_item("/a", "New".into(), Vec::new()).unwrap();
+        assert!(catalog.items()[1].tags.is_empty());
+        assert_saved(&mut catalog);
     }
 
     #[test]

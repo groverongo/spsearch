@@ -2,13 +2,14 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use gpui::{Rgba, SharedString, rgba};
 use jiff::Timestamp;
 use smol::block_on;
 use sqlx::{
-    Connection, SqliteConnection,
+    AssertSqlSafe, Connection, SqliteConnection,
     migrate::{MigrateError, Migrator},
     query, query_as, query_scalar,
     sqlite::SqliteConnectOptions,
@@ -18,6 +19,10 @@ use super::{ItemRecord, Status, Store, Tag};
 
 /// Within the user's data folder.
 const DATABASE_PATH: &str = "indexer/indexer.sqlite3";
+
+/// How long to wait while another program is writing to the database. Saving
+/// blocks the window, so this is much shorter than the default of 5 seconds.
+const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The files in `migrations/`. Databases remember which ones they have had, and
 /// are refused if one of those has changed since.
@@ -258,11 +263,12 @@ async fn connect(path: &Path) -> io::Result<SqliteConnection> {
 
 /// Gets a database ready for use by the app.
 async fn prepare(connection: &mut SqliteConnection) -> io::Result<()> {
+    // Migrations still wait for the default time, as another instance may be
+    // running them.
     migrate(connection, Direction::Up).await?;
-    // How long to wait while another program is writing to the database, in
-    // milliseconds. Saving blocks the window, so this is much shorter than the
-    // default of 5 seconds.
-    query("PRAGMA busy_timeout = 500")
+    let milliseconds = BUSY_TIMEOUT.as_millis();
+    let set_timeout = format!("PRAGMA busy_timeout = {milliseconds}");
+    query(AssertSqlSafe(set_timeout))
         .execute(connection)
         .await
         .map_err(io_error)?;
@@ -401,7 +407,7 @@ mod tests {
     use std::{sync::Barrier, thread};
 
     use gpui::rgb;
-    use sqlx::{AssertSqlSafe, Executor};
+    use sqlx::Executor;
 
     use super::*;
     use crate::theme;
@@ -654,7 +660,7 @@ mod tests {
         let mut version = latest;
         while version > 0 {
             let previous = block_on(migrate(&mut undone, Direction::Down)).unwrap();
-            assert!(previous < version);
+            assert_eq!(previous, version - 1);
             version = previous;
 
             let mut expected = empty_database();

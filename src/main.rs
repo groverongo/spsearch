@@ -5,6 +5,8 @@ mod store;
 mod text_input;
 mod theme;
 
+#[cfg(not(feature = "mock"))]
+use std::ffi::OsString;
 use std::{io, process::ExitCode};
 
 use gpui::{
@@ -69,21 +71,17 @@ fn open_store() -> io::Result<impl Store> {
 }
 
 /// Handles `indexer migrate up` and `indexer migrate down`, which don't open a
-/// window. Returns nothing for any other arguments.
+/// window. Returns nothing for any other command.
 #[cfg(not(feature = "mock"))]
 fn run_migrate_command() -> Option<ExitCode> {
     let mut arguments = std::env::args_os().skip(1);
     if arguments.next()? != "migrate" {
         return None;
     }
-    let direction = arguments.next();
-    let direction = match direction.as_ref().and_then(|direction| direction.to_str()) {
-        Some("up") => store::Direction::Up,
-        Some("down") => store::Direction::Down,
-        _ => {
-            eprintln!("Usage: indexer migrate <up|down>");
-            return Some(ExitCode::FAILURE);
-        }
+    let arguments: Vec<OsString> = arguments.collect();
+    let Some(direction) = migrate_direction(&arguments) else {
+        eprintln!("Usage: indexer migrate <up|down>");
+        return Some(ExitCode::FAILURE);
     };
     Some(match store::migrate_default(direction) {
         Ok(version) => {
@@ -95,6 +93,17 @@ fn run_migrate_command() -> Option<ExitCode> {
             ExitCode::FAILURE
         }
     })
+}
+
+/// Reads what follows `migrate`. Undoing a migration can delete data, so
+/// anything unexpected is refused rather than ignored.
+#[cfg(not(feature = "mock"))]
+fn migrate_direction(arguments: &[OsString]) -> Option<store::Direction> {
+    match arguments {
+        [direction] if direction == "up" => Some(store::Direction::Up),
+        [direction] if direction == "down" => Some(store::Direction::Down),
+        _ => None,
+    }
 }
 
 struct Shell {
@@ -218,4 +227,22 @@ fn main() -> ExitCode {
             cx.activate(true);
         });
     ExitCode::SUCCESS
+}
+
+#[cfg(all(test, not(feature = "mock")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_takes_exactly_one_direction() {
+        let direction = |arguments: &[&str]| {
+            let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+            migrate_direction(&arguments)
+        };
+        assert!(direction(&["up"]) == Some(store::Direction::Up));
+        assert!(direction(&["down"]) == Some(store::Direction::Down));
+        for refused in [&[][..], &["sideways"], &["down", "1"], &["down", "--help"]] {
+            assert!(direction(refused).is_none(), "{refused:?}");
+        }
+    }
 }
