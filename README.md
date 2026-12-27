@@ -4,7 +4,7 @@ A desktop app for keeping track of directories and organizing them with tags. It
 
 The app is at an early stage. It has three pages:
 
-- **Manage** lists your directories. You can add directories and tags, and filter the list by status, tag and creation date.
+- **Manage** lists your directories. You can add directories and tags, disable directories and enable them again, and filter the list by status, tag and creation date.
 - **Ask** and **History** are placeholders for now.
 
 ## Getting started

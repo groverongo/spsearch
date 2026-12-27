@@ -11,7 +11,7 @@ use super::{
     tag::{TagOption, tag_badge},
 };
 use crate::{
-    controls::{Icon, Label, TAB_INDEX, action_button, primary_button},
+    controls::{Icon, Label, TAB_INDEX, action_button, error_message, primary_button},
     store::{ItemRecord, Status, Tag},
     text_input::{Confirm, TextInput},
     theme,
@@ -283,13 +283,6 @@ impl ItemForm {
 
 fn trimmed(input: &Entity<TextInput>, cx: &App) -> SharedString {
     input.read(cx).text().trim().to_owned().into()
-}
-
-fn error_message(error: SharedString) -> impl IntoElement {
-    div()
-        .text_sm()
-        .text_color(rgb(theme::STATUS_DISABLED))
-        .child(error)
 }
 
 fn field(label: impl Into<SharedString>, control: impl IntoElement) -> impl IntoElement {

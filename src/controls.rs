@@ -3,9 +3,10 @@
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, AnyElement, App, Div, ElementId, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, Point, RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Toggled, Window, anchored, deferred, div, prelude::FluentBuilder, px, rgb, svg,
+    Anchor, AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, InteractiveElement,
+    IntoElement, ParentElement, Point, RenderOnce, Role, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Toggled, Window, anchored, deferred, div,
+    prelude::FluentBuilder, px, rgb, svg,
 };
 
 use crate::theme;
@@ -19,6 +20,8 @@ const WINDOW_MARGIN: f32 = 8.0;
 /// Popovers draw above the page, and above the backdrop that closes them.
 const BACKDROP_PRIORITY: usize = 1;
 const POPOVER_PRIORITY: usize = 2;
+
+pub type ClickListener = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// An SVG drawn in a single color.
 #[derive(Clone, Copy, IntoElement)]
@@ -145,6 +148,11 @@ fn button(id: impl Into<ElementId>, label: SharedString, hovered: u32) -> Statef
         .cursor_pointer()
         .hover(move |style| style.bg(rgb(hovered)))
         .focus_visible(|style| style.bg(rgb(theme::HOVERED)))
+}
+
+/// Tells the user what went wrong.
+pub fn error_message(error: SharedString) -> impl IntoElement {
+    div().text_sm().text_color(rgb(theme::ERROR)).child(error)
 }
 
 /// A floating panel below its parent, which must be `relative()`.

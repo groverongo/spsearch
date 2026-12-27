@@ -4,7 +4,7 @@ use gpui::{
 };
 
 use crate::{
-    controls::{Icon, TAB_INDEX},
+    controls::{ClickListener, Icon, TAB_INDEX},
     store::Tag,
     theme,
 };
@@ -27,8 +27,6 @@ pub fn tag_badge(name: SharedString, color: Rgba) -> impl IntoElement {
         .text_color(color)
         .child(name)
 }
-
-type ClickListener = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// An entry in the list of tags to filter by.
 #[derive(IntoElement)]

@@ -7,13 +7,13 @@ mod tag;
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, StatefulInteractiveElement, Styled, Window, div,
+    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px, rgb,
 };
 use jiff::tz::TimeZone;
 
 use crate::{
-    controls::{Icon, Label, action_button, popover, toggle_button},
+    controls::{Icon, Label, action_button, error_message, popover, toggle_button},
     store::Status,
     theme,
 };
@@ -41,6 +41,8 @@ pub struct Manage {
     popover_focus: FocusHandle,
     /// Open while an item is being added.
     form: Option<Entity<ItemForm>>,
+    /// Why the last attempt to disable or enable an item failed.
+    error: Option<SharedString>,
 }
 
 enum FilterPopover {
@@ -59,6 +61,7 @@ impl Manage {
             open_popover: None,
             popover_focus: cx.focus_handle(),
             form: None,
+            error: None,
         }
     }
 
@@ -66,6 +69,15 @@ impl Manage {
     /// new items once they come from elsewhere.
     fn update_filter(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut ItemFilter)) {
         update(&mut self.filter);
+        cx.notify();
+    }
+
+    fn toggle_disabled(&mut self, path: &str, cx: &mut Context<Self>) {
+        let toggled = self.catalog.update(cx, |catalog, cx| {
+            cx.notify();
+            catalog.toggle_disabled(path)
+        });
+        self.error = toggled.err();
         cx.notify();
     }
 
@@ -242,7 +254,11 @@ impl Render for Manage {
             .items()
             .iter()
             .filter(|item| self.filter.matches(item))
-            .map(|item| Item::new(item.clone(), catalog))
+            .map(|item| {
+                let path = item.path.clone();
+                let toggle = cx.listener(move |this, _, _, cx| this.toggle_disabled(&path, cx));
+                Item::new(item.clone(), catalog, toggle)
+            })
             .collect();
         let is_empty = rows.is_empty();
 
@@ -274,6 +290,18 @@ impl Render for Manage {
                             .child(self.render_add_button(cx)),
                     ),
             )
+            .children(self.error.clone().map(|error| {
+                div()
+                    .id("item-error")
+                    .role(Role::Alert)
+                    .aria_label(error.clone())
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(error_message(error))
+            }))
             .child(
                 div()
                     .flex()

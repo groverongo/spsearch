@@ -12,6 +12,7 @@ pub const POPOVER_BACKGROUND: u32 = 0x181825;
 pub const STATUS_ENABLED: u32 = 0xa6e3a1;
 pub const STATUS_IDLE: u32 = 0xf9e2af;
 pub const STATUS_DISABLED: u32 = 0xf38ba8;
+pub const ERROR: u32 = 0xf38ba8;
 /// Active filters and the ends of a date range.
 pub const ACCENT: u32 = 0x89b4fa;
 pub const ACCENT_TEXT: u32 = 0x1e1e2e;

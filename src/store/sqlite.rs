@@ -83,6 +83,10 @@ impl Store for SqliteStore {
     fn add_tag(&mut self, tag: &Tag) -> io::Result<()> {
         block_on(insert_tag(&mut self.connection, tag)).map_err(io_error)
     }
+
+    fn set_status(&mut self, path: &str, status: Status) -> io::Result<()> {
+        block_on(update_status(&mut self.connection, path, status)).map_err(io_error)
+    }
 }
 
 async fn load_items(connection: &mut SqliteConnection) -> sqlx::Result<Vec<ItemRecord>> {
@@ -168,6 +172,22 @@ async fn insert_tag(connection: &mut SqliteConnection, tag: &Tag) -> sqlx::Resul
         .bind(color_code(tag.color))
         .execute(connection)
         .await?;
+    Ok(())
+}
+
+async fn update_status(
+    connection: &mut SqliteConnection,
+    path: &str,
+    status: Status,
+) -> sqlx::Result<()> {
+    let result = query("UPDATE directories SET status = ? WHERE path = ?")
+        .bind(status)
+        .bind(path)
+        .execute(connection)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
     Ok(())
 }
 
@@ -413,6 +433,22 @@ mod tests {
 
         let (items, tags) = store.load().unwrap();
         assert_eq!((items.len(), tags.len()), (1, 1));
+    }
+
+    #[test]
+    fn only_the_status_of_the_given_item_changes() {
+        let mut store = SqliteStore::in_memory();
+        store.add_tag(&tag("a", 0)).unwrap();
+        store.add_item(&item("/a", &["a"], Status::Idle)).unwrap();
+        store.add_item(&item("/b", &["a"], Status::Idle)).unwrap();
+        store.set_status("/a", Status::Disabled).unwrap();
+        assert!(store.set_status("/c", Status::Disabled).is_err());
+
+        let expected = [
+            item("/b", &["a"], Status::Idle),
+            item("/a", &["a"], Status::Disabled),
+        ];
+        assert_eq!(store.load().unwrap().0, expected);
     }
 
     #[test]

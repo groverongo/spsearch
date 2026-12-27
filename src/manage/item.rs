@@ -1,14 +1,14 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba, Role,
+    App, ClickEvent, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba, Role,
     StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 use jiff::tz::TimeZone;
 
 use super::{DATE_TIME_FORMAT, catalog::Catalog, tag::tag_badge};
 use crate::{
-    controls::Icon,
+    controls::{ClickListener, Icon, Label, action_button},
     store::{ItemRecord, Status},
     theme,
 };
@@ -26,6 +26,23 @@ impl Status {
             Status::Enabled => "Enabled",
             Status::Idle => "Idle",
             Status::Disabled => "Disabled",
+        }
+    }
+
+    /// The status after pressing the button on a directory's row.
+    pub fn toggled(self) -> Self {
+        match self {
+            Status::Enabled | Status::Idle => Status::Disabled,
+            // Like new items, it starts out idle.
+            Status::Disabled => Status::Idle,
+        }
+    }
+
+    /// What the button that leads to [`Self::toggled`] says.
+    fn toggle_label(self) -> &'static str {
+        match self {
+            Status::Enabled | Status::Idle => "Disable",
+            Status::Disabled => "Re-enable",
         }
     }
 
@@ -61,14 +78,21 @@ impl Status {
 pub struct Item {
     record: Rc<ItemRecord>,
     tag_colors: Vec<Rgba>,
+    on_toggle: ClickListener,
 }
 
 impl Item {
-    pub fn new(record: Rc<ItemRecord>, catalog: &Catalog) -> Self {
+    /// `on_toggle` is called to disable the item, or to enable it again.
+    pub fn new(
+        record: Rc<ItemRecord>,
+        catalog: &Catalog,
+        on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
         let tag_colors = record.tags.iter().map(|tag| catalog.tag_color(tag));
         Self {
             tag_colors: tag_colors.collect(),
             record,
+            on_toggle: Box::new(on_toggle),
         }
     }
 }
@@ -87,6 +111,14 @@ impl RenderOnce for Item {
             .zip(self.tag_colors)
             .take(MAX_TAGS)
             .map(|(tag, color)| tag_badge(tag.clone(), color));
+        let toggle_label = record.status.toggle_label();
+        let toggle_button = action_button(
+            "toggle-disabled",
+            Label::with_icon(record.status.toggled().icon(), toggle_label),
+        )
+        .aria_label(format!("{toggle_label} {}", record.title))
+        .text_sm()
+        .on_click(self.on_toggle);
 
         div()
             .id(record.path.clone())
@@ -132,5 +164,6 @@ impl RenderOnce for Item {
                     .text_color(rgb(theme::MUTED_TEXT))
                     .child(created_at),
             )
+            .child(toggle_button)
     }
 }
