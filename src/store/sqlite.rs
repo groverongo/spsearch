@@ -84,6 +84,10 @@ impl Store for SqliteStore {
         block_on(insert_tag(&mut self.connection, tag)).map_err(io_error)
     }
 
+    fn edit_item(&mut self, path: &str, title: &str, tags: &[SharedString]) -> io::Result<()> {
+        block_on(update_item(&mut self.connection, path, title, tags)).map_err(io_error)
+    }
+
     fn set_status(&mut self, path: &str, status: Status) -> io::Result<()> {
         block_on(update_status(&mut self.connection, path, status)).map_err(io_error)
     }
@@ -137,32 +141,69 @@ async fn load_tags(connection: &mut SqliteConnection) -> sqlx::Result<Vec<Tag>> 
 }
 
 async fn insert_item(connection: &mut SqliteConnection, item: &ItemRecord) -> sqlx::Result<()> {
-    let created_at = i64::try_from(item.created_at.as_nanosecond())
-        .map_err(|error| sqlx::Error::Encode(error.into()))?;
+    let created_at = nanoseconds(item.created_at)?;
 
     // Rolled back when dropped without a commit.
     let mut transaction = connection.begin().await?;
-    let id = query("INSERT INTO directories (title, path, status, created_at) VALUES (?, ?, ?, ?)")
-        .bind(item.title.as_str())
-        .bind(item.path.as_str())
-        .bind(item.status)
-        .bind(created_at)
+    let id = query(
+        "INSERT INTO directories (title, path, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(item.title.as_str())
+    .bind(item.path.as_str())
+    .bind(item.status)
+    .bind(created_at)
+    .bind(created_at)
+    .execute(&mut *transaction)
+    .await?
+    .last_insert_rowid();
+    link_tags(&mut transaction, id, &item.tags).await?;
+    transaction.commit().await
+}
+
+async fn update_item(
+    connection: &mut SqliteConnection,
+    path: &str,
+    title: &str,
+    tags: &[SharedString],
+) -> sqlx::Result<()> {
+    // Rolled back when dropped without a commit.
+    let mut transaction = connection.begin().await?;
+    let id: i64 = query_scalar(
+        "UPDATE directories SET title = ?, updated_at = ? WHERE path = ? RETURNING id",
+    )
+    .bind(title)
+    .bind(nanoseconds(Timestamp::now())?)
+    .bind(path)
+    .fetch_one(&mut *transaction)
+    .await?;
+    query("DELETE FROM directory_tags WHERE directory_id = ?")
+        .bind(id)
         .execute(&mut *transaction)
-        .await?
-        .last_insert_rowid();
-    for (position, tag) in item.tags.iter().enumerate() {
+        .await?;
+    link_tags(&mut transaction, id, tags).await?;
+    transaction.commit().await
+}
+
+/// Gives `tags` to a directory that has none.
+async fn link_tags(
+    connection: &mut SqliteConnection,
+    directory_id: i64,
+    tags: &[SharedString],
+) -> sqlx::Result<()> {
+    for (position, tag) in tags.iter().enumerate() {
         // Without such a tag, its id is null and the insertion fails.
         query(
             "INSERT INTO directory_tags (directory_id, tag_id, position)
              VALUES (?, (SELECT id FROM tags WHERE name = ?), ?)",
         )
-        .bind(id)
+        .bind(directory_id)
         .bind(tag.as_str())
         .bind(position as i64)
-        .execute(&mut *transaction)
+        .execute(&mut *connection)
         .await?;
     }
-    transaction.commit().await
+    Ok(())
 }
 
 async fn insert_tag(connection: &mut SqliteConnection, tag: &Tag) -> sqlx::Result<()> {
@@ -180,8 +221,9 @@ async fn update_status(
     path: &str,
     status: Status,
 ) -> sqlx::Result<()> {
-    let result = query("UPDATE directories SET status = ? WHERE path = ?")
+    let result = query("UPDATE directories SET status = ?, updated_at = ? WHERE path = ?")
         .bind(status)
+        .bind(nanoseconds(Timestamp::now())?)
         .bind(path)
         .execute(connection)
         .await?;
@@ -189,6 +231,11 @@ async fn update_status(
         return Err(sqlx::Error::RowNotFound);
     }
     Ok(())
+}
+
+/// The unit in which the database keeps times.
+fn nanoseconds(timestamp: Timestamp) -> sqlx::Result<i64> {
+    i64::try_from(timestamp.as_nanosecond()).map_err(|error| sqlx::Error::Encode(error.into()))
 }
 
 fn default_path() -> io::Result<PathBuf> {
@@ -449,6 +496,78 @@ mod tests {
             item("/a", &["a"], Status::Disabled),
         ];
         assert_eq!(store.load().unwrap().0, expected);
+    }
+
+    #[test]
+    fn edits_replace_the_title_and_tags_of_one_item() {
+        let mut store = SqliteStore::in_memory();
+        for name in ["a", "b", "c"] {
+            store.add_tag(&tag(name, 0)).unwrap();
+        }
+        let other = item("/b", &["a", "b"], Status::Idle);
+        store
+            .add_item(&item("/a", &["a", "b"], Status::Disabled))
+            .unwrap();
+        store.add_item(&other).unwrap();
+        store
+            .edit_item("/a", "New", &["c".into(), "a".into()])
+            .unwrap();
+
+        let edited = ItemRecord {
+            title: "New".into(),
+            ..item("/a", &["c", "a"], Status::Disabled)
+        };
+        let expected = [other, edited];
+        assert_eq!(store.load().unwrap().0, expected);
+
+        // Failed edits leave the item as it was.
+        assert!(store.edit_item("/a", "X", &["unknown".into()]).is_err());
+        assert!(store.edit_item("/unknown", "X", &[]).is_err());
+        assert_eq!(store.load().unwrap().0, expected);
+    }
+
+    #[test]
+    fn changes_to_an_item_update_its_time() {
+        let created = item("/a", &[], Status::Idle).created_at;
+        let mut store = SqliteStore::in_memory();
+        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
+        store.add_item(&item("/b", &[], Status::Idle)).unwrap();
+        let mut updated_at = |change: fn(&mut SqliteStore) -> io::Result<()>| -> [i64; 2] {
+            change(&mut store).unwrap();
+            let sql = "SELECT updated_at FROM directories ORDER BY path";
+            let times = query_scalar(sql).fetch_all(&mut store.connection);
+            block_on(times).unwrap().try_into().unwrap()
+        };
+
+        let created = nanoseconds(created).unwrap();
+        assert_eq!(updated_at(|_| Ok(())), [created; 2]);
+        let [edited, other] = updated_at(|store| store.edit_item("/a", "New", &[]));
+        assert!(edited > created && other == created);
+        let [disabled, other] = updated_at(|store| store.set_status("/a", Status::Disabled));
+        assert!(disabled > edited && other == created);
+    }
+
+    #[test]
+    fn updated_at_starts_as_created_at_in_older_databases() {
+        const VERSION_BEFORE: i64 = 2;
+        let mut connection = empty_database();
+        block_on(MIGRATOR.run_to(VERSION_BEFORE, &mut connection)).unwrap();
+        execute(
+            &mut connection,
+            "INSERT INTO directories VALUES (4, 'A', '/a', 'idle', 10), (9, 'B', '/b', 'disabled', 20);
+             INSERT INTO tags VALUES (3, 'c', '', 0);
+             INSERT INTO directory_tags VALUES (9, 3, 0);",
+        )
+        .unwrap();
+        block_on(prepare(&mut connection)).unwrap();
+
+        let sql = "SELECT id, created_at, updated_at FROM directories ORDER BY id";
+        let times: Vec<(i64, i64, i64)> =
+            block_on(query_as(sql).fetch_all(&mut connection)).unwrap();
+        assert_eq!(times, [(4, 10, 10), (9, 20, 20)]);
+        let items = block_on(load_items(&mut connection)).unwrap();
+        assert_eq!(items[0].tags, ["c"]);
+        assert!(items[1].tags.is_empty());
     }
 
     #[test]

@@ -5,6 +5,8 @@ mod item;
 mod item_form;
 mod tag;
 
+use std::rc::Rc;
+
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
     ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
@@ -14,7 +16,7 @@ use jiff::tz::TimeZone;
 
 use crate::{
     controls::{Icon, Label, action_button, error_message, popover, toggle_button},
-    store::Status,
+    store::{ItemRecord, Status},
     theme,
 };
 pub use catalog::Catalog;
@@ -39,7 +41,7 @@ pub struct Manage {
     filter: ItemFilter,
     open_popover: Option<FilterPopover>,
     popover_focus: FocusHandle,
-    /// Open while an item is being added.
+    /// Open while an item is being added or edited.
     form: Option<Entity<ItemForm>>,
     /// Why the last attempt to disable or enable an item failed.
     error: Option<SharedString>,
@@ -97,18 +99,34 @@ impl Manage {
         self.open(FilterPopover::Created(picker), window, cx);
     }
 
-    fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let form = self.form.get_or_insert_with(|| {
-            let form = cx.new(|cx| ItemForm::new(self.catalog.clone(), cx));
-            cx.subscribe(&form, |this, _, _: &FormClosed, cx| {
-                this.form = None;
-                cx.notify();
-            })
-            .detach();
-            form
-        });
-        form.clone()
-            .update(cx, |form, cx| form.focus_first_field(window, cx));
+    /// Opens the form to edit `item`, or to add one if there is none. A form
+    /// that is already open for the same purpose keeps what was entered; any
+    /// other is replaced.
+    fn open_form(
+        &mut self,
+        item: Option<&ItemRecord>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editing = item.map(|item| &item.path);
+        let open_form = self.form.take();
+        let form = open_form
+            .filter(|form| form.read(cx).editing() == editing)
+            .unwrap_or_else(|| {
+                let catalog = self.catalog.clone();
+                let form = cx.new(|cx| match item {
+                    Some(item) => ItemForm::edit(catalog, item, window, cx),
+                    None => ItemForm::new(catalog, cx),
+                });
+                cx.subscribe(&form, |this, _, _: &FormClosed, cx| {
+                    this.form = None;
+                    cx.notify();
+                })
+                .detach();
+                form
+            });
+        form.update(cx, |form, cx| form.focus_first_field(window, cx));
+        self.form = Some(form);
         cx.notify();
     }
 
@@ -160,7 +178,7 @@ impl Manage {
     fn render_add_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let icon = Icon::new(ADD_ICON, theme::TEXT);
         action_button("add-item", Label::with_icon(icon, "Add item"))
-            .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx)))
     }
 
     fn render_clear_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -255,9 +273,12 @@ impl Render for Manage {
             .iter()
             .filter(|item| self.filter.matches(item))
             .map(|item| {
+                let edited = Rc::clone(item);
+                let edit = cx
+                    .listener(move |this, _, window, cx| this.open_form(Some(&edited), window, cx));
                 let path = item.path.clone();
                 let toggle = cx.listener(move |this, _, _, cx| this.toggle_disabled(&path, cx));
-                Item::new(item.clone(), catalog, toggle)
+                Item::new(item.clone(), catalog, edit, toggle)
             })
             .collect();
         let is_empty = rows.is_empty();

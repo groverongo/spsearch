@@ -23,14 +23,17 @@ const SWATCH_SIZE: f32 = 20.0;
 
 const ADD_ICON: &[u8] = include_bytes!("../../assets/icons/plus.svg");
 
-/// Emitted when the item was added or the form was cancelled.
+/// Emitted when the item was saved or the form was cancelled.
 pub struct FormClosed;
 
-/// The sidebar for adding an item.
+/// The sidebar for adding an item, or for editing one.
 pub struct ItemForm {
     catalog: Entity<Catalog>,
     focus_handle: FocusHandle,
+    /// Path of the item being edited, or nothing when adding one.
+    editing: Option<SharedString>,
     title: Entity<TextInput>,
+    /// Only used when adding an item, as paths can't be changed.
     path: Entity<TextInput>,
     tags: Vec<SharedString>,
     /// Open while a tag is being created.
@@ -53,6 +56,7 @@ impl ItemForm {
         Self {
             catalog,
             focus_handle: cx.focus_handle(),
+            editing: None,
             title: cx.new(|cx| TextInput::new("Title", "Quarterly reports", cx)),
             path: cx.new(|cx| TextInput::new("Directory path", "/path/to/directory", cx)),
             tags: Vec::new(),
@@ -61,24 +65,52 @@ impl ItemForm {
         }
     }
 
+    /// Starts with the title and tags of `item`, to change them.
+    pub fn edit(
+        catalog: Entity<Catalog>,
+        item: &ItemRecord,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let form = Self::new(catalog, cx);
+        form.title.update(cx, |input, cx| {
+            input.set_text(item.title.clone(), window, cx)
+        });
+        Self {
+            editing: Some(item.path.clone()),
+            tags: item.tags.clone(),
+            ..form
+        }
+    }
+
+    /// Path of the item being edited, or nothing when adding one.
+    pub fn editing(&self) -> Option<&SharedString> {
+        self.editing.as_ref()
+    }
+
     pub fn focus_first_field(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.title.focus_handle(cx), cx);
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        let item = ItemRecord {
-            title: trimmed(&self.title, cx),
-            path: trimmed(&self.path, cx),
-            tags: self.tags.clone(),
-            created_at: Timestamp::now(),
-            // Every item starts out idle.
-            status: Status::Idle,
-        };
-        let added = self.catalog.update(cx, |catalog, cx| {
+        let title = trimmed(&self.title, cx);
+        let path = trimmed(&self.path, cx);
+        let tags = self.tags.clone();
+        let saved = self.catalog.update(cx, |catalog, cx| {
             cx.notify();
-            catalog.add_item(item)
+            match &self.editing {
+                Some(path) => catalog.edit_item(path, title, tags),
+                None => catalog.add_item(ItemRecord {
+                    title,
+                    path,
+                    tags,
+                    created_at: Timestamp::now(),
+                    // Every item starts out idle.
+                    status: Status::Idle,
+                }),
+            }
         });
-        match added {
+        match saved {
             Ok(()) => cx.emit(FormClosed),
             Err(error) => self.error = Some(error),
         }
@@ -173,6 +205,20 @@ impl ItemForm {
                 cx.notify();
             }
         }
+    }
+
+    fn render_path(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        if let Some(path) = &self.editing {
+            return div().child(path.clone());
+        }
+        div()
+            .flex()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child(self.path.clone()))
+            .child(
+                action_button("browse", "Browse")
+                    .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
+            )
     }
 
     fn render_tags(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -296,20 +342,16 @@ fn field(label: impl Into<SharedString>, control: impl IntoElement) -> impl Into
 
 impl Render for ItemForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let path = div()
-            .flex()
-            .gap_2()
-            .child(div().flex_1().min_w_0().child(self.path.clone()))
-            .child(
-                action_button("browse", "Browse")
-                    .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
-            );
+        let (heading, submit_label) = match self.editing {
+            Some(_) => ("Edit item", "Save"),
+            None => ("Add item", "Add item"),
+        };
         let tags_label = format!("Tags ({} of {MAX_TAGS})", self.tags.len());
 
         div()
             .id("item-form")
             .role(Role::Form)
-            .aria_label("Add item")
+            .aria_label(heading)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &Confirm, _, cx| this.submit(cx)))
             .flex()
@@ -331,9 +373,9 @@ impl Render for ItemForm {
                     .gap_4()
                     .p_4()
                     .overflow_y_scroll()
-                    .child(div().text_lg().child("Add item"))
+                    .child(div().text_lg().child(heading))
                     .child(field("Title", self.title.clone()))
-                    .child(field("Directory path", path))
+                    .child(field("Directory path", self.render_path(cx)))
                     .child(field(tags_label, self.render_tags(cx))),
             )
             .child(
@@ -357,7 +399,7 @@ impl Render for ItemForm {
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(FormClosed))),
                             )
                             .child(
-                                primary_button("submit-item", "Add item")
+                                primary_button("submit-item", submit_label)
                                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                             ),
                     ),

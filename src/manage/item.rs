@@ -19,6 +19,7 @@ const ENABLED_ICON: &[u8] = include_bytes!("../../assets/icons/circle-check.svg"
 const DISABLED_ICON: &[u8] = include_bytes!("../../assets/icons/circle-x.svg");
 const ENABLED_ROW_ICON: &[u8] = include_bytes!("../../assets/icons/folder-check.svg");
 const DISABLED_ROW_ICON: &[u8] = include_bytes!("../../assets/icons/folder-x.svg");
+const EDIT_ICON: &[u8] = include_bytes!("../../assets/icons/pencil.svg");
 
 impl Status {
     pub fn label(self) -> &'static str {
@@ -78,20 +79,24 @@ impl Status {
 pub struct Item {
     record: Rc<ItemRecord>,
     tag_colors: Vec<Rgba>,
+    on_edit: ClickListener,
     on_toggle: ClickListener,
 }
 
 impl Item {
-    /// `on_toggle` is called to disable the item, or to enable it again.
+    /// `on_edit` is called to edit the item, and `on_toggle` to disable it or
+    /// to enable it again.
     pub fn new(
         record: Rc<ItemRecord>,
         catalog: &Catalog,
+        on_edit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         let tag_colors = record.tags.iter().map(|tag| catalog.tag_color(tag));
         Self {
             tag_colors: tag_colors.collect(),
             record,
+            on_edit: Box::new(on_edit),
             on_toggle: Box::new(on_toggle),
         }
     }
@@ -111,6 +116,13 @@ impl RenderOnce for Item {
             .zip(self.tag_colors)
             .take(MAX_TAGS)
             .map(|(tag, color)| tag_badge(tag.clone(), color));
+        let edit_button = action_button(
+            "edit",
+            Label::with_icon(Icon::new(EDIT_ICON, theme::TEXT), "Edit"),
+        )
+        .aria_label(format!("Edit {}", record.title))
+        .text_sm()
+        .on_click(self.on_edit);
         let toggle_label = record.status.toggle_label();
         let toggle_button = action_button(
             "toggle-disabled",
@@ -144,9 +156,12 @@ impl RenderOnce for Item {
                     .child(
                         div()
                             .flex()
+                            // Tags go below the title rather than squeeze it.
+                            .flex_wrap()
                             .items_center()
-                            .gap_2()
-                            .child(div().min_w_0().truncate().child(record.title.clone()))
+                            .gap_x_2()
+                            .gap_y_1()
+                            .child(div().max_w_full().truncate().child(record.title.clone()))
                             .children(tags),
                     )
                     .child(
@@ -164,6 +179,14 @@ impl RenderOnce for Item {
                     .text_color(rgb(theme::MUTED_TEXT))
                     .child(created_at),
             )
-            .child(toggle_button)
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .child(edit_button)
+                    .child(toggle_button),
+            )
     }
 }

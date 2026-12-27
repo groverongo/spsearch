@@ -4,7 +4,7 @@ A desktop app for keeping track of directories and organizing them with tags. It
 
 The app is at an early stage. It has three pages:
 
-- **Manage** lists your directories. You can add directories and tags, disable directories and enable them again, and filter the list by status, tag and creation date.
+- **Manage** lists your directories. You can add directories and tags, edit a directory's title and tags, disable directories and enable them again, and filter the list by status, tag and creation date.
 - **Ask** and **History** are placeholders for now.
 
 ## Getting started
@@ -41,7 +41,7 @@ erDiagram
 
 ### Changing the database schema
 
-The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0003_add_notes.up.sql`, which makes the change, and `migrations/0003_add_notes.down.sql`, which undoes it.
+The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0004_add_notes.up.sql`, which makes the change, and `migrations/0004_add_notes.down.sql`, which undoes it.
 
 The app uses [sqlx](https://github.com/launchbadge/sqlx) for this. Never edit a migration that's already committed, not even its comments, because the app refuses to open databases that ran the previous version of it.
 

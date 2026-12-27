@@ -27,6 +27,8 @@ pub trait Store {
     fn add_item(&mut self, item: &ItemRecord) -> io::Result<()>;
     /// Keeps `tag` after the others.
     fn add_tag(&mut self, tag: &Tag) -> io::Result<()>;
+    /// Replaces the title and tags of the item at `path`, which must exist.
+    fn edit_item(&mut self, path: &str, title: &str, tags: &[SharedString]) -> io::Result<()>;
     /// Changes the status of the item at `path`, which must exist.
     fn set_status(&mut self, path: &str, status: Status) -> io::Result<()>;
 }

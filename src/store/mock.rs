@@ -1,5 +1,7 @@
 use std::io;
 
+use gpui::SharedString;
+
 use super::{ItemRecord, Status, Store, Tag};
 
 const ITEMS: &[u8] = include_bytes!("../../mock/items.json");
@@ -19,6 +21,11 @@ impl MockStore {
             tags: serde_json::from_slice(TAGS).expect("mock tags should be valid"),
         }
     }
+
+    fn item_mut(&mut self, path: &str) -> io::Result<&mut ItemRecord> {
+        let item = self.items.iter_mut().find(|item| item.path == path);
+        Ok(item.ok_or(io::ErrorKind::NotFound)?)
+    }
 }
 
 impl Store for MockStore {
@@ -36,9 +43,15 @@ impl Store for MockStore {
         Ok(())
     }
 
+    fn edit_item(&mut self, path: &str, title: &str, tags: &[SharedString]) -> io::Result<()> {
+        let item = self.item_mut(path)?;
+        item.title = title.to_owned().into();
+        item.tags = tags.to_vec();
+        Ok(())
+    }
+
     fn set_status(&mut self, path: &str, status: Status) -> io::Result<()> {
-        let item = self.items.iter_mut().find(|item| item.path == path);
-        item.ok_or(io::ErrorKind::NotFound)?.status = status;
+        self.item_mut(path)?.status = status;
         Ok(())
     }
 }
@@ -71,8 +84,13 @@ mod tests {
         store.add_tag(&tag).unwrap();
         store.set_status("/new", Status::Disabled).unwrap();
         assert!(store.set_status("/unknown", Status::Idle).is_err());
+        let new_tags = ["new".into()];
+        store.edit_item("/new", "New", &new_tags).unwrap();
+        assert!(store.edit_item("/unknown", "New", &new_tags).is_err());
 
         items.insert(0, item);
+        items[0].title = "New".into();
+        items[0].tags = new_tags.to_vec();
         items[0].status = Status::Disabled;
         tags.push(tag);
         assert_eq!(store.load().unwrap(), (items, tags));
