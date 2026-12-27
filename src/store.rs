@@ -16,6 +16,8 @@ use serde::Deserialize;
 pub use mock::MockStore;
 #[cfg(any(test, not(feature = "mock")))]
 pub use sqlite::SqliteStore;
+#[cfg(not(feature = "mock"))]
+pub use sqlite::{Direction, migrate_default};
 
 /// Keeps items and tags.
 pub trait Store {

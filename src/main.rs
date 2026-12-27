@@ -5,7 +5,7 @@ mod store;
 mod text_input;
 mod theme;
 
-use std::io;
+use std::{io, process::ExitCode};
 
 use gpui::{
     App, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, KeyBinding,
@@ -66,6 +66,35 @@ fn open_store() -> io::Result<impl Store> {
 #[cfg(not(feature = "mock"))]
 fn open_store() -> io::Result<impl Store> {
     store::SqliteStore::open_default()
+}
+
+/// Handles `indexer migrate up` and `indexer migrate down`, which don't open a
+/// window. Returns nothing for any other arguments.
+#[cfg(not(feature = "mock"))]
+fn run_migrate_command() -> Option<ExitCode> {
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next()? != "migrate" {
+        return None;
+    }
+    let direction = arguments.next();
+    let direction = match direction.as_ref().and_then(|direction| direction.to_str()) {
+        Some("up") => store::Direction::Up,
+        Some("down") => store::Direction::Down,
+        _ => {
+            eprintln!("Usage: indexer migrate <up|down>");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    Some(match store::migrate_default(direction) {
+        Ok(version) => {
+            println!("The database is now at version {version}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    })
 }
 
 struct Shell {
@@ -160,7 +189,12 @@ impl Render for StartupError {
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
+    #[cfg(not(feature = "mock"))]
+    if let Some(exit_code) = run_migrate_command() {
+        return exit_code;
+    }
+
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
@@ -183,4 +217,5 @@ fn main() {
             }
             cx.activate(true);
         });
+    ExitCode::SUCCESS
 }

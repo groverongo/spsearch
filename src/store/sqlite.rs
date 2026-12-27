@@ -1,4 +1,9 @@
-use std::{fmt::Display, fs, io, path::Path, time::Duration};
+use std::{
+    fmt::Display,
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use gpui::{Rgba, rgba};
 use jiff::Timestamp;
@@ -6,7 +11,9 @@ use rusqlite::{
     Connection, Row, ToSql, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
-use rusqlite_migration::{Error as MigrationError, M, MigrationDefinitionError, Migrations};
+use rusqlite_migration::{
+    Error as MigrationError, M, MigrationDefinitionError, Migrations, SchemaVersion,
+};
 
 use super::{ItemRecord, Status, Store, Tag};
 
@@ -20,9 +27,18 @@ const DATABASE_PATH: &str = "indexer/indexer.sqlite3";
 /// migrations need `foreign_key_check`.
 const MIGRATIONS: &[M] = &[
     M::up(include_str!(
-        "../../migrations/0001_create_directories_and_tags.sql"
+        "../../migrations/0001_create_directories_and_tags.up.sql"
+    ))
+    .down(include_str!(
+        "../../migrations/0001_create_directories_and_tags.down.sql"
     )),
-    M::up(include_str!("../../migrations/0002_check_tag_colors.sql")).foreign_key_check(),
+    M::up(include_str!(
+        "../../migrations/0002_check_tag_colors.up.sql"
+    ))
+    .down(include_str!(
+        "../../migrations/0002_check_tag_colors.down.sql"
+    ))
+    .foreign_key_check(),
 ];
 
 /// How long to wait while another program is writing to the database. Saving
@@ -34,29 +50,26 @@ pub struct SqliteStore {
     connection: Connection,
 }
 
+/// Which migrations to run.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Direction {
+    /// All that the database hasn't had yet.
+    Up,
+    /// Undoes the last one.
+    Down,
+}
+
 impl SqliteStore {
     /// Opens the user's own database.
     pub fn open_default() -> io::Result<Self> {
-        let directory = dirs::data_dir()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no user data folder"))?;
-        Self::open(&directory.join(DATABASE_PATH))
+        Self::open(&default_path()?)
     }
 
     /// Opens the database at `path`, which is created if it doesn't exist.
     fn open(path: &Path) -> io::Result<Self> {
-        let open = || {
-            if let Some(directory) = path.parent() {
-                fs::create_dir_all(directory)?;
-            }
-            Self::new(Connection::open(path).map_err(io::Error::other)?)
-        };
-        open().map_err(|error| {
-            let path = path.display();
-            io::Error::new(
-                error.kind(),
-                format!("Couldn't open the database at {path}: {error}"),
-            )
-        })
+        connect(path)
+            .and_then(Self::new)
+            .map_err(|error| describe("open", path.display(), error))
     }
 
     #[cfg(test)]
@@ -65,30 +78,16 @@ impl SqliteStore {
     }
 
     fn new(mut connection: Connection) -> io::Result<Self> {
-        // The bundled SQLite enforces foreign keys by default. Migrations can't
-        // change that themselves, as they run in a transaction.
-        connection
-            .pragma_update(None, "foreign_keys", false)
-            .map_err(io::Error::other)?;
-        let migrations = Migrations::from_slice(MIGRATIONS);
-        migrations
-            .to_latest(&mut connection)
-            // Another instance may have just applied the same migrations, in
-            // which case there is nothing left to do the second time.
-            .or_else(|_| migrations.to_latest(&mut connection))
-            .map_err(migration_error)?;
-        connection
-            .pragma_update(None, "foreign_keys", true)
-            .map_err(io::Error::other)?;
+        migrate(&mut connection, Direction::Up)?;
         connection
             .busy_timeout(LOCK_TIMEOUT)
             .map_err(io::Error::other)?;
         Ok(Self { connection })
     }
 
-    fn read_error(&self, error: impl Display) -> io::Error {
+    fn read_error(&self, error: rusqlite::Error) -> io::Error {
         let path = self.connection.path().unwrap_or_default();
-        io::Error::other(format!("Couldn't read the database at {path}: {error}"))
+        describe("read", path, io::Error::other(error))
     }
 
     fn load_items(&self) -> rusqlite::Result<Vec<ItemRecord>> {
@@ -184,6 +183,80 @@ impl Store for SqliteStore {
     fn add_tag(&mut self, tag: &Tag) -> io::Result<()> {
         self.insert_tag(tag).map_err(io::Error::other)
     }
+}
+
+fn default_path() -> io::Result<PathBuf> {
+    dirs::data_dir()
+        .map(|directory| directory.join(DATABASE_PATH))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no user data folder"))
+}
+
+fn connect(path: &Path) -> io::Result<Connection> {
+    if let Some(directory) = path.parent() {
+        fs::create_dir_all(directory)?;
+    }
+    Connection::open(path).map_err(io::Error::other)
+}
+
+/// Migrates the user's own database without opening the app, and returns its
+/// new version.
+pub fn migrate_default(direction: Direction) -> io::Result<usize> {
+    migrate_file(&default_path()?, direction)
+}
+
+fn migrate_file(path: &Path, direction: Direction) -> io::Result<usize> {
+    let migrate = || {
+        // Don't create a database only to find nothing to undo.
+        if direction == Direction::Down {
+            fs::metadata(path)?;
+        }
+        migrate(&mut connect(path)?, direction)
+    };
+    migrate().map_err(|error| describe("migrate", path.display(), error))
+}
+
+/// Returns the new version, which is the number of migrations applied.
+fn migrate(connection: &mut Connection, direction: Direction) -> io::Result<usize> {
+    // The bundled SQLite enforces foreign keys by default. Migrations can't
+    // change that themselves, as they run in a transaction.
+    connection
+        .pragma_update(None, "foreign_keys", false)
+        .map_err(io::Error::other)?;
+    let migrations = Migrations::from_slice(MIGRATIONS);
+    match direction {
+        Direction::Up => migrations
+            .to_latest(connection)
+            // Another instance may have just applied the same migrations, in
+            // which case there is nothing left to do the second time.
+            .or_else(|_| migrations.to_latest(connection)),
+        Direction::Down => match migrations
+            .current_version(connection)
+            .map_err(migration_error)?
+        {
+            SchemaVersion::NoneSet => {
+                return Err(io::Error::other("there are no migrations to undo"));
+            }
+            SchemaVersion::Inside(version) => migrations.to_version(connection, version.get() - 1),
+            // Only the newer version of the app knows how to undo these.
+            SchemaVersion::Outside(_) => Err(MigrationError::MigrationDefinition(
+                MigrationDefinitionError::DatabaseTooFarAhead,
+            )),
+        },
+    }
+    .map_err(migration_error)?;
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .map_err(io::Error::other)?;
+    let version = migrations
+        .current_version(connection)
+        .map_err(migration_error)?;
+    Ok(usize::from(&version))
+}
+
+/// Adds what was being done, and to which database.
+fn describe(action: &str, path: impl Display, error: io::Error) -> io::Error {
+    let message = format!("Couldn't {action} the database at {path}: {error}");
+    io::Error::new(error.kind(), message)
 }
 
 /// Shortens the errors that are most likely to be shown to the user.
@@ -346,6 +419,8 @@ mod tests {
         let error = SqliteStore::open(&path).err().unwrap().to_string();
         assert!(error.contains(path.to_str().unwrap()), "{error}");
         assert!(error.contains("newer version"), "{error}");
+        let error = migrate_file(&path, Direction::Down).err().unwrap();
+        assert!(error.to_string().contains("newer version"), "{error}");
     }
 
     #[test]
@@ -366,6 +441,64 @@ mod tests {
         assert_eq!(items[0].tags, ["a", "c"]);
         let tags: Vec<_> = tags.iter().map(|tag| (&*tag.name, tag.color)).collect();
         assert_eq!(tags, [("c", rgb(0x010203)), ("a", rgb(0xffffff))]);
+    }
+
+    /// The definitions of all tables, apart from the quotes added by renaming.
+    fn schema(connection: &Connection) -> Vec<String> {
+        connection
+            .prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|sql: rusqlite::Result<String>| sql.unwrap().replace('"', ""))
+            .collect()
+    }
+
+    #[test]
+    fn each_migration_can_be_undone() {
+        let mut undone = Connection::open_in_memory().unwrap();
+        migrate(&mut undone, Direction::Up).unwrap();
+        for version in (0..MIGRATIONS.len()).rev() {
+            assert_eq!(migrate(&mut undone, Direction::Down).unwrap(), version);
+
+            let mut expected = Connection::open_in_memory().unwrap();
+            Migrations::from_slice(MIGRATIONS)
+                .to_version(&mut expected, version)
+                .unwrap();
+            assert_eq!(schema(&undone), schema(&expected), "version {version}");
+        }
+        assert!(migrate(&mut undone, Direction::Down).is_err());
+        let latest = migrate(&mut undone, Direction::Up).unwrap();
+        assert_eq!(latest, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn undoing_the_color_check_keeps_data() {
+        const VERSION_BEFORE: usize = 1;
+        let mut store = SqliteStore::in_memory();
+        store.add_tag(&tag("c", 0x010203)).unwrap();
+        store.add_tag(&tag("a", 0xfefdfc)).unwrap();
+        store
+            .add_item(&item("/a", &["a", "c"], Status::Idle))
+            .unwrap();
+        let before = store.load().unwrap();
+
+        while migrate(&mut store.connection, Direction::Down).unwrap() > VERSION_BEFORE {}
+        assert_eq!(store.load().unwrap(), before);
+        migrate(&mut store.connection, Direction::Up).unwrap();
+        assert_eq!(store.load().unwrap(), before);
+    }
+
+    #[test]
+    fn missing_databases_are_not_created_to_undo_migrations() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.sqlite3");
+        assert!(migrate_file(&path, Direction::Down).is_err());
+        assert!(!path.exists());
+        assert_eq!(
+            migrate_file(&path, Direction::Up).unwrap(),
+            MIGRATIONS.len()
+        );
     }
 
     #[test]

@@ -43,10 +43,22 @@ erDiagram
 
 The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema:
 
-1. Add a file with the next number, such as `migrations/0003_add_notes.sql`.
-2. Add it to the end of `MIGRATIONS` in `src/store/sqlite.rs`. If it replaces a table, also add `.foreign_key_check()`.
+1. Add two files with the next number: `migrations/0003_add_notes.up.sql`, which makes the change, and `migrations/0003_add_notes.down.sql`, which undoes it.
+2. Add them to the end of `MIGRATIONS` in `src/store/sqlite.rs`. If they replace a table, also add `.foreign_key_check()`.
 
 Never edit a migration that's already committed, because databases that have run it won't run it again.
+
+You can also migrate the database without opening the app. Close the app first.
+
+```sh
+cargo migrate up      # applies all missing migrations
+cargo migrate down    # undoes the last migration
+```
+
+Starting the app applies all migrations again, so `cargo migrate down` is for going back to an older version of the app. Run it before you switch, because the older version doesn't know how to undo newer migrations.
+
+> [!WARNING]
+> Undoing a migration deletes the data it made room for. Undoing the first one deletes all directories and tags. Copy the database file first if you want to keep them.
 
 ## Development
 
