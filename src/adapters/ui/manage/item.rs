@@ -136,6 +136,12 @@ fn describe_problem(check: &Check) -> Option<String> {
     }
 }
 
+/// Whether processing would fail right away, as far as that's known. If only the
+/// store failed, trying again makes sense.
+fn is_unreachable(check: Option<&Check>) -> bool {
+    matches!(check, Some(Err(CheckError::Scan(_))))
+}
+
 fn status_label(record: &ItemRecord, processing: bool) -> &'static str {
     if processing {
         "Processing"
@@ -182,14 +188,21 @@ impl RenderOnce for Item {
             .take(MAX_TAGS)
             .map(|(tag, color)| tag_badge(tag.clone(), color));
         let title = &record.title;
-        let button = |id: &'static str, label: Label, action: &str, on_click: ClickListener| {
-            let button = if processing {
+        let button = |id: &'static str,
+                      label: Label,
+                      action: &str,
+                      locked: bool,
+                      on_click: ClickListener| {
+            let button = if locked {
                 locked_button(id, label)
             } else {
                 action_button(id, label).on_click(on_click)
             };
             button.aria_label(format!("{action} {title}")).text_sm()
         };
+        // Unlocked by the next scan that works, such as when the user returns to
+        // the window.
+        let process_locked = processing || is_unreachable(self.check.as_ref());
         let process_button = (record.status == Status::Idle).then(|| {
             let (icon, label) = if processing {
                 (
@@ -203,6 +216,7 @@ impl RenderOnce for Item {
                 "process",
                 Label::with_icon(icon, label),
                 label,
+                process_locked,
                 self.on_process,
             )
         });
@@ -213,13 +227,14 @@ impl RenderOnce for Item {
             .aria_label(format!("Open folder of {title}"))
             .text_sm();
         let edit_label = Label::with_icon(Icon::new(EDIT_ICON, theme::TEXT), "Edit");
-        let edit_button = button("edit", edit_label, "Edit", self.on_edit);
+        let edit_button = button("edit", edit_label, "Edit", processing, self.on_edit);
         let toggle_action = record.status.toggle_label();
         let toggle_label = Label::with_icon(record.status.toggled().icon(), toggle_action);
         let toggle_button = button(
             "toggle-disabled",
             toggle_label,
             toggle_action,
+            processing,
             self.on_toggle,
         );
         div()
@@ -319,6 +334,21 @@ mod tests {
             (3, pending(2, 1), "2 / 4 registered · 1 deleted"),
         ] {
             assert_eq!(count_documents(registered, check.as_ref()), expected);
+        }
+    }
+
+    #[test]
+    fn only_failed_scans_make_a_directory_unreachable() {
+        for error in [
+            ScanError::NotMounted("/mnt".into()),
+            ScanError::NotFound,
+            ScanError::Unreadable("Permission denied".into()),
+        ] {
+            assert!(is_unreachable(Some(&Err(CheckError::Scan(error)))));
+        }
+        let store_failed = Err(CheckError::Store("Database is locked".into()));
+        for check in [None, Some(&Ok(Pending::default())), Some(&store_failed)] {
+            assert!(!is_unreachable(check), "{check:?}");
         }
     }
 
