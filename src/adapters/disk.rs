@@ -77,8 +77,8 @@ fn scan_with(
         mount_point: find_mount_point(directory, &is_mount_point)?,
         ..Scan::default()
     };
-    // Names have to be UTF-8. What can't be read is spelled the same way, or
-    // the documents in it wouldn't be recognized.
+    // What can't be read is spelled the same way as names, or the documents in
+    // it wouldn't be recognized.
     let relative = |path: &Path| {
         let path = path.strip_prefix(directory).unwrap_or(path);
         path.to_string_lossy().into_owned()
@@ -87,7 +87,14 @@ fn scan_with(
     for entry in WalkDir::new(directory).into_iter().filter_entry(is_shown) {
         match entry {
             Ok(entry) if entry.file_type().is_file() && is_document(entry.path()) => {
-                scan.names.insert(relative(entry.path()));
+                let name = relative(entry.path());
+                // Names have to be UTF-8. Other files couldn't be found again
+                // by their names to read them.
+                if entry.path().to_str().is_some() {
+                    scan.names.insert(name);
+                } else {
+                    scan.unreadable.push(name.into());
+                }
             }
             Ok(_) => {}
             // An empty path stands for the whole directory.
@@ -303,31 +310,46 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn scans_do_not_delete_documents_they_cannot_read() {
-        use std::{
-            ffi::OsStr,
-            os::unix::{ffi::OsStrExt, fs::PermissionsExt},
-        };
+        use std::os::unix::fs::PermissionsExt;
 
         const LOCKED: u32 = 0o000;
         const UNLOCKED: u32 = 0o700;
-        // The second name isn't valid UTF-8.
-        for name in [&b"sub"[..], b"caf\xE9"] {
-            let directory = directory_with(&["a.md"]);
-            let folder = directory.path().join(OsStr::from_bytes(name));
-            fs::create_dir(&folder).unwrap();
-            fs::write(folder.join("b.md"), "").unwrap();
-            let registered = scan(directory.path(), None).unwrap().names;
-            assert_eq!(registered.len(), 2);
+        let directory = directory_with(&["a.md", "sub/b.md"]);
+        let folder = directory.path().join("sub");
+        let registered = scan(directory.path(), None).unwrap().names;
+        assert_eq!(registered.len(), 2);
 
-            fs::set_permissions(&folder, fs::Permissions::from_mode(LOCKED)).unwrap();
-            // Root can read everything.
-            let is_locked = fs::read_dir(&folder).is_err();
-            let scan = scan(directory.path(), None);
-            fs::set_permissions(&folder, fs::Permissions::from_mode(UNLOCKED)).unwrap();
-            let scan = scan.unwrap();
-            assert_eq!(scan.unreadable.len(), usize::from(is_locked));
-            assert_eq!(scan.changes(&registered), Default::default());
-        }
+        fs::set_permissions(&folder, fs::Permissions::from_mode(LOCKED)).unwrap();
+        // Root can read everything.
+        let is_locked = fs::read_dir(&folder).is_err();
+        let scan = scan(directory.path(), None);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(UNLOCKED)).unwrap();
+        let scan = scan.unwrap();
+        assert_eq!(scan.unreadable.len(), usize::from(is_locked));
+        assert_eq!(scan.changes(&registered), Default::default());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn documents_with_names_that_are_not_utf_8_are_unreadable() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let directory = directory_with(&["a.md"]);
+        let invalid = |name| directory.path().join(OsStr::from_bytes(name));
+        fs::write(invalid(b"caf\xE9.md"), "").unwrap();
+        // This isn't a document, so it doesn't matter.
+        fs::write(invalid(b"caf\xE9.png"), "").unwrap();
+        fs::create_dir(invalid(b"\xE9t\xE9")).unwrap();
+        fs::write(invalid(b"\xE9t\xE9/b.md"), "").unwrap();
+
+        let mut scan = scan(directory.path(), None).unwrap();
+        assert_eq!(scan.names, names(&["a.md"]));
+        scan.unreadable.sort_unstable();
+        let expected = ["caf\u{FFFD}.md", "\u{FFFD}t\u{FFFD}/b.md"];
+        assert_eq!(
+            scan.unreadable,
+            expected.map(Into::<std::path::PathBuf>::into)
+        );
     }
 
     #[cfg(unix)]

@@ -9,7 +9,7 @@ The app is at an early stage. It has three pages:
 
 ## Documents
 
-The app looks for `.txt`, `.md` and `.json` files in each directory and its subfolders. It skips hidden files and folders, and symbolic links. To support another type, add its extension to `EXTENSIONS` in `src/domain/documents.rs`.
+The app looks for `.txt`, `.md` and `.json` files in each directory and its subfolders. It skips hidden files and folders, and symbolic links. Files whose path isn't valid UTF-8 can't be read. To support another type, add its extension to `EXTENSIONS` in `src/domain/documents.rs`.
 
 Each directory has a status:
 

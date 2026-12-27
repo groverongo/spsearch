@@ -835,6 +835,29 @@ mod tests {
     }
 
     #[test]
+    fn documents_are_not_saved_without_all_their_chunks() {
+        let mut store = SqliteStore::in_memory();
+        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
+        execute(
+            &mut store.connection,
+            "CREATE TRIGGER fail BEFORE INSERT ON chunks WHEN NEW.position = 1
+             BEGIN SELECT RAISE(ABORT, 'full'); END",
+        )
+        .unwrap();
+        let chunk = Chunk {
+            range: 0..1,
+            embedding: vec![1.0],
+        };
+        let document = Document {
+            chunks: vec![chunk; 2],
+            ..document("1.md")
+        };
+        let error = store.add_document("/a", &document, "test").unwrap_err();
+        assert!(error.to_string().contains("full"), "{error}");
+        assert!(store.documents("/a").unwrap().is_empty());
+    }
+
+    #[test]
     fn chunks_are_deleted_with_their_document() {
         let chunk = |range, embedding: &[f32]| Chunk {
             range,

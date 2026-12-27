@@ -15,8 +15,8 @@ const EXTENSIONS: [&str; 3] = ["txt", "md", "json"];
 pub struct Scan {
     /// Paths of the documents, relative to the directory.
     pub names: HashSet<String>,
-    /// What couldn't be read, relative to the directory and spelled as in
-    /// `names`. There may be documents in it.
+    /// Files and folders that couldn't be read, relative to the directory and
+    /// spelled as in `names`. There may be documents in the folders.
     pub unreadable: Vec<PathBuf>,
     /// Where the drive with the directory is mounted, if that's known.
     pub mount_point: Option<String>,

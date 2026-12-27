@@ -75,6 +75,21 @@ struct Processing {
     skipped: Vec<String>,
 }
 
+impl Processing {
+    /// A message about the skipped documents of the item called `title`, if
+    /// there are any.
+    fn describe_skipped(&self, title: &str) -> Option<String> {
+        match self.skipped.as_slice() {
+            [] => None,
+            [skipped] => Some(format!("Couldn't read a document of {title}: {skipped}")),
+            [first, ..] => Some(format!(
+                "Couldn't read {} documents of {title}, such as {first}",
+                self.skipped.len()
+            )),
+        }
+    }
+}
+
 /// What processing an item takes next.
 pub enum Step {
     /// Run this on another thread, as it may take long, and pass its result to
@@ -337,9 +352,10 @@ impl Catalog {
             unreadable: scan.unreadable.len(),
         };
         self.checks.insert(item.path.clone(), Ok(pending));
-        let new = changes.new.into_iter().map(Change::Add);
-        let remaining: VecDeque<_> = new
-            .chain(changes.deleted.into_iter().map(Change::Remove))
+        // Removing comes first, as embedding can fail.
+        let deleted = changes.deleted.into_iter().map(Change::Remove);
+        let remaining: VecDeque<_> = deleted
+            .chain(changes.new.into_iter().map(Change::Add))
             .collect();
         let processing = Processing {
             total: remaining.len(),
@@ -390,7 +406,8 @@ impl Catalog {
     }
 
     /// Removes one document of the item at `path`, or returns how to prepare one
-    /// to register. Once nothing is left, the item is enabled and unlocked.
+    /// to register. Once nothing is left, the item is unlocked and enabled. If
+    /// documents were skipped, that's an error instead.
     ///
     /// After an error, the item is unlocked and stays idle. What was done until
     /// then is kept, so processing it again continues from there.
@@ -478,27 +495,27 @@ impl Catalog {
     fn finish_processing(&mut self, path: &str) -> Result<(), String> {
         let processing = self.processing.remove(path).unwrap_or_default();
         let title = &find_item(&mut self.items, path)?.title;
-        match processing.skipped.as_slice() {
-            [] => self.set_status(path, Status::Enabled),
-            [skipped] => Err(format!("Couldn't read a document of {title}: {skipped}")),
-            [first, ..] => Err(format!(
-                "Couldn't read {} documents of {title}, such as {first}",
-                processing.skipped.len()
-            )),
+        match processing.describe_skipped(title) {
+            Some(message) => Err(message),
+            None => self.set_status(path, Status::Enabled),
         }
     }
 
     /// Unlocks the item at `path`, which stays idle, and returns a message about
-    /// the `error`.
+    /// the `error` and the documents skipped before.
     fn stop_processing(&mut self, path: &str, error: impl Display) -> String {
         let processing = self.processing.remove(path).unwrap_or_default();
         let title = self.item(path).map_or(path, |item| &item.title);
         let total = processing.total;
         let done = total - processing.remaining.len() - processing.skipped.len();
-        format!(
+        let stopped = format!(
             "Processing {title} stopped after {done} of {total} documents: {error}. \
              Process it again to continue"
-        )
+        );
+        match processing.describe_skipped(title) {
+            Some(skipped) => format!("{stopped}. {skipped}"),
+            None => stopped,
+        }
     }
 
     fn check_unlocked(&self, path: &str) -> Result<(), String> {
@@ -992,12 +1009,67 @@ mod tests {
             ("miscounted", miscounted),
         ] {
             // The locked one was skipped rather than done.
-            let expected = format!(
+            let stopped = format!(
                 "Processing A stopped after 1 of 4 documents: {reason}. \
                  Process it again to continue"
             );
+            let expected = format!("{stopped}. {one}");
             assert_eq!(processed(&["a", "locked", name, "z"]), (1, expected));
+            let expected = stopped.replace("of 4", "of 3");
+            assert_eq!(processed(&["a", name, "z"]), (1, expected));
         }
+    }
+
+    #[test]
+    fn deleted_documents_are_removed_even_if_embedding_fails() {
+        let mut store = MockStore::empty();
+        store.add_item(&idle_item("A", "/a")).unwrap();
+        let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
+        process(&mut catalog, "/a", &["a", "z"]).unwrap();
+        let names = ["a", "refused"];
+        catalog.apply_scan("/a", scan(&names)).unwrap();
+        assert!(process(&mut catalog, "/a", &names).is_err());
+        assert_eq!(catalog.store.documents("/a").unwrap(), ["a".into()].into());
+        assert_eq!(catalog.items()[0].document_count, 1);
+    }
+
+    #[test]
+    fn chunks_are_embedded_with_the_name_of_their_document() {
+        /// Embeds each text as its length.
+        struct Titled(String);
+        impl Embedder for Titled {
+            fn approach(&self) -> &str {
+                "titled"
+            }
+            fn embed(&self, title: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
+                assert_eq!(title, self.0);
+                Ok(texts.iter().map(|text| vec![text.len() as f32]).collect())
+            }
+        }
+
+        // The text is the same, and long enough for several chunks.
+        let name = "word ".repeat(1000);
+        let mut store = MockStore::empty();
+        store.add_item(&idle_item("A", "/a")).unwrap();
+        let embedder = Titled(name.clone());
+        let mut catalog = Catalog::load(store, FakeSource(None), embedder).unwrap();
+        let found = Scan {
+            names: [name.clone()].into(),
+            ..Scan::default()
+        };
+        catalog.start_processing("/a").unwrap();
+        catalog.plan_processing("/a", Ok(found)).unwrap();
+        let Step::Embed(job) = catalog.process_next("/a").unwrap() else {
+            panic!("the document has to be embedded");
+        };
+        let document = job().unwrap();
+        assert_eq!(document.name, name);
+        let mut lengths = HashSet::new();
+        for chunk in document.chunks {
+            assert_eq!(chunk.embedding, [chunk.range.len() as f32]);
+            lengths.insert(chunk.range.len());
+        }
+        assert!(lengths.len() > 1, "mixed up chunks wouldn't be noticed");
     }
 
     #[test]

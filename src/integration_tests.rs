@@ -136,7 +136,10 @@ fn interrupted_processing_continues_where_it_stopped() {
 #[cfg(unix)]
 #[test]
 fn scans_know_where_the_drive_was_mounted() {
-    use crate::domain::{Scan, ScanError};
+    use crate::{
+        application::EmbedError,
+        domain::{ReadError, Scan, ScanError},
+    };
 
     // Nothing is mounted here, so it's what an unmounted drive leaves behind.
     let directory = tempfile::tempdir().unwrap();
@@ -148,13 +151,25 @@ fn scans_know_where_the_drive_was_mounted() {
     assert!(catalog.check_job(&path)().is_ok());
 
     let mounted = Scan {
+        names: ["a.md".into()].into(),
         mount_point: Some(path.clone()),
         ..Scan::default()
     };
-    catalog.apply_scan(&path, Ok(mounted)).unwrap();
+    catalog.apply_scan(&path, Ok(mounted.clone())).unwrap();
     let not_mounted = ScanError::NotMounted(path.clone());
     assert_eq!(catalog.scan_job(&path)(), Err(not_mounted.clone()));
-    assert_eq!(catalog.check_job(&path)(), Err(not_mounted));
+    assert_eq!(catalog.check_job(&path)(), Err(not_mounted.clone()));
+
+    // The drive can also go missing after the scan.
+    catalog.start_processing(&path).unwrap();
+    catalog.plan_processing(&path, Ok(mounted)).unwrap();
+    let Step::Embed(job) = catalog.process_next(&path).unwrap() else {
+        panic!("the document has to be read");
+    };
+    let Err(EmbedError::Read(error)) = job() else {
+        panic!("there is nothing to read");
+    };
+    assert_eq!(error, ReadError::Directory(not_mounted));
 }
 
 /// The catalog's own tests use `MockStore`, so it has to work like the real one.

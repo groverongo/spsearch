@@ -25,7 +25,8 @@ const MAX_RETRIES: u32 = 5;
 
 /// Embeds text with Google's Gemini Embedding 2, which sends it to Google.
 pub struct Gemini {
-    key: Option<String>,
+    /// The key, or a message for the user about why there is none.
+    key: Result<String, String>,
     endpoint: String,
     retry_delay: Duration,
     agent: Agent,
@@ -82,9 +83,12 @@ impl Gemini {
     /// in the current folder or any above it. Without a key, only embedding
     /// fails.
     pub fn from_environment() -> Self {
-        let file = dotenvy::dotenv_iter().into_iter().flatten();
-        // What follows a mistake in the file is ignored.
-        let file = file.map_while(Result::ok);
+        let (file, error) = match dotenvy::dotenv_iter() {
+            Ok(file) => (Some(file), None),
+            Err(error) if error.not_found() => (None, None),
+            Err(error) => (None, Some(Err(error))),
+        };
+        let file = file.into_iter().flatten().chain(error);
         Self::new(
             find_key(env::var(KEY_VARIABLE).ok(), file),
             ENDPOINT,
@@ -92,7 +96,7 @@ impl Gemini {
         )
     }
 
-    fn new(key: Option<String>, endpoint: &str, retry_delay: Duration) -> Self {
+    fn new(key: Result<String, String>, endpoint: &str, retry_delay: Duration) -> Self {
         let config = Agent::config_builder()
             .timeout_global(Some(TIMEOUT))
             // The response says what's wrong.
@@ -117,7 +121,7 @@ impl Gemini {
                 .post(&self.endpoint)
                 .header("x-goog-api-key", key)
                 .send_json(request)
-                .map_err(|error| io::Error::other(format!("Couldn't reach Gemini: {error}")))?;
+                .map_err(unreachable)?;
             if !is_temporary(response.status()) || retries == MAX_RETRIES {
                 break response;
             }
@@ -135,7 +139,10 @@ impl Gemini {
             return Err(io::Error::other(format!("Gemini refused it: {reason}")));
         }
         let unexpected = || io::Error::other("Gemini sent an unexpected response");
-        let response: BatchResponse = body.read_json().map_err(|_| unexpected())?;
+        let response: BatchResponse = body.read_json().map_err(|error| match error {
+            ureq::Error::Json(error) if !error.is_io() => unexpected(),
+            error => unreachable(error),
+        })?;
         let embeddings: Vec<_> = response
             .embeddings
             .into_iter()
@@ -147,18 +154,50 @@ impl Gemini {
     }
 }
 
+fn unreachable(error: ureq::Error) -> io::Error {
+    io::Error::other(format!("Couldn't reach Gemini: {error}"))
+}
+
 /// Prefers the key in the environment to the one in the variables of a `file`.
-/// Blank ones don't count, as `.env.template` has one.
+/// Blank ones don't count, as `.env.template` has one. Without any, returns a
+/// message for the user.
 fn find_key(
     environment: Option<String>,
-    file: impl IntoIterator<Item = (String, String)>,
-) -> Option<String> {
-    let in_file = file.into_iter().filter(|(name, _)| name == KEY_VARIABLE);
-    environment
-        .into_iter()
-        .chain(in_file.map(|(_, key)| key))
-        .map(|key| key.trim().to_owned())
-        .find(|key| !key.is_empty())
+    file: impl IntoIterator<Item = dotenvy::Result<(String, String)>>,
+) -> Result<String, String> {
+    let filled_in = |key: String| Some(key.trim().to_owned()).filter(|key| !key.is_empty());
+    if let Some(key) = environment.and_then(filled_in) {
+        return Ok(key);
+    }
+    let mut has_mistakes = false;
+    for variable in file {
+        match variable {
+            Ok((name, key)) if name == KEY_VARIABLE => {
+                if let Some(key) = filled_in(key) {
+                    return Ok(key);
+                }
+            }
+            Ok(_) => {}
+            // Trying to read the file again could fail forever.
+            Err(dotenvy::Error::Io(error)) => {
+                return Err(format!(
+                    "Couldn't read .env: {error}. Fix that or set {KEY_VARIABLE} in the \
+                     environment, and restart the app"
+                ));
+            }
+            // Only this line is ignored.
+            Err(_) => has_mistakes = true,
+        }
+    }
+    // The mistake itself isn't shown, as there may be a secret in it.
+    Err(if has_mistakes {
+        format!(
+            "There is no {KEY_VARIABLE}, but .env has a line that can't be read, such as one \
+             with spaces but no quotes. Fix it and restart the app"
+        )
+    } else {
+        format!("Set {KEY_VARIABLE} to your Gemini API key, such as in .env, and restart the app")
+    })
 }
 
 /// Whether the same request may work later.
@@ -172,11 +211,10 @@ impl Embedder for Gemini {
     }
 
     fn embed(&self, title: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
-        let Some(key) = &self.key else {
-            return Err(io::Error::other(format!(
-                "Set {KEY_VARIABLE} to your Gemini API key, such as in .env, and restart the app"
-            )));
-        };
+        let key = self
+            .key
+            .as_ref()
+            .map_err(|message| io::Error::other(message.as_str()))?;
         let mut embeddings = Vec::with_capacity(texts.len());
         for batch in texts.chunks(BATCH_SIZE) {
             let requests = batch.iter().map(|text| EmbedRequest {
@@ -216,13 +254,23 @@ mod tests {
         body: Value,
     }
 
-    /// Answers one request with each of the `responses`, and returns what was
-    /// requested.
+    /// Answers one request with each of the `responses`, which are a status and
+    /// a body, and returns what was requested.
     fn serve(responses: Vec<(u16, String)>) -> (Gemini, JoinHandle<Vec<Request>>) {
+        let responses = responses.into_iter().map(|(status, body)| {
+            let length = body.len();
+            format!("HTTP/1.1 {status} Status\r\nContent-Length: {length}\r\n\r\n{body}")
+        });
+        serve_raw(responses.collect())
+    }
+
+    /// Like [`serve`], but with everything that is sent. Closes the connection
+    /// after each response.
+    fn serve_raw(responses: Vec<String>) -> (Gemini, JoinHandle<Vec<Request>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/embed", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            let answer = |(status, response): (u16, String)| {
+            let answer = |response: String| {
                 let mut stream = BufReader::new(listener.accept().unwrap().0);
                 let mut head = String::new();
                 while !head.ends_with("\r\n\r\n") {
@@ -234,19 +282,14 @@ mod tests {
                     .find_map(|line| line.strip_prefix("content-length: "));
                 let mut body = vec![0; length.unwrap().parse().unwrap()];
                 stream.read_exact(&mut body).unwrap();
-                let length = response.len();
-                write!(
-                    stream.get_mut(),
-                    "HTTP/1.1 {status} Status\r\nContent-Length: {length}\r\n\
-                     Connection: close\r\n\r\n{response}"
-                )
-                .unwrap();
+                let response = response.replacen("\r\n", "\r\nConnection: close\r\n", 1);
+                stream.get_mut().write_all(response.as_bytes()).unwrap();
                 let body = serde_json::from_slice(&body).unwrap();
                 Request { head, body }
             };
             responses.into_iter().map(answer).collect()
         });
-        let gemini = Gemini::new(Some(KEY.into()), &endpoint, Duration::ZERO);
+        let gemini = Gemini::new(Ok(KEY.into()), &endpoint, Duration::ZERO);
         (gemini, server)
     }
 
@@ -319,7 +362,15 @@ mod tests {
     #[test]
     fn incomplete_responses_are_refused() {
         let short = json!({ "embeddings": [{ "values": [1.0] }] }).to_string();
-        for response in [embeddings(0..1), (200, short), (200, "{}".into())] {
+        // As many as there are texts, but with too few dimensions.
+        let small = json!({ "embeddings": [{ "values": [1.0] }, { "values": [1.0] }] });
+        let small = small.to_string();
+        for response in [
+            embeddings(0..1),
+            (200, short),
+            (200, small),
+            (200, "{}".into()),
+        ] {
             let (gemini, server) = serve(vec![response]);
             let error = gemini.embed("a", &texts(2)).unwrap_err().to_string();
             assert_eq!(error, "Gemini sent an unexpected response");
@@ -328,10 +379,44 @@ mod tests {
     }
 
     #[test]
+    fn lost_connections_are_not_mistaken_for_unexpected_responses() {
+        for response in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{",
+        ] {
+            let (gemini, server) = serve_raw(vec![response.into()]);
+            let error = gemini.embed("a", &texts(1)).unwrap_err().to_string();
+            assert!(error.starts_with("Couldn't reach Gemini: "), "{error}");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_key_is_not_sent_elsewhere() {
+        let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let address = elsewhere.local_addr().unwrap();
+        // The first one keeps the method and the body.
+        for status in [307, 302] {
+            let (gemini, server) = serve_raw(vec![format!(
+                "HTTP/1.1 {status} Status\r\nLocation: http://{address}/\r\n\
+                 Content-Length: 0\r\n\r\n"
+            )]);
+            // Following it would take until the timeout.
+            let embedding = thread::spawn(move || gemini.embed("a", &texts(1)));
+            server.join().unwrap();
+            thread::sleep(Duration::from_millis(100));
+            let error = elsewhere.accept().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(embedding.join().unwrap().is_err());
+        }
+    }
+
+    #[test]
     fn keys_in_the_environment_are_preferred_to_the_file() {
         let find = |environment: Option<&str>, file: &str| {
-            let file = dotenvy::from_read_iter(file.as_bytes()).map(Result::unwrap);
-            find_key(environment.map(String::from), file)
+            let file = dotenvy::from_read_iter(file.as_bytes());
+            find_key(environment.map(String::from), file).ok()
         };
         let file = "# Comment\nOTHER=x\nGEMINI_API_KEY=\"file\"\n";
         assert_eq!(find(None, file).as_deref(), Some("file"));
@@ -343,13 +428,36 @@ mod tests {
     }
 
     #[test]
+    fn mistakes_in_the_file_only_matter_without_a_key() {
+        let find = |file: &str| find_key(None, dotenvy::from_read_iter(file.as_bytes()));
+        for mistake in ["NAME=My App\n", "\u{FEFF}# Comment\n"] {
+            let file = format!("{mistake}{KEY_VARIABLE}=file\n");
+            assert_eq!(find(&file).as_deref(), Ok("file"));
+            let error = find(mistake).unwrap_err();
+            assert!(error.contains("a line that can't be read"), "{error}");
+        }
+        // It's on the line that can't be read.
+        let error = find("GEMINI_API_KEY=sec ret\n").unwrap_err();
+        assert!(error.contains("a line that can't be read"), "{error}");
+        assert!(!error.contains("sec"), "{error}");
+        assert!(find("").unwrap_err().starts_with("Set GEMINI_API_KEY"));
+
+        let locked = dotenvy::Error::Io(io::ErrorKind::PermissionDenied.into());
+        let error = find_key(None, [Err(locked)]).unwrap_err();
+        assert!(error.starts_with("Couldn't read .env"), "{error}");
+    }
+
+    #[test]
     fn nothing_is_sent_without_a_key_or_text() {
         // Nothing listens there, so sending anything would fail differently.
         let gemini = |key| Gemini::new(key, "http://127.0.0.1:1", Duration::ZERO);
-        let error = gemini(None).embed("a", &texts(1)).unwrap_err().to_string();
+        let error = gemini(find_key(None, []))
+            .embed("a", &texts(1))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(KEY_VARIABLE), "{error}");
-        assert!(gemini(Some(KEY.into())).embed("a", &[]).unwrap().is_empty());
-        let error = gemini(Some(KEY.into())).embed("a", &texts(1)).unwrap_err();
+        assert!(gemini(Ok(KEY.into())).embed("a", &[]).unwrap().is_empty());
+        let error = gemini(Ok(KEY.into())).embed("a", &texts(1)).unwrap_err();
         assert!(error.to_string().contains("Couldn't reach Gemini"));
     }
 

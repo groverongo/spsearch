@@ -159,8 +159,9 @@ impl Manage {
         cx.notify();
     }
 
-    /// Embeds and registers the documents of the item at `path` one by one, and
-    /// then enables it. It's locked meanwhile.
+    /// Removes deleted documents of the item at `path`, and embeds and registers
+    /// new ones one by one. Then enables it, unless some couldn't be read. It's
+    /// locked meanwhile.
     fn process(&mut self, path: String, cx: &mut Context<Self>) {
         let started = self.catalog.update(cx, |catalog, cx| {
             cx.notify();

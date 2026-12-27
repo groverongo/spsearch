@@ -8,7 +8,7 @@ mod catalog;
 pub mod ports;
 mod scan_queue;
 
-#[cfg(test)]
-pub use catalog::Pending;
 pub use catalog::{Catalog, Check, CheckError, NewItem, Step};
+#[cfg(test)]
+pub use catalog::{EmbedError, Pending};
 pub use scan_queue::ScanQueue;
