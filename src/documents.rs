@@ -19,8 +19,8 @@ const EXTENSIONS: [&str; 3] = ["txt", "md", "json"];
 pub struct Scan {
     /// Paths of the documents, relative to the directory.
     pub names: HashSet<SharedString>,
-    /// What couldn't be read, relative to the directory. There may be documents
-    /// in it.
+    /// What couldn't be read, relative to the directory and spelled as in
+    /// `names`. There may be documents in it.
     pub unreadable: Vec<PathBuf>,
     /// Where the drive with the directory is mounted, if that's known.
     pub mount_point: Option<SharedString>,
@@ -89,6 +89,14 @@ impl Scan {
 /// An unmounted drive usually leaves an empty folder, which would otherwise look
 /// as if all documents had been deleted.
 pub fn check_directory(directory: &Path, mount_point: Option<&str>) -> Result<(), ScanError> {
+    check_directory_with(directory, mount_point, is_mount_point)
+}
+
+fn check_directory_with(
+    directory: &Path,
+    mount_point: Option<&str>,
+    is_mount_point: impl Fn(&Path) -> bool,
+) -> Result<(), ScanError> {
     if let Some(mount_point) = mount_point
         && !is_mount_point(Path::new(mount_point))
     {
@@ -101,28 +109,44 @@ pub fn check_directory(directory: &Path, mount_point: Option<&str>) -> Result<()
 /// Finds all documents in `directory`, apart from hidden files and folders and
 /// symbolic links. `mount_point` is where its drive was last seen.
 pub fn scan(directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError> {
-    check_directory(directory, mount_point)?;
+    scan_with(directory, mount_point, is_mount_point)
+}
+
+/// Lets tests unmount drives halfway, through `is_mount_point`.
+fn scan_with(
+    directory: &Path,
+    mount_point: Option<&str>,
+    is_mount_point: impl Fn(&Path) -> bool,
+) -> Result<Scan, ScanError> {
+    check_directory_with(directory, mount_point, &is_mount_point)?;
     let mut scan = Scan {
-        mount_point: find_mount_point(directory),
+        mount_point: find_mount_point(directory, &is_mount_point)?,
         ..Scan::default()
     };
-    let relative = |path: &Path| path.strip_prefix(directory).unwrap_or(path).to_owned();
+    // Names have to be UTF-8. What can't be read is spelled the same way, or
+    // the documents in it wouldn't be recognized.
+    let relative = |path: &Path| {
+        let path = path.strip_prefix(directory).unwrap_or(path);
+        path.to_string_lossy().into_owned()
+    };
     let is_shown = |entry: &DirEntry| entry.depth() == 0 || !is_hidden(entry);
     for entry in WalkDir::new(directory).into_iter().filter_entry(is_shown) {
         match entry {
             Ok(entry) if entry.file_type().is_file() && is_document(entry.path()) => {
-                let name = relative(entry.path()).to_string_lossy().into_owned();
-                scan.names.insert(name.into());
+                scan.names.insert(relative(entry.path()).into());
             }
             Ok(_) => {}
             // An empty path stands for the whole directory.
             Err(error) => scan
                 .unreadable
-                .push(error.path().map(relative).unwrap_or_default()),
+                .push(error.path().map(relative).unwrap_or_default().into()),
         }
     }
-    // The drive may have been unmounted in the meantime.
-    check_directory(directory, scan.mount_point.as_deref())?;
+    // The drive may have been unmounted in the meantime. If that was before its
+    // mount point was looked up, only the previous one tells.
+    for mount_point in [mount_point, scan.mount_point.as_deref()] {
+        check_directory_with(directory, mount_point, &is_mount_point)?;
+    }
     Ok(scan)
 }
 
@@ -141,16 +165,19 @@ fn is_document(path: &Path) -> bool {
 /// The folder at which the drive with `path` is mounted. This is only known on
 /// Unix; elsewhere, directories on a missing drive aren't found.
 #[cfg(unix)]
-fn find_mount_point(path: &Path) -> Option<SharedString> {
+fn find_mount_point(
+    path: &Path,
+    is_mount_point: impl Fn(&Path) -> bool,
+) -> io::Result<Option<SharedString>> {
     // The mount point is above what links lead to rather than above the links.
-    let path = path.canonicalize().ok()?;
-    let mount_point = path.ancestors().find(|path| is_mount_point(path))?;
-    Some(mount_point.to_string_lossy().into_owned().into())
+    let path = path.canonicalize()?;
+    let mount_point = path.ancestors().find(|path| is_mount_point(path));
+    Ok(mount_point.map(|path| path.to_string_lossy().into_owned().into()))
 }
 
 #[cfg(not(unix))]
-fn find_mount_point(_: &Path) -> Option<SharedString> {
-    None
+fn find_mount_point(_: &Path, _: impl Fn(&Path) -> bool) -> io::Result<Option<SharedString>> {
+    Ok(None)
 }
 
 /// Whether `path` is on another device than the folder it's in.
@@ -298,7 +325,60 @@ mod tests {
         assert!(is_mount_point(Path::new("/proc")));
         assert!(!is_mount_point(Path::new("/proc/self")));
         assert!(!is_mount_point(Path::new("/missing")));
-        let found = find_mount_point(Path::new("/proc/sys/kernel"));
-        assert_eq!(found, Some("/proc".into()));
+        let found = find_mount_point(Path::new("/proc/sys/kernel"), is_mount_point);
+        assert_eq!(found.unwrap(), Some("/proc".into()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scans_do_not_delete_documents_they_cannot_read() {
+        use std::{
+            ffi::OsStr,
+            os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+        };
+
+        const LOCKED: u32 = 0o000;
+        const UNLOCKED: u32 = 0o700;
+        // The second name isn't valid UTF-8.
+        for name in [&b"sub"[..], b"caf\xE9"] {
+            let directory = directory_with(&["a.md"]);
+            let folder = directory.path().join(OsStr::from_bytes(name));
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("b.md"), "").unwrap();
+            let registered = scan(directory.path(), None).unwrap().names;
+            assert_eq!(registered.len(), 2);
+
+            fs::set_permissions(&folder, fs::Permissions::from_mode(LOCKED)).unwrap();
+            // Root can read everything.
+            let is_locked = fs::read_dir(&folder).is_err();
+            let scan = scan(directory.path(), None);
+            fs::set_permissions(&folder, fs::Permissions::from_mode(UNLOCKED)).unwrap();
+            let scan = scan.unwrap();
+            assert_eq!(scan.unreadable.len(), usize::from(is_locked));
+            assert_eq!(scan.changes(&registered), Changes::default());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drives_unmounted_during_a_scan_are_noticed() {
+        use std::cell::Cell;
+
+        // What an unmounted drive leaves behind.
+        let directory = directory_with(&[]);
+        let drive = directory.path().canonicalize().unwrap();
+        let mount_point = drive.to_str().unwrap();
+        // The drive goes missing right after the first time it's checked. When it
+        // was last seen there, that's before its mount point is looked up, and
+        // otherwise after.
+        for last_seen in [mount_point, "/"] {
+            let is_mounted = Cell::new(true);
+            let is_mount_point =
+                |path: &Path| path == Path::new("/") || (path == drive && is_mounted.take());
+            assert_eq!(
+                scan_with(&drive, Some(last_seen), is_mount_point),
+                Err(ScanError::NotMounted(mount_point.to_owned().into()))
+            );
+        }
     }
 }

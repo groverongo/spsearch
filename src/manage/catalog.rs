@@ -9,14 +9,16 @@ use gpui::{Rgba, SharedString, rgb};
 
 use super::item::MAX_TAGS;
 use crate::{
-    documents::{Scan, ScanError},
+    documents::{self, Scan, ScanError},
     store::{ItemRecord, Status, Store, Tag},
     theme,
 };
 
 /// All items, and all tags they can have.
 ///
-/// Errors are messages for the user, and leave the catalog unchanged.
+/// Errors are messages for the user. Changes that fail aren't made, but failed
+/// scans and processing leave a [`Check`], unlock the item and keep the documents
+/// saved until then.
 pub struct Catalog {
     items: Vec<Rc<ItemRecord>>,
     tags: Vec<Tag>,
@@ -30,7 +32,17 @@ pub struct Catalog {
     store: Box<dyn Store>,
 }
 
-pub type Check = Result<Pending, ScanError>;
+pub type Check = Result<Pending, CheckError>;
+
+/// Why it isn't known how an item's documents differ from the registered ones.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CheckError {
+    /// The directory couldn't be scanned.
+    Scan(ScanError),
+    /// The directory was scanned, but the store failed. This is a message for
+    /// the user.
+    Store(SharedString),
+}
 
 /// How much an item's documents on disk differ from the registered ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -141,9 +153,19 @@ impl Catalog {
         !self.is_processing(path) && self.item(path).is_some_and(|item| !is_disabled(item))
     }
 
+    /// Prepares a scan of the item at `path`, to run on another thread.
+    pub fn scan_job(
+        &self,
+        path: &str,
+    ) -> impl FnOnce() -> Result<Scan, ScanError> + Send + 'static {
+        let mount_point = self.item(path).and_then(|item| item.mount_point.clone());
+        let path = PathBuf::from(path);
+        move || documents::scan(&path, mount_point.as_deref())
+    }
+
     /// Keeps the result of scanning the item at `path`. It's idle if there are
     /// documents to register or remove, and enabled if there are none. If it
-    /// couldn't be scanned, its status stays.
+    /// couldn't be scanned, or the result couldn't be saved, its status stays.
     pub fn apply_scan(
         &mut self,
         path: &str,
@@ -163,6 +185,16 @@ impl Catalog {
             return Ok(());
         }
         self.set_status(path, status)
+            .map_err(|message| self.fail_check(path, message))
+    }
+
+    /// Keeps that the store failed while checking the item at `path`, so that its
+    /// row doesn't look up to date. Without any check, it would be scanned again
+    /// right away.
+    fn fail_check(&mut self, path: &str, message: SharedString) -> SharedString {
+        let error = CheckError::Store(message.clone());
+        self.checks.insert(path.to_owned().into(), Err(error));
+        message
     }
 
     /// Finds what has to be done for the item at `path` to match `scan`, and
@@ -176,20 +208,25 @@ impl Catalog {
         let scan = match scan {
             Ok(scan) => scan,
             Err(error) => {
-                self.checks.insert(item.path.clone(), Err(error.clone()));
+                let failed = CheckError::Scan(error.clone());
+                self.checks.insert(item.path.clone(), Err(failed));
                 return Ok(Err(error));
             }
         };
         let title = item.title.clone();
         let couldnt_check =
-            |error: io::Error| format!("Couldn't check the documents of {title}: {error}");
-        let registered = self.store.documents(path).map_err(|error| {
-            let message = couldnt_check(error);
-            // Otherwise it would be scanned again right away.
-            let failed = ScanError::Unreadable(message.clone().into());
-            self.checks.insert(item.path.clone(), Err(failed));
-            message
-        })?;
+            |error: io::Error| format!("Couldn't check the documents of {title}: {error}").into();
+        let registered = match self.store.documents(path) {
+            Ok(registered) => registered,
+            Err(error) => return Err(self.fail_check(path, couldnt_check(error))),
+        };
+        if item.mount_point != scan.mount_point {
+            let mount_point = scan.mount_point.as_deref();
+            if let Err(error) = self.store.set_mount_point(path, mount_point) {
+                return Err(self.fail_check(path, couldnt_check(error)));
+            }
+            Rc::make_mut(item).mount_point = scan.mount_point.clone();
+        }
 
         let changes = scan.changes(&registered);
         let pending = Pending {
@@ -209,12 +246,6 @@ impl Catalog {
         // Another instance may have changed them.
         if item.document_count != registered.len() {
             Rc::make_mut(item).document_count = registered.len();
-        }
-        if item.mount_point != scan.mount_point {
-            self.store
-                .set_mount_point(path, scan.mount_point.as_deref())
-                .map_err(couldnt_check)?;
-            Rc::make_mut(item).mount_point = scan.mount_point;
         }
         Ok(Ok(processing))
     }
@@ -565,7 +596,8 @@ mod tests {
                 .apply_scan("/mnt/a", Err(not_mounted.clone()))
                 .unwrap();
             assert_eq!(catalog.items(), before);
-            assert_eq!(catalog.check("/mnt/a"), Some(&Err(not_mounted.clone())));
+            let failed = CheckError::Scan(not_mounted.clone());
+            assert_eq!(catalog.check("/mnt/a"), Some(&Err(failed)));
         }
 
         // The drive can also go missing right before processing.
@@ -578,6 +610,29 @@ mod tests {
         catalog.apply_scan("/mnt/a", Ok(mounted(&["1"]))).unwrap();
         assert_eq!(catalog.items()[0].status, Status::Enabled);
         assert_saved(&mut catalog);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scans_know_where_the_drive_was_mounted() {
+        // Nothing is mounted here, so it's what an unmounted drive leaves behind.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_str().unwrap();
+        let mut catalog = Catalog::load(SqliteStore::in_memory()).unwrap();
+        let added = ItemRecord {
+            path: path.to_owned().into(),
+            ..idle_item("A", "")
+        };
+        catalog.add_item(added).unwrap();
+        assert!(catalog.scan_job(path)().is_ok());
+
+        let mounted = Scan {
+            mount_point: Some(path.to_owned().into()),
+            ..Scan::default()
+        };
+        catalog.apply_scan(path, Ok(mounted)).unwrap();
+        let not_mounted = ScanError::NotMounted(path.to_owned().into());
+        assert_eq!(catalog.scan_job(path)(), Err(not_mounted));
     }
 
     #[test]
@@ -776,5 +831,66 @@ mod tests {
         assert_eq!(pending.new, 2);
         assert_eq!(catalog.items(), before);
         assert!(catalog.tags().is_empty());
+    }
+
+    #[test]
+    fn scans_that_cannot_be_saved_are_not_shown_as_up_to_date() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Broken {
+            Documents,
+            MountPoint,
+            Status,
+        }
+        impl Broken {
+            fn fail_if(self, broken: Self) -> io::Result<()> {
+                if self == broken {
+                    return Err(io::Error::other("database is locked"));
+                }
+                Ok(())
+            }
+        }
+        impl Store for Broken {
+            fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
+                Ok((vec![item("A", "/a")], Vec::new()))
+            }
+            fn add_item(&mut self, _: &ItemRecord) -> io::Result<()> {
+                Ok(())
+            }
+            fn add_tag(&mut self, _: &Tag) -> io::Result<()> {
+                Ok(())
+            }
+            fn edit_item(&mut self, _: &str, _: &str, _: &[SharedString]) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_status(&mut self, _: &str, _: Status) -> io::Result<()> {
+                self.fail_if(Self::Status)
+            }
+            fn set_mount_point(&mut self, _: &str, _: Option<&str>) -> io::Result<()> {
+                self.fail_if(Self::MountPoint)
+            }
+            fn documents(&mut self, _: &str) -> io::Result<HashSet<SharedString>> {
+                self.fail_if(Self::Documents).map(|()| HashSet::new())
+            }
+            fn add_document(&mut self, _: &str, _: &str) -> io::Result<()> {
+                Ok(())
+            }
+            fn remove_document(&mut self, _: &str, _: &str) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for broken in [Broken::Documents, Broken::MountPoint, Broken::Status] {
+            let mut catalog = Catalog::load(broken).unwrap();
+            let found = Scan {
+                mount_point: Some("/".into()),
+                ..scan(&["1"]).unwrap()
+            };
+            let error = catalog.apply_scan("/a", Ok(found)).unwrap_err();
+            assert!(error.contains("database is locked"), "{error}");
+            assert_eq!(catalog.items()[0].status, Status::Enabled);
+            // The row says why, and it isn't scanned again right away.
+            let check = catalog.check("/a");
+            assert_eq!(check, Some(&Err(CheckError::Store(error))));
+        }
     }
 }

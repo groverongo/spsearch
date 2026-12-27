@@ -1,14 +1,14 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba, Role,
-    StatefulInteractiveElement, Styled, Window, div, rgb,
+    App, ClickEvent, FocusHandle, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba,
+    Role, StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 use jiff::tz::TimeZone;
 
 use super::{
     DATE_TIME_FORMAT,
-    catalog::{Catalog, Check},
+    catalog::{Catalog, Check, CheckError},
     tag::tag_badge,
 };
 use crate::{
@@ -75,6 +75,8 @@ impl Status {
 #[derive(IntoElement)]
 pub struct Item {
     record: Rc<ItemRecord>,
+    /// Contains the focus while one of the buttons has it.
+    focus: FocusHandle,
     tag_colors: Vec<Rgba>,
     check: Option<Check>,
     /// Locks the buttons that change the item.
@@ -90,6 +92,7 @@ impl Item {
     /// `on_edit` to edit it, and `on_toggle` to disable it or to enable it again.
     pub fn new(
         record: Rc<ItemRecord>,
+        focus: FocusHandle,
         catalog: &Catalog,
         on_process: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -102,6 +105,7 @@ impl Item {
             check: catalog.check(&record.path).cloned(),
             processing: catalog.is_processing(&record.path),
             record,
+            focus,
             on_process: Box::new(on_process),
             on_open: Box::new(on_open),
             on_edit: Box::new(on_edit),
@@ -134,10 +138,11 @@ fn describe_problem(check: &Check) -> Option<String> {
             let folders = counted(pending.unreadable, "subfolder");
             Some(format!("{folders} couldn't be read"))
         }
-        Err(ScanError::NotMounted(mount_point)) => {
+        Err(CheckError::Scan(ScanError::NotMounted(mount_point))) => {
             Some(format!("Drive not mounted: mount {mount_point} to process"))
         }
-        Err(error) => Some(error.to_string()),
+        Err(CheckError::Scan(error)) => Some(error.to_string()),
+        Err(CheckError::Store(message)) => Some(message.to_string()),
     }
 }
 
@@ -170,7 +175,9 @@ impl RenderOnce for Item {
         .collect::<Vec<_>>()
         .join(". ");
         let icon = match self.check {
-            Some(Err(ScanError::NotMounted(_))) => Icon::new(NOT_MOUNTED_ICON, theme::ERROR),
+            Some(Err(CheckError::Scan(ScanError::NotMounted(_)))) => {
+                Icon::new(NOT_MOUNTED_ICON, theme::ERROR)
+            }
             _ => record.status.icon(),
         };
         let created_at = record
@@ -230,6 +237,9 @@ impl RenderOnce for Item {
             .role(Role::ListItem)
             .aria_label(record.title.clone())
             .aria_description(description)
+            .track_focus(&self.focus)
+            // Clicking the row itself doesn't take the focus from elsewhere.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .flex()
             // Lists don't stretch their rows.
             .w_full()
@@ -308,7 +318,11 @@ mod tests {
         };
         for (registered, check, expected) in [
             (3, None, "3 registered"),
-            (3, Some(Err(ScanError::NotFound)), "3 registered"),
+            (
+                3,
+                Some(Err(CheckError::Scan(ScanError::NotFound))),
+                "3 registered",
+            ),
             (0, pending(0, 0), "0 / 0 registered"),
             (3, pending(0, 0), "3 / 3 registered"),
             (3, pending(2, 0), "3 / 5 registered"),
@@ -326,16 +340,20 @@ mod tests {
                 ..Pending::default()
             })
         };
-        let not_mounted = Err(ScanError::NotMounted("/mnt".into()));
+        let failed_scan = |error| Err(CheckError::Scan(error));
         for (check, expected) in [
             (unreadable(0), None),
             (unreadable(1), Some("1 subfolder couldn't be read")),
             (unreadable(2), Some("2 subfolders couldn't be read")),
             (
-                not_mounted,
+                failed_scan(ScanError::NotMounted("/mnt".into())),
                 Some("Drive not mounted: mount /mnt to process"),
             ),
-            (Err(ScanError::NotFound), Some("Folder not found")),
+            (failed_scan(ScanError::NotFound), Some("Folder not found")),
+            (
+                Err(CheckError::Store("Database is locked".into())),
+                Some("Database is locked"),
+            ),
         ] {
             assert_eq!(describe_problem(&check).as_deref(), expected);
         }

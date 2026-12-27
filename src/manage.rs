@@ -6,7 +6,8 @@ mod item_form;
 mod tag;
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
+    ops::Range,
     path::Path,
     rc::Rc,
     time::{Duration, Instant},
@@ -14,7 +15,7 @@ use std::{
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ListAlignment, ListState, ParentElement, Render, Role, SharedString,
+    ListAlignment, ListOffset, ListState, ParentElement, Render, Role, SharedString,
     StatefulInteractiveElement, Styled, Task, Window, div, list, prelude::FluentBuilder, px, rgb,
 };
 use jiff::tz::TimeZone;
@@ -39,8 +40,8 @@ const PROCESSING_SLICE: Duration = Duration::from_millis(8);
 const PROCESSING_PAUSE: Duration = Duration::from_millis(4);
 /// How many directories to scan at the same time.
 const MAX_SCANS: usize = 4;
-/// How far beyond the visible part of the list to draw rows, so that Tab can
-/// reach the next ones.
+/// How far beyond the visible part of the list to measure rows. They aren't
+/// drawn, but scrolling to the next one with Tab takes its height.
 const LIST_OVERDRAW: f32 = 200.0;
 const TAG_LIST_WIDTH: f32 = 260.0;
 const TAG_LIST_MAX_HEIGHT: f32 = 280.0;
@@ -64,6 +65,10 @@ pub struct Manage {
     /// The items that match the filter, as last drawn.
     shown: Vec<Rc<ItemRecord>>,
     list: ListState,
+    /// Contains the focus while a button of the row has it, by path.
+    row_focus: HashMap<SharedString, FocusHandle>,
+    /// What had the focus when the page was last drawn.
+    last_focus: Option<FocusHandle>,
     /// Paths of the items to scan, starting with the most urgent. Those in view
     /// move to the front when they're drawn.
     scan_queue: VecDeque<SharedString>,
@@ -101,6 +106,8 @@ impl Manage {
             error: None,
             shown: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
+            row_focus: HashMap::new(),
+            last_focus: None,
             scan_queue: VecDeque::new(),
             scanning: HashSet::new(),
         };
@@ -170,15 +177,8 @@ impl Manage {
 
     /// Looks for the documents of the item at `path`, without blocking.
     fn scan(&self, path: &SharedString, cx: &Context<Self>) -> Task<Result<Scan, ScanError>> {
-        let mount_point = self.mount_point(path, cx);
-        let path = path.clone();
-        cx.background_executor()
-            .spawn(async move { documents::scan(Path::new(path.as_str()), mount_point.as_deref()) })
-    }
-
-    fn mount_point(&self, path: &SharedString, cx: &Context<Self>) -> Option<SharedString> {
-        let item = self.catalog.read(cx).item(path)?;
-        item.mount_point.clone()
+        let scan = self.catalog.read(cx).scan_job(path);
+        cx.background_executor().spawn(async move { scan() })
     }
 
     /// Every filter change goes through here, so this is the place to request
@@ -257,7 +257,8 @@ impl Manage {
     fn open_folder(&mut self, path: SharedString, cx: &mut Context<Self>) {
         self.error = None;
         cx.notify();
-        let mount_point = self.mount_point(&path, cx);
+        let item = self.catalog.read(cx).item(&path);
+        let mount_point = item.and_then(|item| item.mount_point.clone());
         let checked =
             cx.background_executor().spawn({
                 let path = path.clone();
@@ -485,10 +486,15 @@ impl Manage {
         let after = old.iter().rev().zip(new.iter().rev());
         let after = after.take_while(same_path).count();
         if old.len() > after || new.len() > after {
-            self.list
-                .splice(before..self.shown.len() - after, new.len() - after);
+            let focus = new[..new.len() - after].iter().map(|item| {
+                let focus = self.row_focus.entry(item.path.clone());
+                Some(focus.or_insert_with(|| cx.focus_handle()).clone())
+            });
+            replace_rows(&self.list, before..self.shown.len() - after, focus);
         } else {
-            // Rows can only get another height from these.
+            // These change a row's height. So does a problem with its directory,
+            // but rows in view are measured whenever they're drawn, and others
+            // can wait until then.
             for (index, (old, new)) in self.shown.iter().zip(&shown).enumerate() {
                 if old.title != new.title || old.tags != new.tags {
                     self.list.remeasure_items(index..index + 1);
@@ -498,9 +504,39 @@ impl Manage {
         self.shown = shown;
     }
 
+    /// Scrolls to the row with the focus after the keyboard moved it there. The
+    /// rows next to it are shown too, as Tab only reaches what is drawn.
+    fn follow_focus(&mut self, window: &Window, cx: &Context<Self>) {
+        let focused = window.focused(cx);
+        if focused == self.last_focus {
+            return;
+        }
+        self.last_focus = focused;
+        // Rows mustn't move while they're being clicked.
+        if !window.last_input_was_keyboard() {
+            return;
+        }
+        let has_focus = |item: &Rc<ItemRecord>| {
+            let focus = self.row_focus.get(&item.path);
+            focus.is_some_and(|focus| focus.contains_focused(window, cx))
+        };
+        let Some(index) = self.shown.iter().position(has_focus) else {
+            return;
+        };
+        let previous = index.saturating_sub(1);
+        if previous <= self.list.logical_scroll_top().item_ix {
+            self.list.scroll_to_reveal_item(previous);
+        }
+        let next = (index + 1).min(self.shown.len() - 1);
+        self.list.scroll_to_reveal_item(next);
+    }
+
     /// Only called for rows in view, or close to it.
     fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(item) = self.shown.get(index).cloned() else {
+            return div().into_any_element();
+        };
+        let Some(focus) = self.row_focus.get(&item.path).cloned() else {
             return div().into_any_element();
         };
         if let Some(position) = self.scan_queue.iter().position(|path| *path == item.path)
@@ -518,13 +554,30 @@ impl Manage {
             cx.listener(move |this, _, window, cx| this.open_form(Some(&edited), window, cx));
         let path = item.path.clone();
         let toggle = cx.listener(move |this, _, _, cx| this.toggle_disabled(&path, cx));
-        Item::new(item, self.catalog.read(cx), process, open, edit, toggle).into_any_element()
+        let catalog = self.catalog.read(cx);
+        Item::new(item, focus, catalog, process, open, edit, toggle).into_any_element()
+    }
+}
+
+/// Replaces the `old` rows of the list by one for each `focus`. The list keeps
+/// its first visible row in place, so at the top, new rows would end up above it.
+fn replace_rows(
+    list: &ListState,
+    old: Range<usize>,
+    focus: impl IntoIterator<Item = Option<FocusHandle>>,
+) {
+    let top = ListOffset::default();
+    let was_at_top = list.logical_scroll_top() == top;
+    list.splice_focusable(old, focus);
+    if was_at_top {
+        list.scroll_to(top);
     }
 }
 
 impl Render for Manage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_shown(cx);
+        self.follow_focus(window, cx);
         let rows = list(
             self.list.clone(),
             cx.processor(|this, index, _, cx| this.render_row(index, cx)),
@@ -596,5 +649,31 @@ impl Render for Manage {
                     )
                     .children(self.form.clone()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_rows_are_visible_at_the_top_of_the_list() {
+        let list = ListState::new(3, ListAlignment::Top, px(LIST_OVERDRAW));
+        let scroll_to = |item_ix| {
+            list.scroll_to(ListOffset {
+                item_ix,
+                ..ListOffset::default()
+            });
+        };
+        // As after scrolling down and back up.
+        scroll_to(0);
+        replace_rows(&list, 0..0, [None]);
+        assert_eq!(list.item_count(), 4);
+        assert_eq!(list.logical_scroll_top().item_ix, 0);
+
+        // Further down, the same rows stay in view.
+        scroll_to(2);
+        replace_rows(&list, 0..0, [None]);
+        assert_eq!(list.logical_scroll_top().item_ix, 3);
     }
 }
