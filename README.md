@@ -21,7 +21,18 @@ Each directory has a status:
 
 Next to its path, each row shows how many of the documents in the directory are registered, such as "2 / 4 registered". Registered documents that were deleted from the directory are counted separately.
 
-**Process** registers new documents and removes deleted ones. For now, only their names are saved. Each document is saved on its own, so if the app closes halfway, press **Process** again to continue with the rest.
+**Process** registers new documents and removes deleted ones. To register a document, the app:
+
+1. Reads its text and splits it into chunks of up to 2,000 characters, which overlap a little.
+2. Embeds each chunk, which means turning it into numbers that can be compared to find similar text. This uses [Gemini Embedding 2](https://ai.google.dev/gemini-api/docs/embeddings).
+3. Saves the document's name, its chunks and their embeddings.
+
+Each document is saved on its own, so if the app closes or embedding fails halfway, press **Process** again to continue with the rest. A document that can't be read is skipped, and its directory stays idle.
+
+> [!IMPORTANT]
+> Processing sends the names and text of your documents to Google. On the free tier of the Gemini API, Google may use them to improve its products. See the [pricing page](https://ai.google.dev/gemini-api/docs/pricing) for details and costs.
+
+The app doesn't notice yet when a registered document is edited, so its chunks stay as they were. To update them, disable the directory, enable it again and process it.
 
 The app checks directories when it starts, when you add or re-enable one, after processing, and when you return to its window.
 
@@ -31,12 +42,14 @@ If a directory's drive isn't mounted, its row says so. The directory keeps its s
 
 ## Getting started
 
-You need Rust 1.100 or later and a C compiler, which builds the bundled SQLite.
+You need Rust 1.100 or later and a C compiler, which builds the bundled SQLite and the encryption for connections.
 
 ```sh
 cargo run     # uses your own database, which starts empty
-cargo mock    # uses sample data; nothing is saved
+cargo mock    # uses sample data; nothing is saved or sent
 ```
+
+To process directories with `cargo run`, set `GEMINI_API_KEY` to a [Gemini API key](https://aistudio.google.com/apikey) first. The app reads it when it starts. If you open the app from a desktop launcher, the variable has to be set for your whole session, not only in a terminal.
 
 ## Where data is kept
 
@@ -60,11 +73,14 @@ erDiagram
     directories ||--o{ directory_tags : has
     tags ||--o{ directory_tags : "is used in"
     directories ||--o{ documents : contains
+    documents ||--o{ chunks : "is split into"
 ```
+
+The chunks of a document are kept in order, with their text and embedding. `approach` says how the embedding was made, such as `gemini-embedding-2/768`, as only embeddings made the same way can be compared.
 
 ### Changing the database schema
 
-The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0005_add_notes.up.sql`, which makes the change, and `migrations/0005_add_notes.down.sql`, which undoes it.
+The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0006_add_notes.up.sql`, which makes the change, and `migrations/0006_add_notes.down.sql`, which undoes it.
 
 The app uses [sqlx](https://github.com/launchbadge/sqlx) for this. Never edit a migration that's already committed, not even its comments, because the app refuses to open databases that ran the previous version of it.
 
@@ -89,17 +105,20 @@ cargo clippy --features mock
 cargo test
 ```
 
+To check that Gemini still works as expected, set `GEMINI_API_KEY` and run `cargo test live -- --ignored`. This sends two short sentences to it.
+
 | Path | Contents |
 |---|---|
-| `src/domain/` | Items, tags, documents and filters, and their rules |
+| `src/domain/` | Items, tags, documents, chunks and filters, and their rules |
 | `src/application/` | What the app can do, and the traits for what it needs from outside |
 | `src/adapters/ui.rs`, `src/adapters/ui/` | The window, the pages and shared interface components |
 | `src/adapters/sqlite.rs`, `src/adapters/mock.rs` | The providers that keep data |
-| `src/adapters/disk.rs` | Finding documents on disk |
+| `src/adapters/disk.rs` | Finding and reading documents on disk |
+| `src/adapters/gemini.rs` | Embedding text with Gemini |
 | `src/main.rs` | Choosing the adapters, and the `migrate` command |
 | `migrations/` | The database schema |
 | `mock/` | Sample data |
 
-The code follows hexagonal architecture: `domain` and `application` don't depend on GPUI, SQLite or the file system, and only `adapters` do.
+The code follows hexagonal architecture: `domain` and `application` don't depend on GPUI, SQLite, Gemini or the file system, and only `adapters` do.
 
 `CLAUDE.md` describes the architecture and conventions in more detail.
