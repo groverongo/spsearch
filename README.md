@@ -1,4 +1,4 @@
-<img src="assets/app/spsearch.png" alt="SPSearch's icon" width="128">
+![SPSearch banner](docs/banner.jpeg)
 
 # SPSearch
 
