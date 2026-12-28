@@ -26,9 +26,11 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// Takes the place of the key in messages from Gemini.
 const HIDDEN_KEY: &str = "[hidden]";
 /// How long to wait before trying again when Gemini is busy, which doubles each
-/// time. Altogether that's just over a minute, as limits apply per minute.
+/// time.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRIES: u32 = 5;
+/// How many times to try again after hitting Gemini's rate limit (429).
+const RATE_LIMIT_RETRIES: u32 = 1;
 
 /// Embeds text with Google's Gemini Embedding 2, which sends it to Google.
 pub struct Gemini {
@@ -204,6 +206,7 @@ impl Gemini {
     fn embed_batch(&self, key: &str, request: &BatchRequest) -> io::Result<Vec<Vec<f32>>> {
         let mut delay = self.retry_delay;
         let mut retries = 0;
+        let mut rate_limit_retries = 0;
         loop {
             let result = {
                 let _permit = self.limiter.acquire();
@@ -214,15 +217,18 @@ impl Gemini {
                     .send_json(request)
                     .map_err(unreachable)?;
                 let status = response.status();
-                if !is_temporary(status) || retries == MAX_RETRIES {
+                if can_retry(status, retries, rate_limit_retries) {
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        rate_limit_retries += 1;
+                    }
+                    None
+                } else {
                     Some(read_response(
                         status,
                         response.body_mut(),
                         key,
                         request.requests.len(),
                     ))
-                } else {
-                    None
                 }
             };
             if let Some(result) = result {
@@ -247,7 +253,12 @@ fn read_response(
         // Some messages say which key was refused.
         let reason = reason.replace(key, HIDDEN_KEY);
         let reason = reason.trim_end_matches('.');
-        return Err(io::Error::other(format!("Gemini refused it: {reason}")));
+        let message = if status == StatusCode::TOO_MANY_REQUESTS {
+            format!("Gemini rate limit reached (429), even after retrying once: {reason}")
+        } else {
+            format!("Gemini refused it: {reason}")
+        };
+        return Err(io::Error::other(message));
     }
     let unexpected = || io::Error::other("Gemini sent an unexpected response");
     let response: BatchResponse = body.read_json().map_err(|error| match error {
@@ -311,9 +322,17 @@ fn find_key(
     })
 }
 
-/// Whether the same request may work later.
-fn is_temporary(status: StatusCode) -> bool {
-    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+/// Whether the same request may work later. Rate limits are only retried once,
+/// so the user is told instead of waiting through many backoffs.
+fn can_retry(status: StatusCode, retries: u32, rate_limit_retries: u32) -> bool {
+    if retries >= MAX_RETRIES {
+        return false;
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        rate_limit_retries < RATE_LIMIT_RETRIES
+    } else {
+        status.is_server_error()
+    }
 }
 
 impl Embedder for Gemini {
@@ -509,10 +528,30 @@ mod tests {
         assert_eq!(gemini.embed("a", &texts(1)).unwrap().len(), 1);
         assert_eq!(server.join().unwrap().len(), 3);
 
-        let attempts = MAX_RETRIES as usize + 1;
+        // Rate limits (429) are only retried once, then processing stops with a message.
+        let attempts = RATE_LIMIT_RETRIES as usize + 1;
         let (gemini, server) = serve((0..attempts).map(|_| busy()).collect());
         let error = gemini.embed("a", &texts(1)).unwrap_err().to_string();
-        assert_eq!(error, "Gemini refused it: Quota exceeded");
+        assert_eq!(
+            error,
+            "Gemini rate limit reached (429), even after retrying once: Quota exceeded"
+        );
+        assert_eq!(server.join().unwrap().len(), attempts);
+
+        // A single 429 that clears on retry still succeeds.
+        let (gemini, server) = serve(vec![busy(), embeddings(0..1)]);
+        assert_eq!(gemini.embed("a", &texts(1)).unwrap().len(), 1);
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        // Server errors keep using the full retry budget.
+        let attempts = MAX_RETRIES as usize + 1;
+        let (gemini, server) = serve(
+            (0..attempts)
+                .map(|_| failure(503, "Unavailable."))
+                .collect(),
+        );
+        let error = gemini.embed("a", &texts(1)).unwrap_err().to_string();
+        assert_eq!(error, "Gemini refused it: Unavailable");
         assert_eq!(server.join().unwrap().len(), attempts);
 
         let (gemini, server) = serve(vec![failure(400, "API key not valid.")]);
