@@ -6,8 +6,8 @@ The app is at an early stage. It has four pages:
 
 - **Manage** lists your directories. You can add directories and tags, edit a directory's title and tags, process idle directories, disable directories and enable them again, and filter the list by status, tag and creation date.
 - **Ask** finds the documents that fit a request best. See [Searching](#searching).
-- **Settings** has your Gemini API key and how many documents a search returns, under **Semantic**.
-- **History** is a placeholder for now.
+- **Settings** has your Gemini API key, how many documents a search returns, and how many past queries History loads at a time, under **Semantic**.
+- **History** lists what you searched for, with how many documents each search found and when. Click one to see its results as they were then, without searching again. Searches are saved on your computer, unencrypted, and can't be deleted in the app yet.
 
 ## Documents
 
@@ -110,7 +110,7 @@ The chunks of a document are kept in order, each with its embedding and where it
 
 ### Changing the database schema
 
-The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0008_add_notes.up.sql`, which makes the change, and `migrations/0008_add_notes.down.sql`, which undoes it.
+The app updates the database when it starts, using the SQL files in `migrations/`. To change the schema, add two files with the next number: `migrations/0009_add_notes.up.sql`, which makes the change, and `migrations/0009_add_notes.down.sql`, which undoes it.
 
 The app uses [sqlx](https://github.com/launchbadge/sqlx) for this. Never edit a migration that's already committed, not even its comments, because the app refuses to open databases that ran the previous version of it.
 

@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::{
     application::ports::{ChunksJob, Embedder, SavedChunk, Store},
-    domain::{Color, Document, ItemRecord, Status, Tag},
+    domain::{Color, Document, DocumentMatch, ItemRecord, QueryId, SavedQuery, Status, Tag},
 };
 
 const ITEMS: &[u8] = include_bytes!("../../mock/items.json");
@@ -27,6 +27,9 @@ pub struct MockStore {
     documents: HashMap<String, Documents>,
     api_key: Option<String>,
     result_limit: Option<usize>,
+    /// Starting with the first one, with the documents that each one found.
+    queries: Vec<(SavedQuery, Vec<DocumentMatch>)>,
+    query_batch_size: Option<usize>,
 }
 
 /// Each document, by name, with the approach of its embeddings.
@@ -138,6 +141,8 @@ impl MockStore {
             documents,
             api_key: None,
             result_limit: None,
+            queries: Vec::new(),
+            query_batch_size: None,
         }
     }
 
@@ -150,6 +155,8 @@ impl MockStore {
             documents: HashMap::new(),
             api_key: None,
             result_limit: None,
+            queries: Vec::new(),
+            query_batch_size: None,
         }
     }
 
@@ -253,6 +260,47 @@ impl Store for MockStore {
 
     fn set_result_limit(&mut self, limit: usize) -> io::Result<()> {
         self.result_limit = Some(limit);
+        Ok(())
+    }
+
+    fn add_query(
+        &mut self,
+        text: &str,
+        created_at: Timestamp,
+        found: &[DocumentMatch],
+    ) -> io::Result<QueryId> {
+        for document in found {
+            self.item_mut(&document.directory)?;
+        }
+        let last = self.queries.last().map_or(0, |(query, _)| query.id.0);
+        let query = SavedQuery {
+            id: QueryId(last + 1),
+            text: text.to_owned(),
+            created_at,
+            document_count: found.len(),
+        };
+        let id = query.id;
+        self.queries.push((query, found.to_vec()));
+        Ok(id)
+    }
+
+    fn queries(&mut self, before: Option<QueryId>, limit: usize) -> io::Result<Vec<SavedQuery>> {
+        let queries = self.queries.iter().rev().map(|(query, _)| query);
+        let older = queries.filter(|query| before.is_none_or(|before| query.id < before));
+        Ok(older.take(limit).cloned().collect())
+    }
+
+    fn query_documents(&mut self, id: QueryId) -> io::Result<Vec<DocumentMatch>> {
+        let query = self.queries.iter().find(|(query, _)| query.id == id);
+        Ok(query.map(|(_, found)| found.clone()).unwrap_or_default())
+    }
+
+    fn query_batch_size(&mut self) -> io::Result<Option<usize>> {
+        Ok(self.query_batch_size)
+    }
+
+    fn set_query_batch_size(&mut self, size: usize) -> io::Result<()> {
+        self.query_batch_size = Some(size);
         Ok(())
     }
 

@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt::Display,
     io,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -11,8 +12,9 @@ use jiff::Timestamp;
 
 use super::ports::{DocumentSource, Embedder, Store};
 use crate::domain::{
-    Chunk, Color, Contents, DEFAULT_RESULT_LIMIT, Document, ItemRecord, RESULT_LIMITS, Ranking,
-    ReadError, Scan, ScanError, Status, Tag, check_details, check_query, simplified_path, split,
+    Chunk, Color, Contents, DEFAULT_QUERY_BATCH_SIZE, DEFAULT_RESULT_LIMIT, Document,
+    DocumentMatch, ItemRecord, QUERY_BATCH_SIZES, QueryId, RESULT_LIMITS, Ranking, ReadError,
+    SavedQuery, Scan, ScanError, Status, Tag, check_details, check_query, simplified_path, split,
 };
 
 /// All items, and all tags they can have.
@@ -37,6 +39,12 @@ pub struct Catalog {
     has_api_key: bool,
     /// How many documents searches return.
     result_limit: usize,
+    /// The past queries loaded so far, starting with the last one.
+    history: Vec<Rc<SavedQuery>>,
+    /// Whether the store may have older ones.
+    has_more_history: bool,
+    /// How many of them are loaded at a time.
+    query_batch_size: usize,
 }
 
 /// What is needed to add an item.
@@ -137,6 +145,8 @@ impl Catalog {
         embedder.set_api_key(api_key.as_deref());
         let result_limit = store.result_limit()?;
         let result_limit = result_limit.filter(|limit| RESULT_LIMITS.contains(limit));
+        let query_batch_size = store.query_batch_size()?;
+        let query_batch_size = query_batch_size.filter(|size| QUERY_BATCH_SIZES.contains(size));
         Ok(Self {
             items: items.into_iter().map(Rc::new).collect(),
             tags,
@@ -147,6 +157,9 @@ impl Catalog {
             embedder: Arc::new(embedder),
             has_api_key: api_key.is_some(),
             result_limit: result_limit.unwrap_or(DEFAULT_RESULT_LIMIT),
+            history: Vec::new(),
+            has_more_history: true,
+            query_batch_size: query_batch_size.unwrap_or(DEFAULT_QUERY_BATCH_SIZE),
         })
     }
 
@@ -199,11 +212,7 @@ impl Catalog {
     /// Saves how many documents searches should return, from the next one on.
     /// `limit` is what the user entered.
     pub fn set_result_limit(&mut self, limit: &str) -> Result<(), String> {
-        let limit = limit.trim().parse().ok();
-        let Some(limit) = limit.filter(|limit| RESULT_LIMITS.contains(limit)) else {
-            let (first, last) = (RESULT_LIMITS.start(), RESULT_LIMITS.end());
-            return Err(format!("Enter a number from {first} to {last}"));
-        };
+        let limit = check_number(limit, RESULT_LIMITS)?;
         self.store
             .set_result_limit(limit)
             .map_err(|error| format!("Couldn't save the number of documents: {error}"))?;
@@ -239,6 +248,73 @@ impl Catalog {
                 .map_err(|error| format!("Couldn't search your documents: {error}"))?;
             Ok(ranking)
         })
+    }
+
+    /// The past queries loaded so far, starting with the last one. New ones are
+    /// added at the start, and [`Self::load_history`] adds older ones at the end.
+    pub fn history(&self) -> &[Rc<SavedQuery>] {
+        &self.history
+    }
+
+    /// Whether [`Self::load_history`] may find older queries.
+    pub fn has_more_history(&self) -> bool {
+        self.has_more_history
+    }
+
+    /// Loads the next few past queries.
+    pub fn load_history(&mut self) -> Result<(), String> {
+        let last = self.history.last().map(|query| query.id);
+        let older = self
+            .store
+            .queries(last, self.query_batch_size)
+            .map_err(|error| format!("Couldn't load the history: {error}"))?;
+        self.has_more_history = older.len() == self.query_batch_size;
+        self.history.extend(older.into_iter().map(Rc::new));
+        Ok(())
+    }
+
+    /// Saves a finished search in the history. The query was sent at `created_at`.
+    pub fn record_query(
+        &mut self,
+        text: &str,
+        created_at: Timestamp,
+        found: &[DocumentMatch],
+    ) -> Result<(), String> {
+        let id = self
+            .store
+            .add_query(text, created_at, found)
+            .map_err(|error| format!("Couldn't save your request in the history: {error}"))?;
+        let query = SavedQuery {
+            id,
+            text: text.to_owned(),
+            created_at,
+            document_count: found.len(),
+        };
+        self.history.insert(0, Rc::new(query));
+        Ok(())
+    }
+
+    /// The documents that a past query found, as they were then.
+    pub fn query_documents(&mut self, id: QueryId) -> Result<Vec<DocumentMatch>, String> {
+        self.store
+            .query_documents(id)
+            .map_err(|error| format!("Couldn't load what this request found: {error}"))
+    }
+
+    /// How many past queries are loaded at a time.
+    pub fn query_batch_size(&self) -> usize {
+        self.query_batch_size
+    }
+
+    /// Saves how many past queries to load at a time, from the next time on.
+    /// `size` is what the user entered.
+    pub fn set_query_batch_size(&mut self, size: &str) -> Result<(), String> {
+        let size = check_number(size, QUERY_BATCH_SIZES)?;
+        self.store
+            .set_query_batch_size(size)
+            .map_err(|error| format!("Couldn't save the number of queries: {error}"))?;
+        self.query_batch_size = size;
+        Ok(())
     }
 
     /// The color of the tag called `name`, if there is one.
@@ -713,6 +789,17 @@ fn find_item<'a>(
         .iter_mut()
         .find(|item| item.path == path)
         .ok_or("This directory is no longer in the list".into())
+}
+
+/// Returns the number that the user `entered`, or a message for them.
+fn check_number(entered: &str, allowed: RangeInclusive<usize>) -> Result<usize, String> {
+    let number = entered.trim().parse().ok();
+    number
+        .filter(|number| allowed.contains(number))
+        .ok_or_else(|| {
+            let (first, last) = (allowed.start(), allowed.end());
+            format!("Enter a number from {first} to {last}")
+        })
 }
 
 #[cfg(test)]
@@ -1326,6 +1413,74 @@ mod tests {
     }
 
     #[test]
+    fn query_batch_sizes_are_saved_if_they_are_in_range() {
+        let mut catalog = empty_catalog();
+        assert_eq!(catalog.query_batch_size(), DEFAULT_QUERY_BATCH_SIZE);
+        for (entered, size) in [(" 10 ", 10), ("200", 200)] {
+            catalog.set_query_batch_size(entered).unwrap();
+            assert_eq!(catalog.query_batch_size(), size);
+            assert_eq!(catalog.store.query_batch_size().unwrap(), Some(size));
+        }
+        for refused in ["", "9", "201", "ten"] {
+            assert!(catalog.set_query_batch_size(refused).is_err(), "{refused}");
+            assert_eq!(catalog.query_batch_size(), 200);
+        }
+        let mut store = MockStore::empty();
+        store.set_query_batch_size(1).unwrap();
+        let size = catalog_from(store).query_batch_size();
+        assert_eq!(size, DEFAULT_QUERY_BATCH_SIZE);
+    }
+
+    #[test]
+    fn history_is_loaded_in_batches_without_gaps_or_repetitions() {
+        const SAVED: usize = 20;
+        let sent = Timestamp::UNIX_EPOCH;
+        let mut store = MockStore::empty();
+        for number in 0..SAVED {
+            store.add_query(&number.to_string(), sent, &[]).unwrap();
+        }
+        store.set_query_batch_size(10).unwrap();
+        let mut catalog = catalog_from(store);
+        let texts = |catalog: &Catalog| -> Vec<usize> {
+            let history = catalog.history().iter();
+            history.map(|query| query.text.parse().unwrap()).collect()
+        };
+        assert!(catalog.history().is_empty());
+
+        // Queries can be added before anything is loaded, and in between.
+        catalog.record_query("20", sent, &[]).unwrap();
+        assert_eq!(texts(&catalog), [20]);
+        catalog.load_history().unwrap();
+        catalog.record_query("21", sent, &[]).unwrap();
+        assert_eq!(texts(&catalog), (10..=21).rev().collect::<Vec<_>>());
+        assert!(catalog.has_more_history());
+        while catalog.has_more_history() {
+            catalog.load_history().unwrap();
+        }
+        assert_eq!(texts(&catalog), (0..=21).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn past_queries_keep_what_they_found() {
+        let mut catalog = empty_catalog();
+        catalog.add_item(idle_item("A", "/a")).unwrap();
+        process(&mut catalog, "/a", &["a cat", "the cat"]).unwrap();
+        let embedding = catalog.query_job("cat").unwrap()().unwrap();
+        let ranking = catalog.ranking_job(embedding)().unwrap();
+        let found = ranking.select(catalog.result_limit());
+        assert_eq!(found.len(), 2);
+        let sent = Timestamp::UNIX_EPOCH;
+        catalog.record_query("cat", sent, &found).unwrap();
+        catalog.toggle_disabled("/a").unwrap();
+
+        let query = Rc::clone(&catalog.history()[0]);
+        assert_eq!(query.document_count, 2);
+        assert_eq!(catalog.query_documents(query.id).unwrap(), found);
+        let saved = catalog.store.queries(None, 1).unwrap();
+        assert_eq!(saved, [(*query).clone()]);
+    }
+
+    #[test]
     fn failed_saves_change_nothing() {
         struct BrokenStore;
         impl Store for BrokenStore {
@@ -1369,6 +1524,26 @@ mod tests {
             fn set_result_limit(&mut self, _: usize) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
+            fn add_query(
+                &mut self,
+                _: &str,
+                _: Timestamp,
+                _: &[DocumentMatch],
+            ) -> io::Result<QueryId> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn queries(&mut self, _: Option<QueryId>, _: usize) -> io::Result<Vec<SavedQuery>> {
+                Err(io::Error::other("disk I/O error"))
+            }
+            fn query_documents(&mut self, _: QueryId) -> io::Result<Vec<DocumentMatch>> {
+                Err(io::Error::other("disk I/O error"))
+            }
+            fn query_batch_size(&mut self) -> io::Result<Option<usize>> {
+                Ok(None)
+            }
+            fn set_query_batch_size(&mut self, _: usize) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
             fn chunks_job(&self, _: &str) -> ChunksJob {
                 Box::new(|_| Err(io::Error::other("disk I/O error")))
             }
@@ -1382,6 +1557,14 @@ mod tests {
         assert!(catalog.has_api_key());
         assert!(catalog.set_result_limit("5").is_err());
         assert_eq!(catalog.result_limit(), DEFAULT_RESULT_LIMIT);
+        assert!(catalog.set_query_batch_size("10").is_err());
+        assert_eq!(catalog.query_batch_size(), DEFAULT_QUERY_BATCH_SIZE);
+        let sent = Timestamp::UNIX_EPOCH;
+        assert!(catalog.record_query("cat", sent, &[]).is_err());
+        assert!(catalog.load_history().is_err());
+        assert!(catalog.history().is_empty());
+        // So it can be tried again.
+        assert!(catalog.has_more_history());
         let error = catalog.ranking_job(Vec::new())().err().unwrap();
         assert_eq!(error, "Couldn't search your documents: disk I/O error");
         assert_eq!(key.lock().unwrap().as_deref(), Some("saved"));
@@ -1460,6 +1643,26 @@ mod tests {
             }
             fn set_result_limit(&mut self, _: usize) -> io::Result<()> {
                 Ok(())
+            }
+            fn add_query(
+                &mut self,
+                _: &str,
+                _: Timestamp,
+                _: &[DocumentMatch],
+            ) -> io::Result<QueryId> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn queries(&mut self, _: Option<QueryId>, _: usize) -> io::Result<Vec<SavedQuery>> {
+                Err(io::Error::other("disk I/O error"))
+            }
+            fn query_documents(&mut self, _: QueryId) -> io::Result<Vec<DocumentMatch>> {
+                Err(io::Error::other("disk I/O error"))
+            }
+            fn query_batch_size(&mut self) -> io::Result<Option<usize>> {
+                Ok(None)
+            }
+            fn set_query_batch_size(&mut self, _: usize) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
             }
             fn chunks_job(&self, _: &str) -> ChunksJob {
                 Box::new(|_| Err(io::Error::other("disk I/O error")))

@@ -1,9 +1,9 @@
 //! The page for changing how the app works.
 
 use gpui::{
-    AppContext, Context, Div, Entity, Focusable, InteractiveElement, IntoElement, ParentElement,
-    Render, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px, rgb,
+    App, AppContext, Context, Div, Entity, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, Role, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder, px, rgb,
 };
 
 use super::{
@@ -11,7 +11,10 @@ use super::{
     text_input::{Confirm, TextInput},
     theme,
 };
-use crate::{application::Catalog, domain::RESULT_LIMITS};
+use crate::{
+    application::Catalog,
+    domain::{QUERY_BATCH_SIZES, RESULT_LIMITS},
+};
 
 const CONTENT_MAX_WIDTH: f32 = 560.0;
 
@@ -21,26 +24,54 @@ pub struct Settings {
     api_key: Entity<TextInput>,
     /// Why the key couldn't be saved or removed.
     error: Option<SharedString>,
-    result_limit: Entity<TextInput>,
-    /// Why the number of documents couldn't be saved.
-    result_limit_error: Option<SharedString>,
+    result_limit: NumberField,
+    query_batch_size: NumberField,
+}
+
+/// A setting that is a number.
+#[derive(Clone, Copy)]
+enum Number {
+    ResultLimit,
+    QueryBatchSize,
+}
+
+impl Number {
+    fn label(self) -> &'static str {
+        match self {
+            Number::ResultLimit => "Documents to return",
+            Number::QueryBatchSize => "Queries to load at a time",
+        }
+    }
+}
+
+struct NumberField {
+    input: Entity<TextInput>,
+    /// Why the number couldn't be saved.
+    error: Option<SharedString>,
+}
+
+impl NumberField {
+    fn new(number: Number, value: usize, window: &mut Window, cx: &mut App) -> Self {
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new(number.label(), "Enter a number", cx);
+            input.set_text(value.to_string(), window, cx);
+            input
+        });
+        Self { input, error: None }
+    }
 }
 
 impl Settings {
     pub fn new(catalog: Entity<Catalog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
-        let limit = catalog.read(cx).result_limit().to_string();
-        let result_limit = cx.new(|cx| {
-            let mut input = TextInput::new("Documents to return", "Enter a number", cx);
-            input.set_text(limit, window, cx);
-            input
-        });
+        let limit = catalog.read(cx).result_limit();
+        let size = catalog.read(cx).query_batch_size();
         Self {
             catalog,
             api_key: cx.new(|cx| TextInput::new("Gemini API key", "Enter a key", cx).hidden()),
             error: None,
-            result_limit,
-            result_limit_error: None,
+            result_limit: NumberField::new(Number::ResultLimit, limit, window, cx),
+            query_batch_size: NumberField::new(Number::QueryBatchSize, size, window, cx),
         }
     }
 
@@ -73,14 +104,28 @@ impl Settings {
         cx.notify();
     }
 
-    fn save_result_limit(&mut self, cx: &mut Context<Self>) {
-        let limit = self.result_limit.read(cx).text().to_owned();
+    fn save_number(&mut self, number: Number, cx: &mut Context<Self>) {
+        let entered = self.number(number).input.read(cx).text().to_owned();
         let saved = self.catalog.update(cx, |catalog, cx| {
             cx.notify();
-            catalog.set_result_limit(&limit)
+            match number {
+                Number::ResultLimit => catalog.set_result_limit(&entered),
+                Number::QueryBatchSize => catalog.set_query_batch_size(&entered),
+            }
         });
-        self.result_limit_error = saved.err().map(SharedString::from);
+        let error = saved.err().map(SharedString::from);
+        match number {
+            Number::ResultLimit => self.result_limit.error = error,
+            Number::QueryBatchSize => self.query_batch_size.error = error,
+        }
         cx.notify();
+    }
+
+    fn number(&self, number: Number) -> &NumberField {
+        match number {
+            Number::ResultLimit => &self.result_limit,
+            Number::QueryBatchSize => &self.query_batch_size,
+        }
     }
 
     fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -90,21 +135,45 @@ impl Settings {
             "Ask shows up to {limit} of the documents that fit best. You can enter a number \
              from {first} to {last}."
         );
-        let save = primary_button("save-result-limit", "Save")
-            .on_click(cx.listener(|this, _, _, cx| this.save_result_limit(cx)));
+        let group = group("search", "Search");
+        self.render_number(group, Number::ResultLimit, "save-result-limit", status, cx)
+    }
+
+    fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let size = self.catalog.read(cx).query_batch_size();
+        let (first, last) = (QUERY_BATCH_SIZES.start(), QUERY_BATCH_SIZES.end());
+        let status = format!(
+            "History loads {size} queries at first, and {size} more whenever you scroll to the \
+             end. You can enter a number from {first} to {last}."
+        );
+        let group = group("history", "History");
+        let save_id = "save-query-batch-size";
+        self.render_number(group, Number::QueryBatchSize, save_id, status, cx)
+    }
+
+    /// Fills `group` with the field for a number.
+    fn render_number(
+        &self,
+        group: Stateful<Div>,
+        number: Number,
+        save_id: &'static str,
+        status: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let NumberField { input, error } = self.number(number);
+        let save = primary_button(save_id, "Save")
+            .on_click(cx.listener(move |this, _, _, cx| this.save_number(number, cx)));
         let input = div()
             .flex()
             .gap_2()
-            .child(div().flex_1().min_w_0().child(self.result_limit.clone()))
+            .child(div().flex_1().min_w_0().child(input.clone()))
             .child(save);
 
-        group("search", "Search")
-            .on_action(cx.listener(|this, _: &Confirm, _, cx| this.save_result_limit(cx)))
-            .child(field("Documents to return", input))
+        group
+            .on_action(cx.listener(move |this, _: &Confirm, _, cx| this.save_number(number, cx)))
+            .child(field(number.label(), input))
             .child(div().text_color(rgb(theme::MUTED_TEXT)).child(status))
-            .when_some(self.result_limit_error.clone(), |group, error| {
-                group.child(error_message(error))
-            })
+            .children(error.clone().map(error_message))
     }
 
     fn render_gemini(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -174,7 +243,8 @@ impl Render for Settings {
                 div().max_w(px(CONTENT_MAX_WIDTH)).child(
                     section("Semantic")
                         .child(self.render_gemini(cx))
-                        .child(self.render_search(cx)),
+                        .child(self.render_search(cx))
+                        .child(self.render_history(cx)),
                 ),
             )
     }

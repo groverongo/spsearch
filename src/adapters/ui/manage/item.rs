@@ -4,17 +4,13 @@ use gpui::{
     App, ClickEvent, FocusHandle, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba,
     StatefulInteractiveElement, Styled, Window, div, rgb,
 };
-use jiff::tz::TimeZone;
 
-use super::{
-    DATE_TIME_FORMAT,
-    tag::{tag_badge, tag_color},
-};
+use super::tag::{tag_badge, tag_color};
 use crate::{
     adapters::ui::{
         controls::{
-            ClickListener, Icon, Label, action_button, counted, error_message, locked_button,
-            row_text, table_row,
+            ClickListener, Icon, Label, action_button, counted, error_message, local_time,
+            locked_button, row_text, table_row,
         },
         theme,
     },
@@ -175,11 +171,7 @@ impl RenderOnce for Item {
             }
             _ => record.status.icon(),
         };
-        let created_at = record
-            .created_at
-            .to_zoned(TimeZone::system())
-            .strftime(DATE_TIME_FORMAT)
-            .to_string();
+        let created_at = local_time(record.created_at);
         let tags = record
             .tags
             .iter()

@@ -248,7 +248,11 @@ mod tests {
         for embedding in [&[][..], &[1.0], &[0.0, 0.0], &[f32::NAN, 1.0]] {
             ranking.add_chunk("/a", "a", embedding);
         }
-        assert!(ranking.select(10).is_empty());
+        // They don't count as chunks of a document with others either.
+        ranking.add_chunk("/a", "a", &[1.0, 0.0]);
+        let found = ranking.select(10);
+        assert_eq!(names(&found), ["a"]);
+        assert_eq!(found[0].chunk_count, 1);
     }
 
     #[test]

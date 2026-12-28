@@ -18,7 +18,7 @@ use sqlx::{
 use crate::domain::Chunk;
 use crate::{
     application::ports::{ChunksJob, SavedChunk, Store},
-    domain::{Color, Document, ItemRecord, Status, Tag},
+    domain::{Color, Document, DocumentMatch, ItemRecord, QueryId, SavedQuery, Status, Tag},
 };
 
 /// Within the user's data folder.
@@ -27,6 +27,7 @@ const DATABASE_PATH: &str = "indexer/indexer.sqlite3";
 /// The row in `settings` with the key for the Gemini API.
 const API_KEY_SETTING: &str = "gemini_api_key";
 const RESULT_LIMIT_SETTING: &str = "result_limit";
+const QUERY_BATCH_SIZE_SETTING: &str = "query_batch_size";
 
 /// How long to wait while another program is writing to the database. Saving
 /// blocks the window, so this is much shorter than the default of 5 seconds.
@@ -52,8 +53,8 @@ const CHUNKS_QUERY: &str = "
     WHERE chunks.approach = ?
     ORDER BY documents.id";
 
-/// Keeps items, as directories, their documents with chunks, tags, and settings
-/// in an SQLite database.
+/// Keeps items, as directories, their documents with chunks, tags, past queries,
+/// and settings in an SQLite database.
 ///
 /// Waits for each query, as [`Store`] isn't async.
 pub struct SqliteStore {
@@ -117,6 +118,18 @@ impl SqliteStore {
             path: path.to_owned(),
             connection,
         })
+    }
+
+    fn number_setting(&mut self, name: &str) -> io::Result<Option<usize>> {
+        let value = block_on(load_setting(&mut self.connection, name))
+            .map_err(|error| describe("read", &self.path, io_error(error)))?;
+        // Anything but a number is no reason not to start.
+        Ok(value.and_then(|value| value.parse().ok()))
+    }
+
+    fn set_number_setting(&mut self, name: &str, value: usize) -> io::Result<()> {
+        let value = value.to_string();
+        block_on(save_setting(&mut self.connection, name, Some(&value))).map_err(io_error)
     }
 
     #[cfg(test)]
@@ -220,16 +233,37 @@ impl Store for SqliteStore {
     }
 
     fn result_limit(&mut self) -> io::Result<Option<usize>> {
-        let limit = block_on(load_setting(&mut self.connection, RESULT_LIMIT_SETTING))
-            .map_err(|error| describe("read", &self.path, io_error(error)))?;
-        // Anything but a number is no reason not to start.
-        Ok(limit.and_then(|limit| limit.parse().ok()))
+        self.number_setting(RESULT_LIMIT_SETTING)
     }
 
     fn set_result_limit(&mut self, limit: usize) -> io::Result<()> {
-        let limit = limit.to_string();
+        self.set_number_setting(RESULT_LIMIT_SETTING, limit)
+    }
+
+    fn add_query(
+        &mut self,
+        text: &str,
+        created_at: Timestamp,
+        found: &[DocumentMatch],
+    ) -> io::Result<QueryId> {
         let connection = &mut self.connection;
-        block_on(save_setting(connection, RESULT_LIMIT_SETTING, Some(&limit))).map_err(io_error)
+        block_on(insert_query(connection, text, created_at, found)).map_err(io_error)
+    }
+
+    fn queries(&mut self, before: Option<QueryId>, limit: usize) -> io::Result<Vec<SavedQuery>> {
+        block_on(load_queries(&mut self.connection, before, limit)).map_err(io_error)
+    }
+
+    fn query_documents(&mut self, id: QueryId) -> io::Result<Vec<DocumentMatch>> {
+        block_on(load_query_documents(&mut self.connection, id)).map_err(io_error)
+    }
+
+    fn query_batch_size(&mut self) -> io::Result<Option<usize>> {
+        self.number_setting(QUERY_BATCH_SIZE_SETTING)
+    }
+
+    fn set_query_batch_size(&mut self, size: usize) -> io::Result<()> {
+        self.set_number_setting(QUERY_BATCH_SIZE_SETTING, size)
     }
 
     /// Uses a connection of its own, so that the window doesn't have to wait.
@@ -331,11 +365,9 @@ async fn load_items(connection: &mut SqliteConnection) -> sqlx::Result<Vec<ItemR
                 title,
                 path,
                 tags: tags.remove(&id).unwrap_or_default(),
-                created_at: Timestamp::from_nanosecond(created_at.into())
-                    .map_err(|error| sqlx::Error::Decode(error.into()))?,
+                created_at: timestamp(created_at)?,
                 status: status.into(),
-                document_count: usize::try_from(document_count)
-                    .map_err(|error| sqlx::Error::Decode(error.into()))?,
+                document_count: count(document_count)?,
                 mount_point,
             })
         })
@@ -572,6 +604,109 @@ async fn delete_document(
     .execute(connection)
     .await?;
     Ok(())
+}
+
+async fn insert_query(
+    connection: &mut SqliteConnection,
+    text: &str,
+    created_at: Timestamp,
+    found: &[DocumentMatch],
+) -> sqlx::Result<QueryId> {
+    // Rolled back when dropped without a commit.
+    let mut transaction = connection.begin().await?;
+    let id = query("INSERT INTO queries (text, created_at) VALUES (?, ?)")
+        .bind(text)
+        .bind(nanoseconds(created_at)?)
+        .execute(&mut *transaction)
+        .await?
+        .last_insert_rowid();
+    for (position, document) in found.iter().enumerate() {
+        // Without such a directory, its id is null and the insertion fails.
+        query(
+            "INSERT INTO query_documents
+             (query_id, position, directory_id, name, score, matching_chunks, chunk_count)
+             VALUES (?, ?, (SELECT id FROM directories WHERE path = ?), ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(position as i64)
+        .bind(document.directory.as_str())
+        .bind(document.name.as_str())
+        .bind(document.score)
+        .bind(document.matching_chunks as i64)
+        .bind(document.chunk_count as i64)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(QueryId(id))
+}
+
+async fn load_queries(
+    connection: &mut SqliteConnection,
+    before: Option<QueryId>,
+    limit: usize,
+) -> sqlx::Result<Vec<SavedQuery>> {
+    let queries: Vec<(i64, String, i64, i64)> = query_as(
+        "SELECT id, text, created_at,
+             (SELECT count(*) FROM query_documents WHERE query_id = queries.id)
+         FROM queries
+         WHERE id < ?
+         ORDER BY id DESC
+         LIMIT ?",
+    )
+    .bind(before.map_or(i64::MAX, |before| before.0))
+    .bind(limit as i64)
+    .fetch_all(connection)
+    .await?;
+    let queries = queries.into_iter();
+    queries
+        .map(|(id, text, created_at, document_count)| {
+            Ok(SavedQuery {
+                id: QueryId(id),
+                text,
+                created_at: timestamp(created_at)?,
+                document_count: count(document_count)?,
+            })
+        })
+        .collect()
+}
+
+async fn load_query_documents(
+    connection: &mut SqliteConnection,
+    id: QueryId,
+) -> sqlx::Result<Vec<DocumentMatch>> {
+    let documents: Vec<(String, String, f32, i64, i64)> = query_as(
+        "SELECT directories.path, query_documents.name, score, matching_chunks, chunk_count
+         FROM query_documents
+         JOIN directories ON directories.id = query_documents.directory_id
+         WHERE query_id = ?
+         ORDER BY position",
+    )
+    .bind(id.0)
+    .fetch_all(connection)
+    .await?;
+    let documents = documents.into_iter();
+    documents
+        .map(|(directory, name, score, matching_chunks, chunk_count)| {
+            Ok(DocumentMatch {
+                directory,
+                name,
+                score,
+                matching_chunks: count(matching_chunks)?,
+                chunk_count: count(chunk_count)?,
+            })
+        })
+        .collect()
+}
+
+fn count(value: i64) -> sqlx::Result<usize> {
+    usize::try_from(value).map_err(|error| sqlx::Error::Decode(error.into()))
+}
+
+/// The reverse of [`nanoseconds`].
+fn timestamp(nanoseconds: i64) -> sqlx::Result<Timestamp> {
+    Timestamp::from_nanosecond(nanoseconds.into())
+        .map_err(|error| sqlx::Error::Decode(error.into()))
 }
 
 /// The unit in which the database keeps times.
@@ -860,6 +995,39 @@ mod tests {
         let change = "UPDATE settings SET value = 'many'";
         execute(&mut open().connection, change).unwrap();
         assert_eq!(open().result_limit().unwrap(), None);
+    }
+
+    #[test]
+    fn history_survives_reopening_and_disabling_its_items() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || SqliteStore::open_at(directory.path());
+        let found = |name: &str, score| DocumentMatch {
+            directory: "/a".into(),
+            name: name.into(),
+            score,
+            matching_chunks: 1,
+            chunk_count: 2,
+        };
+        let found = [found("2.md", 0.9), found("1.md", 0.1)];
+        let sent = "2026-12-27T07:21:20.043971094Z".parse().unwrap();
+        let mut store = open();
+        store.add_item(&item("/a", &[], Status::Enabled)).unwrap();
+        store.add_document("/a", &document("1.md"), "").unwrap();
+        let id = store.add_query("cat", sent, &found).unwrap();
+        store.set_query_batch_size(20).unwrap();
+        store.set_status("/a", Status::Disabled).unwrap();
+        drop(store);
+
+        let mut store = open();
+        let saved = SavedQuery {
+            id,
+            text: "cat".into(),
+            created_at: sent,
+            document_count: 2,
+        };
+        assert_eq!(store.queries(None, 10).unwrap(), [saved]);
+        assert_eq!(store.query_documents(id).unwrap(), found);
+        assert_eq!(store.query_batch_size().unwrap(), Some(20));
     }
 
     #[test]

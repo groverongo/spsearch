@@ -1224,6 +1224,49 @@ mod tests {
         assert_eq!(rows, [0..52, 52..123, 123..197, 197..276, 276..340]);
     }
 
+    /// Has only what's needed to tell which row an offset is in.
+    fn layout(text: &'static str, rows: &[Range<usize>]) -> TextLayout {
+        let rows = rows.iter().map(|range| Row {
+            line: 0,
+            line_start: 0,
+            range: range.clone(),
+            x: Pixels::ZERO,
+        });
+        TextLayout {
+            text: text.into(),
+            lines: Vec::new(),
+            rows: rows.collect(),
+            line_height: px(20.0),
+        }
+    }
+
+    #[test]
+    fn the_cursor_is_in_the_lower_row_where_a_line_is_wrapped() {
+        let layout = layout("hello world", &[0..6, 6..11]);
+        let rows = [0, 5, 6, 11].map(|offset| layout.row_at(offset));
+        assert_eq!(rows, [0, 0, 1, 1]);
+        // The end of the first row would already be in the second one.
+        assert_eq!(layout.selectable(0), 0..5);
+        assert_eq!(layout.selectable(1), 6..11);
+    }
+
+    #[test]
+    fn the_cursor_can_be_at_the_end_of_a_row_before_a_line_break() {
+        // The last line is empty.
+        let layout = layout("ab\ncd\n", &[0..2, 3..5, 6..6]);
+        let rows = [2, 3, 5, 6].map(|offset| layout.row_at(offset));
+        assert_eq!(rows, [0, 1, 1, 2]);
+        let selectable = [0, 1, 2].map(|row| layout.selectable(row));
+        assert_eq!(selectable, [0..2, 3..5, 6..6]);
+    }
+
+    #[test]
+    fn the_cursor_does_not_split_the_last_character_of_a_row() {
+        // An e with a separate accent.
+        let layout = layout("ae\u{301}b", &[0..4, 4..5]);
+        assert_eq!(layout.selectable(0), 0..1);
+    }
+
     #[test]
     fn fields_take_up_whole_rows_of_the_window() {
         let height = |fraction, window| max_text_height(fraction, px(window), px(20.0));

@@ -12,7 +12,7 @@ use crate::{
         Catalog, NewItem, Step,
         ports::{DocumentSource, Embedder, Store},
     },
-    domain::{Chunk, Color, Document, ItemRecord, Status, Tag},
+    domain::{Chunk, Color, Document, DocumentMatch, ItemRecord, QueryId, Status, Tag},
 };
 
 fn write_documents(directory: &Path, names: &[&str]) {
@@ -207,6 +207,17 @@ fn stores_behave_the_same() {
             })
             .collect(),
     };
+    let found = |directory: &str, name: &str, score| DocumentMatch {
+        directory: directory.into(),
+        name: name.into(),
+        score,
+        matching_chunks: 1,
+        chunk_count: 2,
+    };
+    // `/a` is disabled later on, which must not change this.
+    let both = [found("/b", "1.md", 0.9), found("/a", "2.md", 0.3)];
+    let partly_unknown = [found("/a", "1.md", 0.5), found("/unknown", "1.md", 0.1)];
+    let sent = "2026-12-27T07:21:20.043971094Z".parse().unwrap();
     let empty = document("1.md", &[], &[]);
     let unknown = empty.clone();
     let first = document("2.md", &[1, 2], &[4..9, 0..5]);
@@ -214,7 +225,7 @@ fn stores_behave_the_same() {
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 24] = [
+    let changes: [(bool, Change); 30] = [
         (true, Box::new(|store| store.add_tag(&tag("2")))),
         (true, Box::new(|store| store.add_tag(&tag("1")))),
         (true, Box::new(move |store| store.add_item(&a))),
@@ -242,6 +253,18 @@ fn stores_behave_the_same() {
         (
             true,
             Box::new(move |store| store.add_document("/a", &first, "x")),
+        ),
+        (
+            true,
+            Box::new(move |store| store.add_query("first", sent, &both).map(drop)),
+        ),
+        (
+            false,
+            Box::new(move |store| store.add_query("no", sent, &partly_unknown).map(drop)),
+        ),
+        (
+            true,
+            Box::new(move |store| store.add_query("second", sent, &[]).map(drop)),
         ),
         // It's already registered, so it stays the same.
         (
@@ -276,6 +299,12 @@ fn stores_behave_the_same() {
         (true, Box::new(|store| store.set_api_key(None))),
         (true, Box::new(|store| store.set_result_limit(5))),
         (true, Box::new(|store| store.set_result_limit(20))),
+        (true, Box::new(|store| store.set_query_batch_size(10))),
+        (true, Box::new(|store| store.set_query_batch_size(20))),
+        (
+            true,
+            Box::new(move |store| store.add_query("first", sent, &[]).map(drop)),
+        ),
     ];
 
     // Chunks are read with another connection, so the database can't be in memory.
@@ -293,6 +322,18 @@ fn stores_behave_the_same() {
         assert_eq!(keys.0, keys.1, "change {index}");
         let limits = (mock.result_limit().unwrap(), sqlite.result_limit().unwrap());
         assert_eq!(limits.0, limits.1, "change {index}");
+        let sizes = (mock.query_batch_size(), sqlite.query_batch_size());
+        assert_eq!(sizes.0.unwrap(), sizes.1.unwrap(), "change {index}");
+        for before in [None, Some(QueryId(2)), Some(QueryId(1))] {
+            for limit in [1, 10] {
+                let queries = (mock.queries(before, limit), sqlite.queries(before, limit));
+                assert_eq!(queries.0.unwrap(), queries.1.unwrap(), "change {index}");
+            }
+        }
+        for id in [1, 2, 3].map(QueryId) {
+            let found = (mock.query_documents(id), sqlite.query_documents(id));
+            assert_eq!(found.0.unwrap(), found.1.unwrap(), "change {index}");
+        }
         for approach in ["x", "y"] {
             let chunks = (read_chunks(&mock, approach), read_chunks(&sqlite, approach));
             assert_eq!(chunks.0, chunks.1, "change {index}");
