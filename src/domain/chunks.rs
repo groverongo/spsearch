@@ -3,7 +3,7 @@ use std::ops::Range;
 /// How long a chunk can be, in characters. Embedding models only read so much:
 /// even if every byte were a token of its own, this many characters would take
 /// up to 8,000 tokens.
-const MAX_CHUNK_LENGTH: usize = 2000;
+pub(super) const MAX_CHUNK_LENGTH: usize = 2000;
 /// Chunks end at a paragraph, line or word, unless that would make them shorter
 /// than this.
 const MIN_CHUNK_LENGTH: usize = MAX_CHUNK_LENGTH / 2;

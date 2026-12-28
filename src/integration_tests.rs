@@ -10,7 +10,7 @@ use crate::{
     },
     application::{
         Catalog, NewItem, Step,
-        ports::{DocumentSource, Store},
+        ports::{DocumentSource, Embedder, Store},
     },
     domain::{Chunk, Color, Document, ItemRecord, Status, Tag},
 };
@@ -129,7 +129,8 @@ fn interrupted_processing_continues_where_it_stopped() {
         assert_eq!(document.hash, contents.hash);
         let text = &contents.text[document.chunks[0].range.clone()];
         assert_eq!(text, format!("Text of {name}"));
-        assert_eq!(document.chunks[0].embedding, [text.len() as f32]);
+        let embeddings = MockEmbedder.embed(name, &[text.to_owned()]).unwrap();
+        assert_eq!(document.chunks[0].embedding, embeddings[0]);
     }
 }
 
@@ -172,6 +173,17 @@ fn scans_know_where_the_drive_was_mounted() {
     assert_eq!(error, ReadError::Directory(not_mounted));
 }
 
+/// The path, name and embedding of each chunk made with `approach`.
+fn read_chunks(store: &dyn Store, approach: &str) -> Vec<(String, String, Vec<f32>)> {
+    let mut chunks = Vec::new();
+    store.chunks_job(approach)(&mut |chunk| {
+        let (path, name) = (chunk.path.to_owned(), chunk.name.to_owned());
+        chunks.push((path, name, chunk.embedding.to_vec()));
+    })
+    .unwrap();
+    chunks
+}
+
 /// The catalog's own tests use `MockStore`, so it has to work like the real one.
 #[test]
 fn stores_behave_the_same() {
@@ -202,7 +214,7 @@ fn stores_behave_the_same() {
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 22] = [
+    let changes: [(bool, Change); 24] = [
         (true, Box::new(|store| store.add_tag(&tag("2")))),
         (true, Box::new(|store| store.add_tag(&tag("1")))),
         (true, Box::new(move |store| store.add_item(&a))),
@@ -262,9 +274,13 @@ fn stores_behave_the_same() {
         (true, Box::new(|store| store.set_api_key(Some("second")))),
         (true, Box::new(|store| store.set_api_key(None))),
         (true, Box::new(|store| store.set_api_key(None))),
+        (true, Box::new(|store| store.set_result_limit(5))),
+        (true, Box::new(|store| store.set_result_limit(20))),
     ];
 
-    let (mut mock, mut sqlite) = (MockStore::empty(), SqliteStore::in_memory());
+    // Chunks are read with another connection, so the database can't be in memory.
+    let data = tempfile::tempdir().unwrap();
+    let (mut mock, mut sqlite) = (MockStore::empty(), SqliteStore::open_at(data.path()));
     for (index, (succeeds, change)) in changes.iter().enumerate() {
         let succeeded = (change(&mut mock).is_ok(), change(&mut sqlite).is_ok());
         assert_eq!(succeeded, (*succeeds, *succeeds), "change {index}");
@@ -275,6 +291,12 @@ fn stores_behave_the_same() {
         );
         let keys = (mock.api_key().unwrap(), sqlite.api_key().unwrap());
         assert_eq!(keys.0, keys.1, "change {index}");
+        let limits = (mock.result_limit().unwrap(), sqlite.result_limit().unwrap());
+        assert_eq!(limits.0, limits.1, "change {index}");
+        for approach in ["x", "y"] {
+            let chunks = (read_chunks(&mock, approach), read_chunks(&sqlite, approach));
+            assert_eq!(chunks.0, chunks.1, "change {index}");
+        }
         for path in ["/a", "/b", "/unknown"] {
             let documents = (mock.documents(path), sqlite.documents(path));
             assert_eq!(documents.0.unwrap(), documents.1.unwrap(), "change {index}");

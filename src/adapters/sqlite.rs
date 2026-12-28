@@ -6,7 +6,7 @@ use std::{
 };
 
 use jiff::Timestamp;
-use smol::block_on;
+use smol::{block_on, stream::StreamExt};
 use sqlx::{
     AssertSqlSafe, Connection, SqliteConnection,
     migrate::{MigrateError, Migrator},
@@ -17,7 +17,7 @@ use sqlx::{
 #[cfg(test)]
 use crate::domain::Chunk;
 use crate::{
-    application::ports::Store,
+    application::ports::{ChunksJob, SavedChunk, Store},
     domain::{Color, Document, ItemRecord, Status, Tag},
 };
 
@@ -26,6 +26,7 @@ const DATABASE_PATH: &str = "indexer/indexer.sqlite3";
 
 /// The row in `settings` with the key for the Gemini API.
 const API_KEY_SETTING: &str = "gemini_api_key";
+const RESULT_LIMIT_SETTING: &str = "result_limit";
 
 /// How long to wait while another program is writing to the database. Saving
 /// blocks the window, so this is much shorter than the default of 5 seconds.
@@ -39,6 +40,17 @@ const JOURNAL_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 /// The files in `migrations/`. Databases remember which ones they have had, and
 /// are refused if one of those has changed since.
 static MIGRATOR: Migrator = sqlx::migrate!();
+
+/// All chunks embedded with an approach, by document. `CROSS JOIN` makes SQLite
+/// go through the tables in this order, so it doesn't have to sort all of them
+/// before returning the first one.
+const CHUNKS_QUERY: &str = "
+    SELECT directories.path, documents.name, chunks.embedding
+    FROM documents
+    CROSS JOIN directories ON directories.id = documents.directory_id
+    CROSS JOIN chunks ON chunks.document_id = documents.id
+    WHERE chunks.approach = ?
+    ORDER BY documents.id";
 
 /// Keeps items, as directories, their documents with chunks, tags, and settings
 /// in an SQLite database.
@@ -205,6 +217,29 @@ impl Store for SqliteStore {
             make_private(&self.path)?;
         }
         block_on(save_setting(&mut self.connection, API_KEY_SETTING, key)).map_err(io_error)
+    }
+
+    fn result_limit(&mut self) -> io::Result<Option<usize>> {
+        let limit = block_on(load_setting(&mut self.connection, RESULT_LIMIT_SETTING))
+            .map_err(|error| describe("read", &self.path, io_error(error)))?;
+        // Anything but a number is no reason not to start.
+        Ok(limit.and_then(|limit| limit.parse().ok()))
+    }
+
+    fn set_result_limit(&mut self, limit: usize) -> io::Result<()> {
+        let limit = limit.to_string();
+        let connection = &mut self.connection;
+        block_on(save_setting(connection, RESULT_LIMIT_SETTING, Some(&limit))).map_err(io_error)
+    }
+
+    /// Uses a connection of its own, so that the window doesn't have to wait.
+    fn chunks_job(&self, approach: &str) -> ChunksJob {
+        let path = self.path.clone();
+        let approach = approach.to_owned();
+        Box::new(move |add| {
+            block_on(read_chunks(&path, &approach, add))
+                .map_err(|error| describe("read", &path, io_error(error)))
+        })
     }
 }
 
@@ -498,6 +533,30 @@ async fn insert_document(
     transaction.commit().await
 }
 
+/// Calls `add` with each chunk in the database at `path` that was embedded with
+/// `approach`.
+async fn read_chunks(
+    path: &Path,
+    approach: &str,
+    add: &mut dyn FnMut(SavedChunk),
+) -> sqlx::Result<()> {
+    let options = SqliteConnectOptions::new().filename(path).read_only(true);
+    let mut connection = SqliteConnection::connect_with(&options).await?;
+    let mut chunks = query_as::<_, (String, String, Vec<u8>)>(CHUNKS_QUERY)
+        .bind(approach)
+        .fetch(&mut connection);
+    while let Some((path, name, embedding)) = chunks.try_next().await? {
+        let (values, _) = embedding.as_chunks();
+        let embedding: Vec<f32> = values.iter().copied().map(f32::from_le_bytes).collect();
+        add(SavedChunk {
+            path: &path,
+            name: &name,
+            embedding: &embedding,
+        });
+    }
+    Ok(())
+}
+
 /// Its chunks are deleted with it.
 async fn delete_document(
     connection: &mut SqliteConnection,
@@ -787,6 +846,62 @@ mod tests {
             let saved = SqliteStore::open_at(directory.path()).api_key().unwrap();
             assert_eq!(saved.as_deref(), key);
         }
+    }
+
+    #[test]
+    fn result_limits_survive_reopening() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || SqliteStore::open_at(directory.path());
+        assert_eq!(open().result_limit().unwrap(), None);
+        for limit in [5, 20] {
+            open().set_result_limit(limit).unwrap();
+            assert_eq!(open().result_limit().unwrap(), Some(limit));
+        }
+        let change = "UPDATE settings SET value = 'many'";
+        execute(&mut open().connection, change).unwrap();
+        assert_eq!(open().result_limit().unwrap(), None);
+    }
+
+    #[test]
+    fn chunks_are_read_without_sorting_them_first() {
+        let mut store = SqliteStore::in_memory();
+        let plan = query_as(AssertSqlSafe(format!("EXPLAIN QUERY PLAN {CHUNKS_QUERY}")))
+            .bind("x")
+            .fetch_all(&mut store.connection);
+        let plan: Vec<(i64, i64, i64, String)> = block_on(plan).unwrap();
+        assert!(!plan.is_empty());
+        for (.., step) in plan {
+            assert!(!step.contains("TEMP B-TREE"), "{step}");
+        }
+    }
+
+    #[test]
+    fn chunks_can_be_read_while_documents_are_saved() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = SqliteStore::open_at(directory.path());
+        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
+        let chunk = Chunk {
+            range: 0..1,
+            embedding: vec![0.5, -2.0],
+        };
+        let with_chunks = |name: &str| Document {
+            chunks: vec![chunk.clone(); 2],
+            ..document(name)
+        };
+        for name in ["1.md", "2.md"] {
+            store.add_document("/a", &with_chunks(name), "x").unwrap();
+        }
+        let read = store.chunks_job("x");
+        let mut count = 0;
+        read(&mut |chunk| {
+            assert_eq!((chunk.path, chunk.embedding), ("/a", &[0.5, -2.0][..]));
+            count += 1;
+            let new = with_chunks(&format!("new {count}.md"));
+            store.add_document("/a", &new, "x").unwrap();
+        })
+        .unwrap();
+        // Those added since aren't included.
+        assert_eq!(count, 4);
     }
 
     #[test]

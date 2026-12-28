@@ -14,7 +14,7 @@ use super::theme;
 /// All controls share one index, so Tab follows their visual order.
 pub const TAB_INDEX: isize = 0;
 
-const ICON_SIZE: f32 = 16.0;
+pub const ICON_SIZE: f32 = 16.0;
 const WINDOW_MARGIN: f32 = 8.0;
 /// How long a spinning icon takes to go around once.
 const SPIN_TIME: Duration = Duration::from_secs(1);
@@ -191,6 +191,51 @@ fn button_base(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
         .flex_shrink_0()
         .items_center()
         .rounded_md()
+}
+
+/// A row of a table, without its contents. `label` describes it to screen readers.
+pub fn table_row(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::ListItem)
+        .aria_label(label)
+        // Clicking the row itself doesn't take the focus from elsewhere.
+        .on_any_mouse_down(|_, window, _| window.prevent_default())
+        .flex()
+        // Lists don't stretch their rows.
+        .w_full()
+        .flex_shrink_0()
+        .items_center()
+        .gap_4()
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_color(rgb(theme::BORDER))
+}
+
+/// The part of a [`table_row`] that takes up the space left by the others.
+/// `location` is cut off if it's too long, but `count` isn't.
+pub fn row_text(
+    title: impl IntoElement,
+    location: impl Into<SharedString>,
+    count: impl Into<SharedString>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(title)
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .text_sm()
+                .text_color(rgb(theme::MUTED_TEXT))
+                .child(div().min_w_0().truncate().child(location.into()))
+                .child(div().flex_shrink_0().child(count.into())),
+        )
 }
 
 /// A control of a form with its label above it.

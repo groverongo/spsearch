@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-A desktop app in Rust built directly on [GPUI](https://gpui.rs) 0.3 (`gpui` + `gpui_platform`), without a component library. Ask and History are still placeholder pages. Items, tags, settings, and documents with their embedded chunks are kept in a local SQLite database.
+A desktop app in Rust built directly on [GPUI](https://gpui.rs) 0.3 (`gpui` + `gpui_platform`), without a component library. History is still a placeholder page. Items, tags, settings, and documents with their embedded chunks are kept in a local SQLite database.
 
 ## Commands
 
@@ -27,7 +27,7 @@ The code follows hexagonal architecture (ports and adapters). Dependencies only 
 
 | Layer | Contents | May depend on |
 |---|---|---|
-| `src/domain/` | Items, tags, documents, chunks, `ItemFilter` and their rules | The standard library and jiff, but no I/O |
+| `src/domain/` | Items, tags, documents, chunks, `ItemFilter`, `Ranking` and their rules | The standard library and jiff, but no I/O |
 | `src/application/` | `Catalog`, `ScanQueue` and the ports, which are the `Store`, `DocumentSource` and `Embedder` traits | `domain`, the standard library and jiff, but no I/O |
 | `src/adapters/` | `ui` drives the app; `sqlite`, `mock`, `disk` and `gemini` implement the ports | Both, and any crate |
 | `src/main.rs` | Chooses the adapters, and handles `migrate` | Everything |
@@ -50,8 +50,12 @@ The code follows hexagonal architecture (ports and adapters). Dependencies only 
 - While processing, a document that can't be read is skipped, so that it doesn't keep others from being processed. Everything else stops processing: a missing drive (`ReadError::Directory`), the embedder and the store.
 - `split` (`src/domain/chunks.rs`) makes chunks that fit in the 8,192 tokens Gemini reads. Gemini cuts off longer text without an error.
 - `Embedder` (`src/application/ports.rs`) has one provider per approach: `Gemini` (`src/adapters/gemini.rs`), and `MockEmbedder` for tests and the `mock` feature, which must never go online. `choose_embedder()` in `src/main.rs` picks one. `approach()` is saved with each chunk and must change with anything that makes embeddings impossible to compare. A registered document counts as done whatever its approach, so switching doesn't embed it again yet.
-- `Gemini` sends one request per chunk within a batch, as it merges the parts of a single request into one embedding. This model has no `task_type`; what the text is for goes in its prefix, and searches will need `task: search result | query: …`.
+- `Gemini` sends one request per chunk within a batch, as it merges the parts of a single request into one embedding. This model has no `task_type`; what the text is for goes in its prefix, which differs between `embed` and `embed_query`. Changing the one for documents changes the approach.
 - The database has no copy of a chunk's text, only its byte range in the text that `DocumentSource::read_document` returns. That isn't always the range in the file, as invalid UTF-8 is replaced. Before using a range, compare the hash with the one in `documents`: if it differs, the range may be wrong or not even at a character boundary.
+- `Ask` (`src/adapters/ui/ask.rs`) finds documents but doesn't write answers. A search takes three steps, which the page shows as they happen: `Catalog::query_job`, `Catalog::ranking_job` and `Ranking::select`. The first two run on other threads. The task is kept in `State::Searching`, so leaving that state cancels the search.
+- `Ranking` (`src/domain/search.rs`) scores documents. A chunk matches if it's about as similar as the best one of all documents, as models differ in how similar they find unrelated texts. Further matches only add a limited bonus, so that long documents don't win by their length.
+- `Store::chunks_job` streams chunks rather than returning them, as they may not fit in memory. `SqliteStore` reads them with a second, read-only connection, so this doesn't work with a database in memory. Only chunks made with the current approach are searched.
+- `MockEmbedder` compares words, so searches with `cargo mock` only find documents that share words with the request. Process an item first.
 - `Settings` (`src/adapters/ui/settings.rs`) saves the Gemini API key through `Catalog::set_api_key`, which also passes it to the embedder, so it's used from the next document on. Saved keys are preferred to `GEMINI_API_KEY`. The key isn't encrypted, so `SqliteStore` makes the database private before saving it. Never show or log it: `Catalog` only tells whether there is one.
 - `Gemini::from_environment` prefers the key in the environment to the one in `.env`. It takes nothing else from that file, and doesn't add anything to the environment, as changing that isn't safe once there are other threads. When adding a variable, add it to `.env.template` too.
 - Scans only compare names, not hashes, so editing a registered document doesn't update its chunks yet.
@@ -63,9 +67,9 @@ The code follows hexagonal architecture (ports and adapters). Dependencies only 
 - `SqliteStore` uses sqlx, which is async, but waits for each query with `smol::block_on`, as `Store` isn't async. Saving therefore blocks the window. `save_quickly` makes that short with WAL mode and `synchronous = NORMAL`; SQLite doesn't wait for locks when switching to WAL, so it retries.
 - `migrations/` holds the database schema as numbered pairs of SQL files, `.up.sql` and `.down.sql`. `sqlx::migrate!` embeds them, and they're applied when the database opens. Never edit a committed migration, not even its comments: sqlx compares checksums and refuses databases that ran it before. Add a new pair instead; the down file must restore the exact previous schema, which `each_migration_can_be_undone` checks. SQLite can only change a column's constraints by replacing the table; foreign keys are off during migrations to allow that and checked before committing. Test such a migration on a database with data.
 - `migrate` in `src/adapters/sqlite.rs` runs all migrations in one transaction, because sqlx doesn't lock SQLite databases, so `-- no-transaction` migrations don't work. `adopt` converts databases from before the app used sqlx.
-- `src/adapters/ui/text_input.rs` is adapted from GPUI's `input` example, since GPUI has no text field. It leaves Enter (`Confirm`) for a parent to handle. With `hidden()` it draws dots, so offsets in the text and in what's drawn differ; convert them with `displayed_offset` and `text_offset`.
+- `src/adapters/ui/text_input.rs` is adapted from GPUI's `input` example, since GPUI has no text field. It leaves Enter (`Confirm`) for a parent to handle. With `hidden()` it draws dots, so offsets in the text and in what's drawn differ; convert them with `displayed_offset` and `text_offset`. With `multiline()` it wraps text and grows up to a fraction of the window's height; Shift+Enter starts a new line. `TextLayout` knows where each row is in both cases.
 - `DateRangePicker` works in local time and emits `RangeChanged`; the filter stores UTC timestamps with an exclusive end. A new picker is created from the filter each time the popover opens.
-- `src/adapters/ui/controls.rs` holds shared buttons and `popover`, whose backdrop swallows the outside click so that clicking the trigger closes the popover instead of reopening it.
+- `src/adapters/ui/controls.rs` holds shared buttons, table rows and `popover`, whose backdrop swallows the outside click so that clicking the trigger closes the popover instead of reopening it.
 
 ## Conventions
 

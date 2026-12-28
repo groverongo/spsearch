@@ -1,5 +1,6 @@
 //! The app's window and its pages.
 
+mod ask;
 mod controls;
 mod manage;
 mod settings;
@@ -17,6 +18,7 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::application::Catalog;
+use ask::Ask;
 use manage::Manage;
 use settings::Settings;
 use sidebar::{Sidebar, SidebarItem, SidebarTrigger};
@@ -69,6 +71,7 @@ fn bind_keys(cx: &mut App) {
 
 struct Shell {
     sidebar: Entity<Sidebar<Page>>,
+    ask: Entity<Ask>,
     manage: Entity<Manage>,
     settings: Entity<Settings>,
 }
@@ -84,8 +87,9 @@ impl Shell {
         let catalog = cx.new(|_| catalog);
         Self {
             sidebar,
+            ask: cx.new(|cx| Ask::new(catalog.clone(), cx)),
             manage: cx.new(|cx| Manage::new(catalog.clone(), window, cx)),
-            settings: cx.new(|cx| Settings::new(catalog, cx)),
+            settings: cx.new(|cx| Settings::new(catalog, window, cx)),
         }
     }
 }
@@ -94,10 +98,11 @@ impl Render for Shell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.sidebar.read(cx).selected();
         let content = match page {
+            Page::Ask => self.ask.clone().into_any_element(),
             Page::Manage => self.manage.clone().into_any_element(),
             Page::Settings => self.settings.clone().into_any_element(),
-            // Placeholders until these pages have their own views.
-            Page::Ask | Page::History => div()
+            // A placeholder until this page has its own view.
+            Page::History => div()
                 .flex()
                 .size_full()
                 .items_center()

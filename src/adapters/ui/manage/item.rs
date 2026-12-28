@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, ClickEvent, FocusHandle, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba,
-    Role, StatefulInteractiveElement, Styled, Window, div, rgb,
+    StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 use jiff::tz::TimeZone;
 
@@ -12,7 +12,10 @@ use super::{
 };
 use crate::{
     adapters::ui::{
-        controls::{ClickListener, Icon, Label, action_button, error_message, locked_button},
+        controls::{
+            ClickListener, Icon, Label, action_button, error_message, locked_button, row_text,
+            table_row,
+        },
         theme,
     },
     application::{Catalog, Check, CheckError},
@@ -238,53 +241,21 @@ impl RenderOnce for Item {
             processing,
             self.on_toggle,
         );
-        div()
-            .id(record.path.clone())
-            .role(Role::ListItem)
-            .aria_label(record.title.clone())
+        let title = div()
+            .flex()
+            // Tags go below the title rather than squeeze it.
+            .flex_wrap()
+            .items_center()
+            .gap_x_2()
+            .gap_y_1()
+            .child(div().max_w_full().truncate().child(record.title.clone()))
+            .children(tags);
+        table_row(record.path.clone(), record.title.clone())
             .aria_description(description)
             .track_focus(&self.focus)
-            // Clicking the row itself doesn't take the focus from elsewhere.
-            .on_any_mouse_down(|_, window, _| window.prevent_default())
-            .flex()
-            // Lists don't stretch their rows.
-            .w_full()
-            .flex_shrink_0()
-            .items_center()
-            .gap_4()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
             .child(icon)
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            // Tags go below the title rather than squeeze it.
-                            .flex_wrap()
-                            .items_center()
-                            .gap_x_2()
-                            .gap_y_1()
-                            .child(div().max_w_full().truncate().child(record.title.clone()))
-                            .children(tags),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(rgb(theme::MUTED_TEXT))
-                            .child(div().min_w_0().truncate().child(record.path.clone()))
-                            // Long paths are cut off rather than the count.
-                            .child(div().flex_shrink_0().child(documents)),
-                    )
+                row_text(title, record.path.clone(), documents)
                     .children(problem.map(|problem| error_message(problem.into()))),
             )
             .child(

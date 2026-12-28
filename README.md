@@ -5,8 +5,9 @@ A desktop app for keeping track of directories and organizing them with tags. It
 The app is at an early stage. It has four pages:
 
 - **Manage** lists your directories. You can add directories and tags, edit a directory's title and tags, process idle directories, disable directories and enable them again, and filter the list by status, tag and creation date.
-- **Settings** has your Gemini API key, under **Semantic**.
-- **Ask** and **History** are placeholders for now.
+- **Ask** finds the documents that fit a request best. See [Searching](#searching).
+- **Settings** has your Gemini API key and how many documents a search returns, under **Semantic**.
+- **History** is a placeholder for now.
 
 ## Documents
 
@@ -40,6 +41,21 @@ The app checks directories when it starts, when you add or re-enable one, after 
 If a directory's drive isn't mounted, its row says so. The directory keeps its status and documents, and can't be processed until you mount the drive again. This works on Linux and macOS.
 
 **Process** is greyed out while a directory can't be read, such as when its folder is missing or its drive isn't mounted. Once that's solved, return to the app's window to check the directory again.
+
+## Searching
+
+On the **Ask** page, describe what you're looking for in up to 2,000 characters, and press Enter or **Search**. Shift+Enter starts a new line. Only processed documents can be found.
+
+The app embeds your request with Gemini, compares it with all chunks on your computer, and lists the best documents. It doesn't write an answer. Each result has:
+
+- A score. The chunk closest to your request decides most of it, and other close chunks raise it a little. It's for comparing results with each other, and doesn't say how likely a document is to be right.
+- How many of its chunks match, which means that they're about as close as the best chunk of all documents.
+- Buttons to open the document, or to show it in your file manager.
+
+**New** clears the request, and cancels a search in progress. To change how many documents are listed, from 1 to 50, go to **Settings**. It's 10 at first.
+
+> [!IMPORTANT]
+> Searching sends your request to Google, under the same terms as processing.
 
 ## Getting started
 
@@ -119,16 +135,16 @@ cargo clippy --features mock
 cargo test
 ```
 
-To check that Gemini still works as expected, set up your key and run `cargo test live -- --ignored`. This sends two short sentences to it.
+To check that Gemini still works as expected, set up your key and run `cargo test live -- --ignored`. This sends a few short sentences to it.
 
 | Path | Contents |
 |---|---|
-| `src/domain/` | Items, tags, documents, chunks and filters, and their rules |
+| `src/domain/` | Items, tags, documents, chunks, filters and search results, and their rules |
 | `src/application/` | What the app can do, and the traits for what it needs from outside |
 | `src/adapters/ui.rs`, `src/adapters/ui/` | The window, the pages and shared interface components |
 | `src/adapters/sqlite.rs`, `src/adapters/mock.rs` | The providers that keep data |
 | `src/adapters/disk.rs` | Finding and reading documents on disk |
-| `src/adapters/gemini.rs` | Embedding text with Gemini |
+| `src/adapters/gemini.rs` | Embedding documents and requests with Gemini |
 | `src/main.rs` | Choosing the adapters, and the `migrate` command |
 | `migrations/` | The database schema |
 | `mock/` | Sample data |
