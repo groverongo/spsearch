@@ -227,7 +227,7 @@ fn stores_behave_the_same() {
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 31] = [
+    let changes: [(bool, Change); 33] = [
         (
             true,
             Box::new(|store| store.add_tag(&tag("2"), &Action::example()).map(drop)),
@@ -327,6 +327,8 @@ fn stores_behave_the_same() {
         (true, Box::new(|store| store.set_api_key(Some("second")))),
         (true, Box::new(|store| store.set_api_key(None))),
         (true, Box::new(|store| store.set_api_key(None))),
+        (true, Box::new(|store| store.set_parallel_embeds(1))),
+        (true, Box::new(|store| store.set_parallel_embeds(8))),
         (true, Box::new(|store| store.set_result_limit(5))),
         (true, Box::new(|store| store.set_result_limit(20))),
         (true, Box::new(|store| store.set_query_batch_size(10))),
@@ -354,6 +356,11 @@ fn stores_behave_the_same() {
         );
         let keys = (mock.api_key().unwrap(), sqlite.api_key().unwrap());
         assert_eq!(keys.0, keys.1, "change {index}");
+        let parallel = (
+            mock.parallel_embeds().unwrap(),
+            sqlite.parallel_embeds().unwrap(),
+        );
+        assert_eq!(parallel.0, parallel.1, "change {index}");
         let limits = (mock.result_limit().unwrap(), sqlite.result_limit().unwrap());
         assert_eq!(limits.0, limits.1, "change {index}");
         let sizes = (mock.query_batch_size(), sqlite.query_batch_size());

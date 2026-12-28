@@ -1,4 +1,9 @@
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
+
+/// How many embedding calls can run at the same time.
+pub const PARALLEL_EMBEDS: RangeInclusive<usize> = 1..=50;
+/// How many embedding calls run at the same time unless the user chose otherwise.
+pub const DEFAULT_PARALLEL_EMBEDS: usize = 4;
 
 /// How long a chunk can be, in characters. Embedding models only read so much:
 /// even if every byte were a token of its own, this many characters would take

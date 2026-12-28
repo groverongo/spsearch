@@ -13,9 +13,10 @@ use jiff::Timestamp;
 use super::ports::{DocumentSource, Embedder, Store};
 use crate::domain::{
     ACTION_BATCH_SIZE, Action, ActionId, ActionKind, Chunk, Color, Contents,
-    DEFAULT_QUERY_BATCH_SIZE, DEFAULT_RESULT_LIMIT, Document, DocumentMatch, ItemRecord,
-    QUERY_BATCH_SIZES, QueryId, RESULT_LIMITS, Ranking, ReadError, SavedAction, SavedQuery, Scan,
-    ScanError, Status, Tag, check_details, check_query, simplified_path, split,
+    DEFAULT_PARALLEL_EMBEDS, DEFAULT_QUERY_BATCH_SIZE, DEFAULT_RESULT_LIMIT, Document,
+    DocumentMatch, ItemRecord, PARALLEL_EMBEDS, QUERY_BATCH_SIZES, QueryId, RESULT_LIMITS, Ranking,
+    ReadError, SavedAction, SavedQuery, Scan, ScanError, Status, Tag, check_details, check_query,
+    simplified_path, split,
 };
 
 /// All items, and all tags they can have.
@@ -38,6 +39,8 @@ pub struct Catalog {
     embedder: Arc<dyn Embedder>,
     /// The key itself is only kept by the store and the embedder.
     has_api_key: bool,
+    /// How many embedding calls can run at the same time.
+    parallel_embeds: usize,
     /// How many documents searches return.
     result_limit: usize,
     /// The past queries loaded so far, starting with the last one.
@@ -148,6 +151,11 @@ impl Catalog {
         let (items, tags) = store.load()?;
         let api_key = store.api_key()?;
         embedder.set_api_key(api_key.as_deref());
+        let parallel_embeds = store.parallel_embeds()?;
+        let parallel_embeds = parallel_embeds
+            .filter(|limit| PARALLEL_EMBEDS.contains(limit))
+            .unwrap_or(DEFAULT_PARALLEL_EMBEDS);
+        embedder.set_parallel_embeds(parallel_embeds);
         let result_limit = store.result_limit()?;
         let result_limit = result_limit.filter(|limit| RESULT_LIMITS.contains(limit));
         let query_batch_size = store.query_batch_size()?;
@@ -161,6 +169,7 @@ impl Catalog {
             source: Arc::new(source),
             embedder: Arc::new(embedder),
             has_api_key: api_key.is_some(),
+            parallel_embeds,
             result_limit: result_limit.unwrap_or(DEFAULT_RESULT_LIMIT),
             history: Vec::new(),
             has_more_history: true,
@@ -208,6 +217,23 @@ impl Catalog {
             .map_err(|error| format!("Couldn't remove the API key: {error}"))?;
         self.embedder.set_api_key(None);
         self.has_api_key = false;
+        Ok(())
+    }
+
+    /// How many embedding calls can run at the same time.
+    pub fn parallel_embeds(&self) -> usize {
+        self.parallel_embeds
+    }
+
+    /// Saves how many embedding calls can run at the same time, from now on.
+    /// `limit` is what the user entered.
+    pub fn set_parallel_embeds(&mut self, limit: &str) -> Result<(), String> {
+        let limit = check_number(limit, PARALLEL_EMBEDS)?;
+        self.store
+            .set_parallel_embeds(limit)
+            .map_err(|error| format!("Couldn't save the number of parallel calls: {error}"))?;
+        self.embedder.set_parallel_embeds(limit);
+        self.parallel_embeds = limit;
         Ok(())
     }
 
@@ -1417,9 +1443,12 @@ mod tests {
         assert_eq!(catalog.tags().len(), 1);
     }
 
-    /// Remembers the key it was given.
+    /// Remembers the key and parallel call limit it was given.
     #[derive(Default)]
-    struct KeyedEmbedder(Arc<Mutex<Option<String>>>);
+    struct KeyedEmbedder {
+        key: Arc<Mutex<Option<String>>>,
+        parallel_embeds: Arc<Mutex<Option<usize>>>,
+    }
 
     impl Embedder for KeyedEmbedder {
         fn approach(&self) -> &str {
@@ -1432,14 +1461,17 @@ mod tests {
             Ok(Vec::new())
         }
         fn set_api_key(&self, key: Option<&str>) {
-            *self.0.lock().unwrap() = key.map(str::to_owned);
+            *self.key.lock().unwrap() = key.map(str::to_owned);
+        }
+        fn set_parallel_embeds(&self, limit: usize) {
+            *self.parallel_embeds.lock().unwrap() = Some(limit);
         }
     }
 
     #[test]
     fn api_keys_are_saved_and_used_right_away() {
         let embedder = KeyedEmbedder::default();
-        let used = Arc::clone(&embedder.0);
+        let used = Arc::clone(&embedder.key);
         let used = || used.lock().unwrap().clone();
         let mut catalog = Catalog::load(MockStore::empty(), FakeSource(None), embedder).unwrap();
         assert!(!catalog.has_api_key());
@@ -1504,6 +1536,44 @@ mod tests {
             let error = catalog.check_document_job("/a", name)().unwrap_err();
             assert_eq!(error, reason);
         }
+    }
+
+    #[test]
+    fn parallel_embeds_are_saved_if_they_are_in_range() {
+        let embedder = KeyedEmbedder::default();
+        let used = Arc::clone(&embedder.parallel_embeds);
+        let used = || *used.lock().unwrap();
+        let mut catalog = Catalog::load(MockStore::empty(), FakeSource(None), embedder).unwrap();
+        assert_eq!(catalog.parallel_embeds(), DEFAULT_PARALLEL_EMBEDS);
+        assert_eq!(used(), Some(DEFAULT_PARALLEL_EMBEDS));
+
+        for (entered, limit) in [(" 1 ", 1), ("50", 50)] {
+            catalog.set_parallel_embeds(entered).unwrap();
+            assert_eq!(catalog.parallel_embeds(), limit);
+            assert_eq!(used(), Some(limit));
+            assert_eq!(catalog.store.parallel_embeds().unwrap(), Some(limit));
+        }
+        for refused in ["", "0", "51", "-1", "1.5", "four"] {
+            assert!(catalog.set_parallel_embeds(refused).is_err(), "{refused}");
+            assert_eq!(catalog.parallel_embeds(), 50);
+            assert_eq!(used(), Some(50));
+        }
+
+        let mut store = MockStore::empty();
+        store.set_parallel_embeds(2).unwrap();
+        let embedder = KeyedEmbedder::default();
+        let used = Arc::clone(&embedder.parallel_embeds);
+        let catalog = Catalog::load(store, FakeSource(None), embedder).unwrap();
+        assert_eq!(catalog.parallel_embeds(), 2);
+        assert_eq!(*used.lock().unwrap(), Some(2));
+
+        // Out-of-range values saved by another version fall back to the default.
+        let mut store = MockStore::empty();
+        store.set_parallel_embeds(0).unwrap();
+        assert_eq!(
+            catalog_from(store).parallel_embeds(),
+            DEFAULT_PARALLEL_EMBEDS
+        );
     }
 
     #[test]
@@ -1720,6 +1790,12 @@ mod tests {
             fn set_api_key(&mut self, _: Option<&str>) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
+            fn parallel_embeds(&mut self) -> io::Result<Option<usize>> {
+                Ok(Some(2))
+            }
+            fn set_parallel_embeds(&mut self, _: usize) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
             fn result_limit(&mut self) -> io::Result<Option<usize>> {
                 Ok(None)
             }
@@ -1762,7 +1838,8 @@ mod tests {
         }
 
         let embedder = KeyedEmbedder::default();
-        let key = Arc::clone(&embedder.0);
+        let key = Arc::clone(&embedder.key);
+        let parallel = Arc::clone(&embedder.parallel_embeds);
         let store = BrokenStore {
             saves_actions: true,
         };
@@ -1770,6 +1847,9 @@ mod tests {
         assert!(catalog.set_api_key("new").is_err());
         assert!(catalog.remove_api_key().is_err());
         assert!(catalog.has_api_key());
+        assert!(catalog.set_parallel_embeds("8").is_err());
+        assert_eq!(catalog.parallel_embeds(), 2);
+        assert_eq!(*parallel.lock().unwrap(), Some(2));
         assert!(catalog.set_result_limit("5").is_err());
         assert_eq!(catalog.result_limit(), DEFAULT_RESULT_LIMIT);
         assert!(catalog.set_query_batch_size("10").is_err());
@@ -1876,6 +1956,12 @@ mod tests {
                 Ok(None)
             }
             fn set_api_key(&mut self, _: Option<&str>) -> io::Result<()> {
+                Ok(())
+            }
+            fn parallel_embeds(&mut self) -> io::Result<Option<usize>> {
+                Ok(None)
+            }
+            fn set_parallel_embeds(&mut self, _: usize) -> io::Result<()> {
                 Ok(())
             }
             fn result_limit(&mut self) -> io::Result<Option<usize>> {

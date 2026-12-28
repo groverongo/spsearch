@@ -1,6 +1,6 @@
 use std::{
     env, io,
-    sync::{PoisonError, RwLock},
+    sync::{Condvar, Mutex, PoisonError, RwLock},
     thread,
     time::Duration,
 };
@@ -8,7 +8,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use ureq::{Agent, http::StatusCode};
 
-use crate::application::ports::Embedder;
+use crate::{application::ports::Embedder, domain::DEFAULT_PARALLEL_EMBEDS};
 
 /// The variable with the key for the Gemini API, in the environment or `.env`.
 const KEY_VARIABLE: &str = "GEMINI_API_KEY";
@@ -26,9 +26,11 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// Takes the place of the key in messages from Gemini.
 const HIDDEN_KEY: &str = "[hidden]";
 /// How long to wait before trying again when Gemini is busy, which doubles each
-/// time. Altogether that's just over a minute, as limits apply per minute.
+/// time.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRIES: u32 = 5;
+/// How many times to try again after hitting Gemini's rate limit (429).
+const RATE_LIMIT_RETRIES: u32 = 1;
 
 /// Embeds text with Google's Gemini Embedding 2, which sends it to Google.
 pub struct Gemini {
@@ -39,7 +41,59 @@ pub struct Gemini {
     key: Result<String, String>,
     endpoint: String,
     retry_delay: Duration,
+    limiter: Limiter,
     agent: Agent,
+}
+
+/// Lets only so many requests run at the same time.
+struct Limiter {
+    state: Mutex<LimiterState>,
+    changed: Condvar,
+}
+
+struct LimiterState {
+    active: usize,
+    limit: usize,
+}
+
+struct Permit<'a>(&'a Limiter);
+
+impl Limiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: Mutex::new(LimiterState {
+                active: 0,
+                limit: limit.max(1),
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn set_limit(&self, limit: usize) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.limit = limit.max(1);
+        self.changed.notify_all();
+    }
+
+    fn acquire(&self) -> Permit<'_> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.active >= state.limit {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.active += 1;
+        Permit(self)
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.active -= 1;
+        self.0.changed.notify_one();
+    }
 }
 
 #[derive(Serialize)]
@@ -132,6 +186,7 @@ impl Gemini {
             key,
             endpoint: endpoint.to_owned(),
             retry_delay,
+            limiter: Limiter::new(DEFAULT_PARALLEL_EMBEDS),
             agent: config.into(),
         }
     }
@@ -151,45 +206,73 @@ impl Gemini {
     fn embed_batch(&self, key: &str, request: &BatchRequest) -> io::Result<Vec<Vec<f32>>> {
         let mut delay = self.retry_delay;
         let mut retries = 0;
-        let mut response = loop {
-            let response = self
-                .agent
-                .post(&self.endpoint)
-                .header("x-goog-api-key", key)
-                .send_json(request)
-                .map_err(unreachable)?;
-            if !is_temporary(response.status()) || retries == MAX_RETRIES {
-                break response;
+        let mut rate_limit_retries = 0;
+        loop {
+            let result = {
+                let _permit = self.limiter.acquire();
+                let mut response = self
+                    .agent
+                    .post(&self.endpoint)
+                    .header("x-goog-api-key", key)
+                    .send_json(request)
+                    .map_err(unreachable)?;
+                let status = response.status();
+                if can_retry(status, retries, rate_limit_retries) {
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        rate_limit_retries += 1;
+                    }
+                    None
+                } else {
+                    Some(read_response(
+                        status,
+                        response.body_mut(),
+                        key,
+                        request.requests.len(),
+                    ))
+                }
+            };
+            if let Some(result) = result {
+                return result;
             }
             thread::sleep(delay);
             delay *= 2;
             retries += 1;
-        };
-
-        let status = response.status();
-        let body = response.body_mut();
-        if !status.is_success() {
-            let reason = body.read_json::<ErrorResponse>();
-            let reason = reason.map_or(status.to_string(), |response| response.error.message);
-            // Some messages say which key was refused.
-            let reason = reason.replace(key, HIDDEN_KEY);
-            let reason = reason.trim_end_matches('.');
-            return Err(io::Error::other(format!("Gemini refused it: {reason}")));
         }
-        let unexpected = || io::Error::other("Gemini sent an unexpected response");
-        let response: BatchResponse = body.read_json().map_err(|error| match error {
-            ureq::Error::Json(error) if !error.is_io() => unexpected(),
-            error => unreachable(error),
-        })?;
-        let embeddings: Vec<_> = response
-            .embeddings
-            .into_iter()
-            .map(|embedding| embedding.values)
-            .collect();
-        let is_complete = embeddings.len() == request.requests.len()
-            && embeddings.iter().all(|values| values.len() == DIMENSIONS);
-        is_complete.then_some(embeddings).ok_or_else(unexpected)
     }
+}
+
+fn read_response(
+    status: StatusCode,
+    body: &mut ureq::Body,
+    key: &str,
+    expected_count: usize,
+) -> io::Result<Vec<Vec<f32>>> {
+    if !status.is_success() {
+        let reason = body.read_json::<ErrorResponse>();
+        let reason = reason.map_or(status.to_string(), |response| response.error.message);
+        // Some messages say which key was refused.
+        let reason = reason.replace(key, HIDDEN_KEY);
+        let reason = reason.trim_end_matches('.');
+        let message = if status == StatusCode::TOO_MANY_REQUESTS {
+            format!("Gemini rate limit reached (429), even after retrying once: {reason}")
+        } else {
+            format!("Gemini refused it: {reason}")
+        };
+        return Err(io::Error::other(message));
+    }
+    let unexpected = || io::Error::other("Gemini sent an unexpected response");
+    let response: BatchResponse = body.read_json().map_err(|error| match error {
+        ureq::Error::Json(error) if !error.is_io() => unexpected(),
+        error => unreachable(error),
+    })?;
+    let embeddings: Vec<_> = response
+        .embeddings
+        .into_iter()
+        .map(|embedding| embedding.values)
+        .collect();
+    let is_complete = embeddings.len() == expected_count
+        && embeddings.iter().all(|values| values.len() == DIMENSIONS);
+    is_complete.then_some(embeddings).ok_or_else(unexpected)
 }
 
 fn unreachable(error: ureq::Error) -> io::Error {
@@ -239,9 +322,17 @@ fn find_key(
     })
 }
 
-/// Whether the same request may work later.
-fn is_temporary(status: StatusCode) -> bool {
-    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+/// Whether the same request may work later. Rate limits are only retried once,
+/// so the user is told instead of waiting through many backoffs.
+fn can_retry(status: StatusCode, retries: u32, rate_limit_retries: u32) -> bool {
+    if retries >= MAX_RETRIES {
+        return false;
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        rate_limit_retries < RATE_LIMIT_RETRIES
+    } else {
+        status.is_server_error()
+    }
 }
 
 impl Embedder for Gemini {
@@ -276,6 +367,10 @@ impl Embedder for Gemini {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         *saved = key.map(str::to_owned);
+    }
+
+    fn set_parallel_embeds(&self, limit: usize) {
+        self.limiter.set_limit(limit);
     }
 }
 
@@ -433,10 +528,30 @@ mod tests {
         assert_eq!(gemini.embed("a", &texts(1)).unwrap().len(), 1);
         assert_eq!(server.join().unwrap().len(), 3);
 
-        let attempts = MAX_RETRIES as usize + 1;
+        // Rate limits (429) are only retried once, then processing stops with a message.
+        let attempts = RATE_LIMIT_RETRIES as usize + 1;
         let (gemini, server) = serve((0..attempts).map(|_| busy()).collect());
         let error = gemini.embed("a", &texts(1)).unwrap_err().to_string();
-        assert_eq!(error, "Gemini refused it: Quota exceeded");
+        assert_eq!(
+            error,
+            "Gemini rate limit reached (429), even after retrying once: Quota exceeded"
+        );
+        assert_eq!(server.join().unwrap().len(), attempts);
+
+        // A single 429 that clears on retry still succeeds.
+        let (gemini, server) = serve(vec![busy(), embeddings(0..1)]);
+        assert_eq!(gemini.embed("a", &texts(1)).unwrap().len(), 1);
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        // Server errors keep using the full retry budget.
+        let attempts = MAX_RETRIES as usize + 1;
+        let (gemini, server) = serve(
+            (0..attempts)
+                .map(|_| failure(503, "Unavailable."))
+                .collect(),
+        );
+        let error = gemini.embed("a", &texts(1)).unwrap_err().to_string();
+        assert_eq!(error, "Gemini refused it: Unavailable");
         assert_eq!(server.join().unwrap().len(), attempts);
 
         let (gemini, server) = serve(vec![failure(400, "API key not valid.")]);
@@ -531,6 +646,108 @@ mod tests {
         let locked = dotenvy::Error::Io(io::ErrorKind::PermissionDenied.into());
         let error = find_key(None, [Err(locked)]).unwrap_err();
         assert!(error.starts_with("Couldn't read .env"), "{error}");
+    }
+
+    #[test]
+    fn parallel_requests_do_not_exceed_the_limit() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        for limit in [1, 2] {
+            const TOTAL: usize = 5;
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}/embed", listener.local_addr().unwrap());
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let server_active = Arc::clone(&active);
+            let server_peak = Arc::clone(&peak);
+            let server = thread::spawn(move || {
+                let workers: Vec<_> = (0..TOTAL)
+                    .map(|_| {
+                        let (stream, _) = listener.accept().unwrap();
+                        let active = Arc::clone(&server_active);
+                        let peak = Arc::clone(&server_peak);
+                        thread::spawn(move || {
+                            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(current, Ordering::SeqCst);
+                            let mut stream = BufReader::new(stream);
+                            let mut head = String::new();
+                            while !head.ends_with("\r\n\r\n") {
+                                stream.read_line(&mut head).unwrap();
+                            }
+                            let head = head.to_lowercase();
+                            let length = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length: "));
+                            let mut body = vec![0; length.unwrap().parse().unwrap()];
+                            stream.read_exact(&mut body).unwrap();
+                            thread::sleep(Duration::from_millis(50));
+                            let (status, body) = embeddings(0..1);
+                            let response = format!(
+                                "HTTP/1.1 {status} Status\r\nConnection: close\r\n\
+                                 Content-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            stream.get_mut().write_all(response.as_bytes()).unwrap();
+                            active.fetch_sub(1, Ordering::SeqCst);
+                        })
+                    })
+                    .collect();
+                for worker in workers {
+                    worker.join().unwrap();
+                }
+            });
+
+            let gemini = Arc::new(Gemini::new(Ok(KEY.into()), &endpoint, Duration::ZERO));
+            gemini.set_parallel_embeds(limit);
+            let calls: Vec<_> = (0..TOTAL)
+                .map(|index| {
+                    let gemini = Arc::clone(&gemini);
+                    thread::spawn(move || {
+                        if index == 0 {
+                            gemini.embed_query("search").unwrap();
+                        } else {
+                            gemini.embed("a", &texts(1)).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for call in calls {
+                call.join().unwrap();
+            }
+            server.join().unwrap();
+            assert!(
+                peak.load(Ordering::SeqCst) <= limit,
+                "peak exceeded {limit}"
+            );
+            assert_eq!(active.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn raising_the_limit_wakes_waiting_calls_and_zero_still_runs() {
+        let limiter = Limiter::new(0);
+        let permit = limiter.acquire();
+        drop(permit);
+
+        let limiter = std::sync::Arc::new(Limiter::new(1));
+        let first = limiter.acquire();
+        let waiting = std::sync::Arc::clone(&limiter);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let _permit = waiting.acquire();
+            started_tx.send(()).unwrap();
+        });
+        assert!(
+            started_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "should wait while limit is 1"
+        );
+        limiter.set_limit(2);
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        waiter.join().unwrap();
+        drop(first);
     }
 
     #[test]
