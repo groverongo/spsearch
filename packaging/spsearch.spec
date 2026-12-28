@@ -1,0 +1,43 @@
+%global debug_package %{nil}
+
+Name:           spsearch
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        Find documents by what they're about
+License:        LicenseRef-Proprietary
+URL:            https://github.com/groverongo/spsearch
+Source0:        %{name}-%{version}.tar.gz
+
+BuildRequires:  gcc
+BuildRequires:  desktop-file-utils
+BuildRequires:  pkgconfig(xkbcommon)
+
+# Libraries loaded at run time and files the app needs, which rpmbuild can't detect
+Requires:       vulkan-loader
+Requires:       libwayland-client
+Requires:       fontconfig
+Requires:       hicolor-icon-theme
+Recommends:     mesa-vulkan-drivers
+
+%description
+SPSearch is a desktop app that keeps track of directories and finds the
+documents in them by what they're about.
+
+%prep
+%autosetup
+
+%build
+cargo build --release --locked
+
+%install
+install -Dpm755 target/release/spsearch -t %{buildroot}%{_bindir}
+install -Dpm644 assets/app/spsearch.desktop -t %{buildroot}%{_datadir}/applications
+install -Dpm644 assets/app/spsearch.png -t %{buildroot}%{_datadir}/icons/hicolor/512x512/apps
+
+%check
+desktop-file-validate %{buildroot}%{_datadir}/applications/spsearch.desktop
+
+%files
+%{_bindir}/spsearch
+%{_datadir}/applications/spsearch.desktop
+%{_datadir}/icons/hicolor/512x512/apps/spsearch.png

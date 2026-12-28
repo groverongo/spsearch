@@ -94,6 +94,33 @@ Cargo's `bin` folder, usually `~/.cargo/bin`, has to be in your desktop session'
 
 To change the icon, replace `assets/app/spsearch.png` with another PNG of 512 × 512 pixels, and run the last command again.
 
+### As a Fedora package
+
+[`packaging/spsearch.spec`](packaging/spsearch.spec) describes an RPM package, which `dnf` can install for all users. Building it needs Rust 1.100 or later and these tools:
+
+```sh
+sudo dnf install rpm-build gcc desktop-file-utils libxkbcommon-devel
+```
+
+Then, from the project's folder:
+
+```sh
+mkdir -p target/rpm/SOURCES
+git archive --prefix=spsearch-0.1.0/ -o target/rpm/SOURCES/spsearch-0.1.0.tar.gz HEAD
+CARGO_BUILD_JOBS=4 rpmbuild -bb --define "_topdir $PWD/target/rpm" packaging/spsearch.spec
+sudo dnf install ./target/rpm/RPMS/x86_64/spsearch-0.1.0-1.*.x86_64.rpm
+```
+
+- The package only has what's committed, as `git archive` packs `HEAD`.
+- `CARGO_BUILD_JOBS` limits how many crates are compiled at once, as the build can otherwise run out of memory. Lower it if that still happens.
+- For a new version, change it in `Cargo.toml`, in the spec and in the commands above.
+- If you installed the app for your user before, remove that copy, as it may be used instead of the package:
+
+  ```sh
+  cargo uninstall spsearch
+  rm ~/.local/share/applications/spsearch.desktop ~/.local/share/icons/hicolor/512x512/apps/spsearch.png
+  ```
+
 ## Where data is kept
 
 The app reads and saves its data through the `Store` trait in `src/application/ports.rs`, which has two providers:
@@ -157,6 +184,7 @@ To check that Gemini still works as expected, set up your key and run `cargo tes
 | `src/domain/` | Items, tags, documents, chunks, filters and search results, and their rules |
 | `src/application/` | What the app can do, and the traits for what it needs from outside |
 | `assets/app/` | The app's icon and `.desktop` file |
+| `packaging/` | The spec file for the Fedora package |
 | `src/adapters/ui.rs`, `src/adapters/ui/` | The window, the pages and shared interface components |
 | `src/adapters/sqlite.rs`, `src/adapters/mock.rs` | The providers that keep data |
 | `src/adapters/disk.rs` | Finding and reading documents on disk |
