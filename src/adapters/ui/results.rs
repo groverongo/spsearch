@@ -125,7 +125,7 @@ impl Results {
         let name = SharedString::from(&document.name);
         let item = self.catalog.read(cx).item(&document.directory);
         let path = SharedString::from(document.path().display().to_string());
-        // The item may have been removed since the search.
+        // Items can't be removed, so the path is only shown if something is wrong.
         let title = item.map_or(&document.directory, |item| &item.title);
         let location = div()
             .id("location")
