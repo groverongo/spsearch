@@ -2,12 +2,13 @@
 
 A desktop app for keeping track of directories and organizing them with tags. It's written in Rust with [GPUI](https://gpui.rs).
 
-The app is at an early stage. It has four pages:
+The app is at an early stage. It has five pages:
 
 - **Manage** lists your directories. You can add directories and tags, edit a directory's title and tags, process idle directories, disable directories and enable them again, and filter the list by status, tag and creation date.
 - **Ask** finds the documents that fit a request best. See [Searching](#searching).
 - **Settings** has your Gemini API key, how many documents a search returns, and how many past queries History loads at a time, under **Semantic**.
 - **History** lists what you searched for, with how many documents each search found and when. Click one to see its results as they were then, without searching again. Searches are saved on your computer, unencrypted, and can't be deleted in the app yet.
+- **Audit** lists what you did and when: adding, editing, processing, disabling and enabling directories, adding tags, and sending queries, including searches that failed or that you cancelled. Point at an entry about a directory to see its path. The list is kept like the history, unencrypted, and can't be deleted in the app yet. It starts with what you do after updating the app.
 
 ## Documents
 
@@ -104,7 +105,7 @@ erDiagram
     documents ||--o{ chunks : "is split into"
 ```
 
-The `settings` table stands on its own, with a name and a value for each setting.
+The `settings` table stands on its own, with a name and a value for each setting. So does `actions`, with what the Audit page lists. It has copies of titles, names and paths, so later changes don't affect it.
 
 The chunks of a document are kept in order, each with its embedding and where its text starts and ends. To get the text, the document has to be read again. If its SHA-256 hash is no longer the one in `documents`, it has changed and the chunks may be somewhere else. `approach` says how the embedding was made, such as `gemini-embedding-2/768`, as only embeddings made the same way can be compared.
 

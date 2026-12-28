@@ -12,9 +12,10 @@ use jiff::Timestamp;
 
 use super::ports::{DocumentSource, Embedder, Store};
 use crate::domain::{
-    Chunk, Color, Contents, DEFAULT_QUERY_BATCH_SIZE, DEFAULT_RESULT_LIMIT, Document,
-    DocumentMatch, ItemRecord, QUERY_BATCH_SIZES, QueryId, RESULT_LIMITS, Ranking, ReadError,
-    SavedQuery, Scan, ScanError, Status, Tag, check_details, check_query, simplified_path, split,
+    ACTION_BATCH_SIZE, Action, ActionId, ActionKind, Chunk, Color, Contents,
+    DEFAULT_QUERY_BATCH_SIZE, DEFAULT_RESULT_LIMIT, Document, DocumentMatch, ItemRecord,
+    QUERY_BATCH_SIZES, QueryId, RESULT_LIMITS, Ranking, ReadError, SavedAction, SavedQuery, Scan,
+    ScanError, Status, Tag, check_details, check_query, simplified_path, split,
 };
 
 /// All items, and all tags they can have.
@@ -45,6 +46,10 @@ pub struct Catalog {
     has_more_history: bool,
     /// How many of them are loaded at a time.
     query_batch_size: usize,
+    /// What the user did, as far as it's loaded, starting with the last action.
+    actions: Vec<Rc<SavedAction>>,
+    /// Whether the store may have older ones.
+    has_more_actions: bool,
 }
 
 /// What is needed to add an item.
@@ -160,6 +165,8 @@ impl Catalog {
             history: Vec::new(),
             has_more_history: true,
             query_batch_size: query_batch_size.unwrap_or(DEFAULT_QUERY_BATCH_SIZE),
+            actions: Vec::new(),
+            has_more_actions: true,
         })
     }
 
@@ -317,6 +324,54 @@ impl Catalog {
         Ok(())
     }
 
+    /// What the user did, as far as it's loaded, starting with the last action. New
+    /// ones are added at the start, and [`Self::load_actions`] adds older ones at
+    /// the end.
+    pub fn actions(&self) -> &[Rc<SavedAction>] {
+        &self.actions
+    }
+
+    /// Whether [`Self::load_actions`] may find older actions.
+    pub fn has_more_actions(&self) -> bool {
+        self.has_more_actions
+    }
+
+    /// Loads the next few past actions.
+    pub fn load_actions(&mut self) -> Result<(), String> {
+        let last = self.actions.last().map(|saved| saved.id);
+        let older = self
+            .store
+            .actions(last, ACTION_BATCH_SIZE)
+            .map_err(|error| format!("Couldn't load what you did: {error}"))?;
+        self.has_more_actions = older.len() == ACTION_BATCH_SIZE;
+        self.actions.extend(older.into_iter().map(Rc::new));
+        Ok(())
+    }
+
+    /// Keeps that the user sent a query at `created_at`, even if the search fails
+    /// or is cancelled later. [`Self::record_query`] saves what it finds.
+    pub fn record_search(&mut self, text: &str, created_at: Timestamp) -> Result<(), String> {
+        self.record_action(Action {
+            kind: ActionKind::Ask,
+            name: text.to_owned(),
+            path: None,
+            created_at,
+        })
+        .map_err(|error| format!("Couldn't save your request in the audit: {error}"))
+    }
+
+    /// Saves an action that changes nothing else in the store.
+    fn record_action(&mut self, action: Action) -> io::Result<()> {
+        let id = self.store.add_action(&action)?;
+        self.show_action(id, action);
+        Ok(())
+    }
+
+    /// Adds an action that was just saved to those loaded.
+    fn show_action(&mut self, id: ActionId, action: Action) {
+        self.actions.insert(0, Rc::new(SavedAction { id, action }));
+    }
+
     /// The color of the tag called `name`, if there is one.
     pub fn tag_color(&self, name: &str) -> Option<Color> {
         let tag = self.tags.iter().find(|tag| tag.name == name);
@@ -349,10 +404,16 @@ impl Catalog {
             .check_directory(Path::new(&item.path), None)
             .map_err(|error| error.to_string())?;
         item.path = simplified_path(&item.path);
-        self.store
-            .add_item(&item)
+        let action = Action {
+            created_at: item.created_at,
+            ..item_action(ActionKind::CreateItem, &item)
+        };
+        let id = self
+            .store
+            .add_item(&item, &action)
             .map_err(|error| format!("Couldn't save the item: {error}"))?;
         self.items.insert(0, Rc::new(item));
+        self.show_action(id, action);
         Ok(())
     }
 
@@ -493,7 +554,7 @@ impl Catalog {
         if find_item(&mut self.items, path)?.status == status {
             return Ok(());
         }
-        self.set_status(path, status)
+        self.set_status(path, status, None)
             .map_err(|message| self.fail_check(path, message))
     }
 
@@ -569,8 +630,13 @@ impl Catalog {
         if item.status != Status::Idle {
             return Err("Only idle directories can be processed".into());
         }
+        let action = item_action(ActionKind::StartProcessing, item);
+        let couldnt_start = format!("Couldn't start processing {}", item.title);
+        // This comes first, so that the item isn't locked if it fails.
+        self.record_action(action)
+            .map_err(|error| format!("{couldnt_start}: {error}"))?;
         self.processing
-            .insert(item.path.clone(), Processing::default());
+            .insert(path.to_owned(), Processing::default());
         Ok(())
     }
 
@@ -689,7 +755,7 @@ impl Catalog {
         let title = &find_item(&mut self.items, path)?.title;
         match processing.describe_skipped(title) {
             Some(message) => Err(message),
-            None => self.set_status(path, Status::Enabled),
+            None => self.set_status(path, Status::Enabled, None),
         }
     }
 
@@ -732,12 +798,18 @@ impl Catalog {
         if item.title == title && item.tags == tags {
             return Ok(());
         }
-        self.store
-            .edit_item(path, &title, &tags)
+        let action = Action {
+            name: title.clone(),
+            ..item_action(ActionKind::EditItem, item)
+        };
+        let id = self
+            .store
+            .edit_item(path, &title, &tags, &action)
             .map_err(|error| format!("Couldn't save the item: {error}"))?;
         let item = Rc::make_mut(item);
         item.title = title;
         item.tags = tags;
+        self.show_action(id, action);
         Ok(())
     }
 
@@ -745,14 +817,27 @@ impl Catalog {
     /// again if it's disabled.
     pub fn toggle_disabled(&mut self, path: &str) -> Result<(), String> {
         self.check_unlocked(path)?;
-        let status = find_item(&mut self.items, path)?.status.toggled();
-        self.set_status(path, status)
+        let item = find_item(&mut self.items, path)?;
+        let status = item.status.toggled();
+        let kind = match status {
+            Status::Disabled => ActionKind::DisableItem,
+            Status::Enabled | Status::Idle => ActionKind::EnableItem,
+        };
+        let action = item_action(kind, item);
+        self.set_status(path, status, Some(action))
     }
 
-    fn set_status(&mut self, path: &str, status: Status) -> Result<(), String> {
+    /// There is only an `action` if the user did this.
+    fn set_status(
+        &mut self,
+        path: &str,
+        status: Status,
+        action: Option<Action>,
+    ) -> Result<(), String> {
         let item = find_item(&mut self.items, path)?;
-        self.store
-            .set_status(path, status)
+        let id = self
+            .store
+            .set_status(path, status, action.as_ref())
             .map_err(|error| format!("Couldn't change the status of {}: {error}", item.title))?;
         let item = Rc::make_mut(item);
         item.status = status;
@@ -760,6 +845,9 @@ impl Catalog {
             item.document_count = 0;
             item.mount_point = None;
             self.checks.remove(path);
+        }
+        if let Some((id, action)) = id.zip(action) {
+            self.show_action(id, action);
         }
         Ok(())
     }
@@ -773,11 +861,29 @@ impl Catalog {
             return Err("There is already a tag with this name".into());
         }
 
-        self.store
-            .add_tag(&tag)
+        let action = Action {
+            kind: ActionKind::CreateTag,
+            name: tag.name.clone(),
+            path: None,
+            created_at: Timestamp::now(),
+        };
+        let id = self
+            .store
+            .add_tag(&tag, &action)
             .map_err(|error| format!("Couldn't save the tag: {error}"))?;
         self.tags.push(tag);
+        self.show_action(id, action);
         Ok(())
+    }
+}
+
+/// What the user is doing to `item` now.
+fn item_action(kind: ActionKind, item: &ItemRecord) -> Action {
+    Action {
+        kind,
+        name: item.title.clone(),
+        path: Some(item.path.clone()),
+        created_at: Timestamp::now(),
     }
 }
 
@@ -974,7 +1080,7 @@ mod tests {
         assert_saved(&mut catalog);
 
         for status in [Status::Enabled, Status::Idle] {
-            catalog.set_status("/mnt/a", status).unwrap();
+            catalog.set_status("/mnt/a", status, None).unwrap();
             let before = catalog.items().to_vec();
             catalog
                 .apply_scan("/mnt/a", Err(not_mounted.clone()))
@@ -1023,7 +1129,9 @@ mod tests {
 
             // Older versions of the app saved paths as they were entered.
             let mut store = MockStore::empty();
-            store.add_item(&item("A", saved)).unwrap();
+            store
+                .add_item(&item("A", saved), &Action::example())
+                .unwrap();
             let mut older = catalog_from(store);
             for added in SPELLINGS {
                 assert!(catalog.add_item(item("B", added)).is_err(), "{added}");
@@ -1194,7 +1302,9 @@ mod tests {
     fn unreadable_documents_are_skipped_and_other_errors_stop_processing() {
         let processed = |names: &[&'static str]| {
             let mut store = MockStore::empty();
-            store.add_item(&idle_item("A", "/a")).unwrap();
+            store
+                .add_item(&idle_item("A", "/a"), &Action::example())
+                .unwrap();
             let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
             let result = process(&mut catalog, "/a", names);
             assert!(!catalog.is_processing("/a"));
@@ -1232,7 +1342,9 @@ mod tests {
     #[test]
     fn deleted_documents_are_removed_even_if_embedding_fails() {
         let mut store = MockStore::empty();
-        store.add_item(&idle_item("A", "/a")).unwrap();
+        store
+            .add_item(&idle_item("A", "/a"), &Action::example())
+            .unwrap();
         let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
         process(&mut catalog, "/a", &["a", "z"]).unwrap();
         let names = ["a", "refused"];
@@ -1262,7 +1374,9 @@ mod tests {
         // The text is the same, and long enough for several chunks.
         let name = "word ".repeat(1000);
         let mut store = MockStore::empty();
-        store.add_item(&idle_item("A", "/a")).unwrap();
+        store
+            .add_item(&idle_item("A", "/a"), &Action::example())
+            .unwrap();
         let embedder = Titled(name.clone());
         let mut catalog = Catalog::load(store, FakeSource(None), embedder).unwrap();
         let found = Scan {
@@ -1375,7 +1489,9 @@ mod tests {
     #[test]
     fn failed_searches_say_why() {
         let mut store = MockStore::empty();
-        store.add_item(&idle_item("A", "/a")).unwrap();
+        store
+            .add_item(&idle_item("A", "/a"), &Action::example())
+            .unwrap();
         let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
         process(&mut catalog, "/a", &["a"]).unwrap();
         let error = catalog.query_job("refused").unwrap()().unwrap_err();
@@ -1481,23 +1597,109 @@ mod tests {
     }
 
     #[test]
+    fn only_what_the_user_does_is_recorded() {
+        let mut catalog = empty_catalog();
+        let sent = Timestamp::UNIX_EPOCH;
+        catalog.add_tag(tag("Rust")).unwrap();
+        catalog
+            .create_item(NewItem {
+                title: "A".into(),
+                path: "/a/".into(),
+                tags: Vec::new(),
+                created_at: sent,
+            })
+            .unwrap();
+        process(&mut catalog, "/a", &["1"]).unwrap();
+        catalog.apply_scan("/a", scan(&["1", "2"])).unwrap();
+        assert_eq!(catalog.items()[0].status, Status::Idle);
+        catalog.edit_item("/a", "B".into(), Vec::new()).unwrap();
+        catalog.toggle_disabled("/a").unwrap();
+        catalog.toggle_disabled("/a").unwrap();
+        catalog.record_search("cat", sent).unwrap();
+        catalog.record_query("cat", sent, &[]).unwrap();
+
+        // None of these change anything.
+        assert!(catalog.add_tag(tag("rust")).is_err());
+        assert!(catalog.add_item(item("C", "/a")).is_err());
+        assert!(catalog.edit_item("/a", "".into(), Vec::new()).is_err());
+        catalog.edit_item("/a", "B".into(), Vec::new()).unwrap();
+        assert!(catalog.start_processing("/unknown").is_err());
+        assert!(catalog.toggle_disabled("/unknown").is_err());
+
+        let actions = catalog.actions().iter().rev().map(|saved| {
+            let action = &saved.action;
+            (action.kind, action.name.as_str(), action.path.as_deref())
+        });
+        let expected = [
+            (ActionKind::CreateTag, "Rust", None),
+            (ActionKind::CreateItem, "A", Some("/a")),
+            (ActionKind::StartProcessing, "A", Some("/a")),
+            (ActionKind::EditItem, "B", Some("/a")),
+            (ActionKind::DisableItem, "B", Some("/a")),
+            (ActionKind::EnableItem, "B", Some("/a")),
+            (ActionKind::Ask, "cat", None),
+        ];
+        assert_eq!(actions.collect::<Vec<_>>(), expected);
+        assert_eq!(catalog.actions()[5].action.created_at, sent);
+
+        let shown: Vec<_> = catalog.actions().iter().map(|a| (**a).clone()).collect();
+        assert_eq!(catalog.store.actions(None, 10).unwrap(), shown);
+    }
+
+    #[test]
+    fn actions_are_loaded_in_batches_without_gaps_or_repetitions() {
+        const SAVED: usize = 2 * ACTION_BATCH_SIZE;
+        let sent = Timestamp::UNIX_EPOCH;
+        let mut store = MockStore::empty();
+        for _ in 0..SAVED {
+            store.add_action(&Action::example()).unwrap();
+        }
+        let mut catalog = catalog_from(store);
+        // Actions can be added before anything is loaded, and in between.
+        catalog.record_search("cat", sent).unwrap();
+        catalog.load_actions().unwrap();
+        catalog.record_search("dog", sent).unwrap();
+        assert_eq!(catalog.actions().len(), ACTION_BATCH_SIZE + 2);
+        while catalog.has_more_actions() {
+            catalog.load_actions().unwrap();
+        }
+        let ids = catalog.actions().iter().map(|saved| saved.id.0);
+        let expected = (1..=SAVED as i64 + 2).rev();
+        assert_eq!(ids.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+    }
+
+    #[test]
     fn failed_saves_change_nothing() {
-        struct BrokenStore;
+        struct BrokenStore {
+            /// Whether actions that change nothing else are saved.
+            saves_actions: bool,
+        }
         impl Store for BrokenStore {
             fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
                 let items = vec![item("Saved", "/saved"), idle_item("Idle", "/idle")];
                 Ok((items, Vec::new()))
             }
-            fn add_item(&mut self, _: &ItemRecord) -> io::Result<()> {
+            fn add_item(&mut self, _: &ItemRecord, _: &Action) -> io::Result<ActionId> {
                 Err(io::ErrorKind::StorageFull.into())
             }
-            fn add_tag(&mut self, _: &Tag) -> io::Result<()> {
+            fn add_tag(&mut self, _: &Tag, _: &Action) -> io::Result<ActionId> {
                 Err(io::ErrorKind::StorageFull.into())
             }
-            fn edit_item(&mut self, _: &str, _: &str, _: &[String]) -> io::Result<()> {
+            fn edit_item(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[String],
+                _: &Action,
+            ) -> io::Result<ActionId> {
                 Err(io::ErrorKind::StorageFull.into())
             }
-            fn set_status(&mut self, _: &str, _: Status) -> io::Result<()> {
+            fn set_status(
+                &mut self,
+                _: &str,
+                _: Status,
+                _: Option<&Action>,
+            ) -> io::Result<Option<ActionId>> {
                 Err(io::ErrorKind::StorageFull.into())
             }
             fn set_mount_point(&mut self, _: &str, _: Option<&str>) -> io::Result<()> {
@@ -1544,6 +1746,16 @@ mod tests {
             fn set_query_batch_size(&mut self, _: usize) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
+            fn add_action(&mut self, _: &Action) -> io::Result<ActionId> {
+                if self.saves_actions {
+                    Ok(ActionId(1))
+                } else {
+                    Err(io::ErrorKind::StorageFull.into())
+                }
+            }
+            fn actions(&mut self, _: Option<ActionId>, _: usize) -> io::Result<Vec<SavedAction>> {
+                Err(io::Error::other("disk I/O error"))
+            }
             fn chunks_job(&self, _: &str) -> ChunksJob {
                 Box::new(|_| Err(io::Error::other("disk I/O error")))
             }
@@ -1551,7 +1763,10 @@ mod tests {
 
         let embedder = KeyedEmbedder::default();
         let key = Arc::clone(&embedder.0);
-        let mut catalog = Catalog::load(BrokenStore, FakeSource(None), embedder).unwrap();
+        let store = BrokenStore {
+            saves_actions: true,
+        };
+        let mut catalog = Catalog::load(store, FakeSource(None), embedder).unwrap();
         assert!(catalog.set_api_key("new").is_err());
         assert!(catalog.remove_api_key().is_err());
         assert!(catalog.has_api_key());
@@ -1586,6 +1801,20 @@ mod tests {
         assert_eq!(pending.new, 2);
         assert_eq!(catalog.items(), before);
         assert!(catalog.tags().is_empty());
+        // Only processing was started, twice.
+        let kinds = catalog.actions().iter().map(|saved| saved.action.kind);
+        assert_eq!(kinds.collect::<Vec<_>>(), [ActionKind::StartProcessing; 2]);
+
+        // Nothing starts without a record of it.
+        let mut catalog = catalog_from(BrokenStore {
+            saves_actions: false,
+        });
+        assert!(catalog.start_processing("/idle").is_err());
+        assert!(!catalog.is_processing("/idle"));
+        assert!(catalog.record_search("cat", sent).is_err());
+        assert!(catalog.load_actions().is_err());
+        assert!(catalog.actions().is_empty());
+        assert!(catalog.has_more_actions());
     }
 
     #[test]
@@ -1608,17 +1837,28 @@ mod tests {
             fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
                 Ok((vec![item("A", "/a")], Vec::new()))
             }
-            fn add_item(&mut self, _: &ItemRecord) -> io::Result<()> {
-                Ok(())
+            fn add_item(&mut self, _: &ItemRecord, _: &Action) -> io::Result<ActionId> {
+                Ok(ActionId(1))
             }
-            fn add_tag(&mut self, _: &Tag) -> io::Result<()> {
-                Ok(())
+            fn add_tag(&mut self, _: &Tag, _: &Action) -> io::Result<ActionId> {
+                Ok(ActionId(1))
             }
-            fn edit_item(&mut self, _: &str, _: &str, _: &[String]) -> io::Result<()> {
-                Ok(())
+            fn edit_item(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[String],
+                _: &Action,
+            ) -> io::Result<ActionId> {
+                Ok(ActionId(1))
             }
-            fn set_status(&mut self, _: &str, _: Status) -> io::Result<()> {
-                self.fail_if(Self::Status)
+            fn set_status(
+                &mut self,
+                _: &str,
+                _: Status,
+                _: Option<&Action>,
+            ) -> io::Result<Option<ActionId>> {
+                self.fail_if(Self::Status).map(|()| None)
             }
             fn set_mount_point(&mut self, _: &str, _: Option<&str>) -> io::Result<()> {
                 self.fail_if(Self::MountPoint)
@@ -1663,6 +1903,12 @@ mod tests {
             }
             fn set_query_batch_size(&mut self, _: usize) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
+            }
+            fn add_action(&mut self, _: &Action) -> io::Result<ActionId> {
+                Ok(ActionId(1))
+            }
+            fn actions(&mut self, _: Option<ActionId>, _: usize) -> io::Result<Vec<SavedAction>> {
+                Err(io::Error::other("disk I/O error"))
             }
             fn chunks_job(&self, _: &str) -> ChunksJob {
                 Box::new(|_| Err(io::Error::other("disk I/O error")))

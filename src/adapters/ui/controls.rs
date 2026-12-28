@@ -22,6 +22,15 @@ pub const DATE_TIME_FORMAT: &str = "%-d %b %Y, %H:%M";
 /// How far beyond the visible part of the list to measure rows. They aren't
 /// drawn, but scrolling to the next one with Tab takes its height.
 pub const LIST_OVERDRAW: f32 = 200.0;
+/// How close to the last row to get before loading more, so that scrolling
+/// doesn't have to stop.
+pub const ROWS_LEFT_TO_LOAD_MORE: usize = 5;
+/// How many characters of a text [`preview`] keeps. Queries can be much longer
+/// than what fits in the window.
+const PREVIEW_LENGTH: usize = 300;
+/// How wide times are in rows, so that they line up. This fits
+/// "30 Sep 2026, 00:00".
+pub const TIME_WIDTH: f32 = 144.0;
 const WINDOW_MARGIN: f32 = 8.0;
 /// How long a spinning icon takes to go around once.
 const SPIN_TIME: Duration = Duration::from_secs(1);
@@ -296,6 +305,29 @@ pub fn error_message(error: SharedString) -> impl IntoElement {
     div().text_sm().text_color(rgb(theme::ERROR)).child(error)
 }
 
+/// Says what went wrong, above the list.
+pub fn alert(id: &'static str, error: SharedString) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Alert)
+        .aria_label(error.clone())
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_4()
+        .px_4()
+        .py_2()
+        .border_b_1()
+        .border_color(rgb(theme::BORDER))
+        .child(error_message(error))
+}
+
+/// The start of a text on a single line.
+pub fn preview(text: &str) -> String {
+    let start: String = text.chars().take(PREVIEW_LENGTH).collect();
+    start.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A floating panel below its parent, which must be `relative()`.
 ///
 /// Clicking outside or pressing Escape calls `on_close`. The outside click goes
@@ -393,6 +425,12 @@ mod tests {
     use gpui::ListAlignment;
 
     use super::*;
+
+    #[test]
+    fn previews_are_short_and_on_one_line() {
+        assert_eq!(preview("cats\n\n  and dogs"), "cats and dogs");
+        assert_eq!(preview(&"ñ".repeat(1000)), "ñ".repeat(PREVIEW_LENGTH));
+    }
 
     #[test]
     fn new_rows_are_visible_at_the_top_of_the_list() {

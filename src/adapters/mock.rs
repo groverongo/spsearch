@@ -10,7 +10,10 @@ use serde::Deserialize;
 
 use crate::{
     application::ports::{ChunksJob, Embedder, SavedChunk, Store},
-    domain::{Color, Document, DocumentMatch, ItemRecord, QueryId, SavedQuery, Status, Tag},
+    domain::{
+        Action, ActionId, Color, Document, DocumentMatch, ItemRecord, QueryId, SavedAction,
+        SavedQuery, Status, Tag,
+    },
 };
 
 const ITEMS: &[u8] = include_bytes!("../../mock/items.json");
@@ -30,6 +33,8 @@ pub struct MockStore {
     /// Starting with the first one, with the documents that each one found.
     queries: Vec<(SavedQuery, Vec<DocumentMatch>)>,
     query_batch_size: Option<usize>,
+    /// Starting with the first one.
+    actions: Vec<SavedAction>,
 }
 
 /// Each document, by name, with the approach of its embeddings.
@@ -143,6 +148,7 @@ impl MockStore {
             result_limit: None,
             queries: Vec::new(),
             query_batch_size: None,
+            actions: Vec::new(),
         }
     }
 
@@ -157,6 +163,7 @@ impl MockStore {
             result_limit: None,
             queries: Vec::new(),
             query_batch_size: None,
+            actions: Vec::new(),
         }
     }
 
@@ -187,24 +194,35 @@ impl Store for MockStore {
         Ok((self.items.clone(), self.tags.clone()))
     }
 
-    fn add_item(&mut self, item: &ItemRecord) -> io::Result<()> {
+    fn add_item(&mut self, item: &ItemRecord, action: &Action) -> io::Result<ActionId> {
         self.items.insert(0, item.clone());
-        Ok(())
+        self.add_action(action)
     }
 
-    fn add_tag(&mut self, tag: &Tag) -> io::Result<()> {
+    fn add_tag(&mut self, tag: &Tag, action: &Action) -> io::Result<ActionId> {
         self.tags.push(tag.clone());
-        Ok(())
+        self.add_action(action)
     }
 
-    fn edit_item(&mut self, path: &str, title: &str, tags: &[String]) -> io::Result<()> {
+    fn edit_item(
+        &mut self,
+        path: &str,
+        title: &str,
+        tags: &[String],
+        action: &Action,
+    ) -> io::Result<ActionId> {
         let item = self.item_mut(path)?;
         item.title = title.to_owned();
         item.tags = tags.to_vec();
-        Ok(())
+        self.add_action(action)
     }
 
-    fn set_status(&mut self, path: &str, status: Status) -> io::Result<()> {
+    fn set_status(
+        &mut self,
+        path: &str,
+        status: Status,
+        action: Option<&Action>,
+    ) -> io::Result<Option<ActionId>> {
         let item = self.item_mut(path)?;
         item.status = status;
         if status == Status::Disabled {
@@ -212,7 +230,7 @@ impl Store for MockStore {
             item.mount_point = None;
             self.documents.remove(path);
         }
-        Ok(())
+        action.map(|action| self.add_action(action)).transpose()
     }
 
     fn set_mount_point(&mut self, path: &str, mount_point: Option<&str>) -> io::Result<()> {
@@ -304,6 +322,22 @@ impl Store for MockStore {
         Ok(())
     }
 
+    fn add_action(&mut self, action: &Action) -> io::Result<ActionId> {
+        let last = self.actions.last().map_or(0, |saved| saved.id.0);
+        let id = ActionId(last + 1);
+        self.actions.push(SavedAction {
+            id,
+            action: action.clone(),
+        });
+        Ok(id)
+    }
+
+    fn actions(&mut self, before: Option<ActionId>, limit: usize) -> io::Result<Vec<SavedAction>> {
+        let actions = self.actions.iter().rev();
+        let older = actions.filter(|saved| before.is_none_or(|before| saved.id < before));
+        Ok(older.take(limit).cloned().collect())
+    }
+
     fn chunks_job(&self, approach: &str) -> ChunksJob {
         let documents = self.documents.clone();
         let approach = approach.to_owned();
@@ -359,8 +393,8 @@ mod tests {
             name: "new".into(),
             ..tags[0].clone()
         };
-        store.add_item(&item).unwrap();
-        store.add_tag(&tag).unwrap();
+        store.add_item(&item, &Action::example()).unwrap();
+        store.add_tag(&tag, &Action::example()).unwrap();
         let document = |name: &str| Document {
             name: name.into(),
             ..Document::default()
@@ -374,12 +408,18 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.documents("/new").unwrap(), ["2.md".into()].into());
-        store.set_status("/new", Status::Disabled).unwrap();
+        store.set_status("/new", Status::Disabled, None).unwrap();
         assert!(store.documents("/new").unwrap().is_empty());
-        assert!(store.set_status("/unknown", Status::Idle).is_err());
+        assert!(store.set_status("/unknown", Status::Idle, None).is_err());
         let new_tags = ["new".into()];
-        store.edit_item("/new", "New", &new_tags).unwrap();
-        assert!(store.edit_item("/unknown", "New", &new_tags).is_err());
+        store
+            .edit_item("/new", "New", &new_tags, &Action::example())
+            .unwrap();
+        assert!(
+            store
+                .edit_item("/unknown", "New", &new_tags, &Action::example())
+                .is_err()
+        );
 
         items.insert(0, item);
         items[0].title = "New".into();

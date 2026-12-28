@@ -72,7 +72,7 @@ mod tests {
             mock::{MockEmbedder, MockStore},
         },
         application::ports::Store,
-        domain::{ItemRecord, Status},
+        domain::{Action, ItemRecord, Status},
     };
 
     /// Has the items `/0`, `/1` and so on, in this order.
@@ -88,7 +88,7 @@ mod tests {
                 document_count: 0,
                 mount_point: None,
             };
-            store.add_item(&item).unwrap();
+            store.add_item(&item, &Action::example()).unwrap();
         }
         Catalog::load(store, Disk, MockEmbedder).unwrap()
     }

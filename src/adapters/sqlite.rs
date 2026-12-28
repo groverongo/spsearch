@@ -18,7 +18,10 @@ use sqlx::{
 use crate::domain::Chunk;
 use crate::{
     application::ports::{ChunksJob, SavedChunk, Store},
-    domain::{Color, Document, DocumentMatch, ItemRecord, QueryId, SavedQuery, Status, Tag},
+    domain::{
+        Action, ActionId, ActionKind, Color, Document, DocumentMatch, ItemRecord, QueryId,
+        SavedAction, SavedQuery, Status, Tag,
+    },
 };
 
 /// Within the user's data folder.
@@ -54,7 +57,7 @@ const CHUNKS_QUERY: &str = "
     ORDER BY documents.id";
 
 /// Keeps items, as directories, their documents with chunks, tags, past queries,
-/// and settings in an SQLite database.
+/// what the user did, and settings in an SQLite database.
 ///
 /// Waits for each query, as [`Store`] isn't async.
 pub struct SqliteStore {
@@ -96,6 +99,47 @@ impl From<StatusName> for Status {
             StatusName::Enabled => Self::Enabled,
             StatusName::Idle => Self::Idle,
             StatusName::Disabled => Self::Disabled,
+        }
+    }
+}
+
+/// How an [`ActionKind`] is written in the database.
+#[derive(sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+enum ActionName {
+    CreateItem,
+    StartProcessing,
+    EditItem,
+    DisableItem,
+    EnableItem,
+    CreateTag,
+    Ask,
+}
+
+impl From<ActionKind> for ActionName {
+    fn from(kind: ActionKind) -> Self {
+        match kind {
+            ActionKind::CreateItem => Self::CreateItem,
+            ActionKind::StartProcessing => Self::StartProcessing,
+            ActionKind::EditItem => Self::EditItem,
+            ActionKind::DisableItem => Self::DisableItem,
+            ActionKind::EnableItem => Self::EnableItem,
+            ActionKind::CreateTag => Self::CreateTag,
+            ActionKind::Ask => Self::Ask,
+        }
+    }
+}
+
+impl From<ActionName> for ActionKind {
+    fn from(name: ActionName) -> Self {
+        match name {
+            ActionName::CreateItem => Self::CreateItem,
+            ActionName::StartProcessing => Self::StartProcessing,
+            ActionName::EditItem => Self::EditItem,
+            ActionName::DisableItem => Self::DisableItem,
+            ActionName::EnableItem => Self::EnableItem,
+            ActionName::CreateTag => Self::CreateTag,
+            ActionName::Ask => Self::Ask,
         }
     }
 }
@@ -186,20 +230,31 @@ impl Store for SqliteStore {
         .map_err(|error| describe("read", &self.path, io_error(error)))
     }
 
-    fn add_item(&mut self, item: &ItemRecord) -> io::Result<()> {
-        block_on(insert_item(&mut self.connection, item)).map_err(io_error)
+    fn add_item(&mut self, item: &ItemRecord, action: &Action) -> io::Result<ActionId> {
+        block_on(insert_item(&mut self.connection, item, action)).map_err(io_error)
     }
 
-    fn add_tag(&mut self, tag: &Tag) -> io::Result<()> {
-        block_on(insert_tag(&mut self.connection, tag)).map_err(io_error)
+    fn add_tag(&mut self, tag: &Tag, action: &Action) -> io::Result<ActionId> {
+        block_on(insert_tag(&mut self.connection, tag, action)).map_err(io_error)
     }
 
-    fn edit_item(&mut self, path: &str, title: &str, tags: &[String]) -> io::Result<()> {
-        block_on(update_item(&mut self.connection, path, title, tags)).map_err(io_error)
+    fn edit_item(
+        &mut self,
+        path: &str,
+        title: &str,
+        tags: &[String],
+        action: &Action,
+    ) -> io::Result<ActionId> {
+        block_on(update_item(&mut self.connection, path, title, tags, action)).map_err(io_error)
     }
 
-    fn set_status(&mut self, path: &str, status: Status) -> io::Result<()> {
-        block_on(update_status(&mut self.connection, path, status)).map_err(io_error)
+    fn set_status(
+        &mut self,
+        path: &str,
+        status: Status,
+        action: Option<&Action>,
+    ) -> io::Result<Option<ActionId>> {
+        block_on(update_status(&mut self.connection, path, status, action)).map_err(io_error)
     }
 
     fn set_mount_point(&mut self, path: &str, mount_point: Option<&str>) -> io::Result<()> {
@@ -264,6 +319,14 @@ impl Store for SqliteStore {
 
     fn set_query_batch_size(&mut self, size: usize) -> io::Result<()> {
         self.set_number_setting(QUERY_BATCH_SIZE_SETTING, size)
+    }
+
+    fn add_action(&mut self, action: &Action) -> io::Result<ActionId> {
+        block_on(insert_action(&mut self.connection, action)).map_err(io_error)
+    }
+
+    fn actions(&mut self, before: Option<ActionId>, limit: usize) -> io::Result<Vec<SavedAction>> {
+        block_on(load_actions(&mut self.connection, before, limit)).map_err(io_error)
     }
 
     /// Uses a connection of its own, so that the window doesn't have to wait.
@@ -387,7 +450,11 @@ async fn load_tags(connection: &mut SqliteConnection) -> sqlx::Result<Vec<Tag>> 
     Ok(tags.collect())
 }
 
-async fn insert_item(connection: &mut SqliteConnection, item: &ItemRecord) -> sqlx::Result<()> {
+async fn insert_item(
+    connection: &mut SqliteConnection,
+    item: &ItemRecord,
+    action: &Action,
+) -> sqlx::Result<ActionId> {
     let created_at = nanoseconds(item.created_at)?;
 
     // Rolled back when dropped without a commit.
@@ -405,7 +472,9 @@ async fn insert_item(connection: &mut SqliteConnection, item: &ItemRecord) -> sq
     .await?
     .last_insert_rowid();
     link_tags(&mut transaction, id, &item.tags).await?;
-    transaction.commit().await
+    let action = insert_action(&mut transaction, action).await?;
+    transaction.commit().await?;
+    Ok(action)
 }
 
 async fn update_item(
@@ -413,7 +482,8 @@ async fn update_item(
     path: &str,
     title: &str,
     tags: &[String],
-) -> sqlx::Result<()> {
+    action: &Action,
+) -> sqlx::Result<ActionId> {
     // Rolled back when dropped without a commit.
     let mut transaction = connection.begin().await?;
     let id: i64 = query_scalar(
@@ -429,7 +499,9 @@ async fn update_item(
         .execute(&mut *transaction)
         .await?;
     link_tags(&mut transaction, id, tags).await?;
-    transaction.commit().await
+    let action = insert_action(&mut transaction, action).await?;
+    transaction.commit().await?;
+    Ok(action)
 }
 
 /// Gives `tags` to a directory that has none.
@@ -453,21 +525,30 @@ async fn link_tags(
     Ok(())
 }
 
-async fn insert_tag(connection: &mut SqliteConnection, tag: &Tag) -> sqlx::Result<()> {
+async fn insert_tag(
+    connection: &mut SqliteConnection,
+    tag: &Tag,
+    action: &Action,
+) -> sqlx::Result<ActionId> {
+    // Rolled back when dropped without a commit.
+    let mut transaction = connection.begin().await?;
     query("INSERT INTO tags (name, description, color) VALUES (?, ?, ?)")
         .bind(tag.name.as_str())
         .bind(tag.description.as_str())
         .bind(tag.color.0)
-        .execute(connection)
+        .execute(&mut *transaction)
         .await?;
-    Ok(())
+    let action = insert_action(&mut transaction, action).await?;
+    transaction.commit().await?;
+    Ok(action)
 }
 
 async fn update_status(
     connection: &mut SqliteConnection,
     path: &str,
     status: Status,
-) -> sqlx::Result<()> {
+    action: Option<&Action>,
+) -> sqlx::Result<Option<ActionId>> {
     // Rolled back when dropped without a commit.
     let mut transaction = connection.begin().await?;
     let id: i64 = query_scalar(
@@ -488,7 +569,12 @@ async fn update_status(
             .execute(&mut *transaction)
             .await?;
     }
-    transaction.commit().await
+    let action = match action {
+        Some(action) => Some(insert_action(&mut transaction, action).await?),
+        None => None,
+    };
+    transaction.commit().await?;
+    Ok(action)
 }
 
 async fn update_mount_point(
@@ -694,6 +780,51 @@ async fn load_query_documents(
                 score,
                 matching_chunks: count(matching_chunks)?,
                 chunk_count: count(chunk_count)?,
+            })
+        })
+        .collect()
+}
+
+async fn insert_action(
+    connection: &mut SqliteConnection,
+    action: &Action,
+) -> sqlx::Result<ActionId> {
+    let result = query("INSERT INTO actions (kind, name, path, created_at) VALUES (?, ?, ?, ?)")
+        .bind(ActionName::from(action.kind))
+        .bind(action.name.as_str())
+        .bind(action.path.as_deref())
+        .bind(nanoseconds(action.created_at)?)
+        .execute(connection)
+        .await?;
+    Ok(ActionId(result.last_insert_rowid()))
+}
+
+async fn load_actions(
+    connection: &mut SqliteConnection,
+    before: Option<ActionId>,
+    limit: usize,
+) -> sqlx::Result<Vec<SavedAction>> {
+    let actions: Vec<(i64, ActionName, String, Option<String>, i64)> = query_as(
+        "SELECT id, kind, name, path, created_at FROM actions
+         WHERE id < ?
+         ORDER BY id DESC
+         LIMIT ?",
+    )
+    .bind(before.map_or(i64::MAX, |before| before.0))
+    .bind(limit as i64)
+    .fetch_all(connection)
+    .await?;
+    let actions = actions.into_iter();
+    actions
+        .map(|(id, kind, name, path, created_at)| {
+            Ok(SavedAction {
+                id: ActionId(id),
+                action: Action {
+                    kind: kind.into(),
+                    name,
+                    path,
+                    created_at: timestamp(created_at)?,
+                },
             })
         })
         .collect()
@@ -959,10 +1090,10 @@ mod tests {
         ];
         let mut store = SqliteStore::open(&path).unwrap();
         for tag in &tags {
-            store.add_tag(tag).unwrap();
+            store.add_tag(tag, &Action::example()).unwrap();
         }
         for item in items.iter().rev() {
-            store.add_item(item).unwrap();
+            store.add_item(item, &Action::example()).unwrap();
         }
         drop(store);
 
@@ -1011,11 +1142,13 @@ mod tests {
         let found = [found("2.md", 0.9), found("1.md", 0.1)];
         let sent = "2026-12-27T07:21:20.043971094Z".parse().unwrap();
         let mut store = open();
-        store.add_item(&item("/a", &[], Status::Enabled)).unwrap();
+        store
+            .add_item(&item("/a", &[], Status::Enabled), &Action::example())
+            .unwrap();
         store.add_document("/a", &document("1.md"), "").unwrap();
         let id = store.add_query("cat", sent, &found).unwrap();
         store.set_query_batch_size(20).unwrap();
-        store.set_status("/a", Status::Disabled).unwrap();
+        store.set_status("/a", Status::Disabled, None).unwrap();
         drop(store);
 
         let mut store = open();
@@ -1028,6 +1161,57 @@ mod tests {
         assert_eq!(store.queries(None, 10).unwrap(), [saved]);
         assert_eq!(store.query_documents(id).unwrap(), found);
         assert_eq!(store.query_batch_size().unwrap(), Some(20));
+    }
+
+    #[test]
+    fn actions_survive_reopening() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || SqliteStore::open_at(directory.path());
+        let kinds = [
+            ActionKind::CreateItem,
+            ActionKind::StartProcessing,
+            ActionKind::EditItem,
+            ActionKind::DisableItem,
+            ActionKind::EnableItem,
+            ActionKind::CreateTag,
+            ActionKind::Ask,
+        ];
+        let mut store = open();
+        let mut saved = kinds.map(|kind| {
+            let action = Action {
+                kind,
+                path: Some("/a".into()),
+                created_at: "2026-12-27T07:21:20.043971094Z".parse().unwrap(),
+                ..Action::example()
+            };
+            let id = store.add_action(&action).unwrap();
+            SavedAction { id, action }
+        });
+        drop(store);
+        saved.reverse();
+        assert_eq!(open().actions(None, 10).unwrap(), saved);
+    }
+
+    #[test]
+    fn changes_are_not_saved_without_their_action() {
+        let mut store = SqliteStore::in_memory();
+        store.add_tag(&tag("a", 0), &Action::example()).unwrap();
+        let saved = item("/a", &["a"], Status::Idle);
+        store.add_item(&saved, &Action::example()).unwrap();
+        store.add_document("/a", &document("1.md"), "").unwrap();
+        let before = store.load().unwrap();
+        execute(&mut store.connection, "ALTER TABLE actions RENAME TO moved").unwrap();
+
+        let action = Action::example();
+        assert!(store.add_tag(&tag("b", 0), &action).is_err());
+        let other = item("/b", &["a"], Status::Idle);
+        assert!(store.add_item(&other, &action).is_err());
+        assert!(store.edit_item("/a", "New", &[], &action).is_err());
+        let disabled = store.set_status("/a", Status::Disabled, Some(&action));
+        assert!(disabled.is_err());
+        assert_eq!(store.load().unwrap(), before);
+        // Changes that the user didn't make don't need one.
+        store.set_status("/a", Status::Enabled, None).unwrap();
     }
 
     #[test]
@@ -1047,7 +1231,9 @@ mod tests {
     fn chunks_can_be_read_while_documents_are_saved() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = SqliteStore::open_at(directory.path());
-        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
+        store
+            .add_item(&item("/a", &[], Status::Idle), &Action::example())
+            .unwrap();
         let chunk = Chunk {
             range: 0..1,
             embedding: vec![0.5, -2.0],
@@ -1130,17 +1316,25 @@ mod tests {
         drop(store);
 
         let mut store = SqliteStore::open_at(directory.path());
-        store.add_tag(&tag("a", 0x010203)).unwrap();
+        store
+            .add_tag(&tag("a", 0x010203), &Action::example())
+            .unwrap();
         assert_private();
     }
 
     #[test]
     fn duplicates_are_rejected() {
         let mut store = SqliteStore::in_memory();
-        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
-        assert!(store.add_item(&item("/a", &[], Status::Idle)).is_err());
-        store.add_tag(&tag("Rust", 0)).unwrap();
-        assert!(store.add_tag(&tag("rust", 0)).is_err());
+        store
+            .add_item(&item("/a", &[], Status::Idle), &Action::example())
+            .unwrap();
+        assert!(
+            store
+                .add_item(&item("/a", &[], Status::Idle), &Action::example())
+                .is_err()
+        );
+        store.add_tag(&tag("Rust", 0), &Action::example()).unwrap();
+        assert!(store.add_tag(&tag("rust", 0), &Action::example()).is_err());
 
         let (items, tags) = store.load().unwrap();
         assert_eq!((items.len(), tags.len()), (1, 1));
@@ -1149,11 +1343,15 @@ mod tests {
     #[test]
     fn only_the_status_of_the_given_item_changes() {
         let mut store = SqliteStore::in_memory();
-        store.add_tag(&tag("a", 0)).unwrap();
-        store.add_item(&item("/a", &["a"], Status::Idle)).unwrap();
-        store.add_item(&item("/b", &["a"], Status::Idle)).unwrap();
-        store.set_status("/a", Status::Disabled).unwrap();
-        assert!(store.set_status("/c", Status::Disabled).is_err());
+        store.add_tag(&tag("a", 0), &Action::example()).unwrap();
+        store
+            .add_item(&item("/a", &["a"], Status::Idle), &Action::example())
+            .unwrap();
+        store
+            .add_item(&item("/b", &["a"], Status::Idle), &Action::example())
+            .unwrap();
+        store.set_status("/a", Status::Disabled, None).unwrap();
+        assert!(store.set_status("/c", Status::Disabled, None).is_err());
 
         let expected = [
             item("/b", &["a"], Status::Idle),
@@ -1166,15 +1364,18 @@ mod tests {
     fn edits_replace_the_title_and_tags_of_one_item() {
         let mut store = SqliteStore::in_memory();
         for name in ["a", "b", "c"] {
-            store.add_tag(&tag(name, 0)).unwrap();
+            store.add_tag(&tag(name, 0), &Action::example()).unwrap();
         }
         let other = item("/b", &["a", "b"], Status::Idle);
         store
-            .add_item(&item("/a", &["a", "b"], Status::Disabled))
+            .add_item(
+                &item("/a", &["a", "b"], Status::Disabled),
+                &Action::example(),
+            )
             .unwrap();
-        store.add_item(&other).unwrap();
+        store.add_item(&other, &Action::example()).unwrap();
         store
-            .edit_item("/a", "New", &["c".into(), "a".into()])
+            .edit_item("/a", "New", &["c".into(), "a".into()], &Action::example())
             .unwrap();
 
         let edited = ItemRecord {
@@ -1185,8 +1386,16 @@ mod tests {
         assert_eq!(store.load().unwrap().0, expected);
 
         // Failed edits leave the item as it was.
-        assert!(store.edit_item("/a", "X", &["unknown".into()]).is_err());
-        assert!(store.edit_item("/unknown", "X", &[]).is_err());
+        assert!(
+            store
+                .edit_item("/a", "X", &["unknown".into()], &Action::example())
+                .is_err()
+        );
+        assert!(
+            store
+                .edit_item("/unknown", "X", &[], &Action::example())
+                .is_err()
+        );
         assert_eq!(store.load().unwrap().0, expected);
     }
 
@@ -1194,8 +1403,12 @@ mod tests {
     fn changes_to_an_item_update_its_time() {
         let created = item("/a", &[], Status::Idle).created_at;
         let mut store = SqliteStore::in_memory();
-        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
-        store.add_item(&item("/b", &[], Status::Idle)).unwrap();
+        store
+            .add_item(&item("/a", &[], Status::Idle), &Action::example())
+            .unwrap();
+        store
+            .add_item(&item("/b", &[], Status::Idle), &Action::example())
+            .unwrap();
         let mut updated_at = |change: fn(&mut SqliteStore) -> io::Result<()>| -> [i64; 2] {
             change(&mut store).unwrap();
             let sql = "SELECT updated_at FROM directories ORDER BY path";
@@ -1205,9 +1418,14 @@ mod tests {
 
         let created = nanoseconds(created).unwrap();
         assert_eq!(updated_at(|_| Ok(())), [created; 2]);
-        let [edited, other] = updated_at(|store| store.edit_item("/a", "New", &[]));
+        let [edited, other] = updated_at(|store| {
+            store
+                .edit_item("/a", "New", &[], &Action::example())
+                .map(drop)
+        });
         assert!(edited > created && other == created);
-        let [disabled, other] = updated_at(|store| store.set_status("/a", Status::Disabled));
+        let [disabled, other] =
+            updated_at(|store| store.set_status("/a", Status::Disabled, None).map(drop));
         assert!(disabled > edited && other == created);
     }
 
@@ -1240,8 +1458,12 @@ mod tests {
             names.iter().map(|name| (*name).into()).collect()
         };
         let mut store = SqliteStore::in_memory();
-        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
-        store.add_item(&item("/b", &[], Status::Idle)).unwrap();
+        store
+            .add_item(&item("/a", &[], Status::Idle), &Action::example())
+            .unwrap();
+        store
+            .add_item(&item("/b", &[], Status::Idle), &Action::example())
+            .unwrap();
         for name in ["1.md", "2.md", "2.md"] {
             store.add_document("/a", &document(name), "").unwrap();
         }
@@ -1266,7 +1488,9 @@ mod tests {
     #[test]
     fn documents_are_not_saved_without_all_their_chunks() {
         let mut store = SqliteStore::in_memory();
-        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
+        store
+            .add_item(&item("/a", &[], Status::Idle), &Action::example())
+            .unwrap();
         execute(
             &mut store.connection,
             "CREATE TRIGGER fail BEFORE INSERT ON chunks WHEN NEW.position = 1
@@ -1297,7 +1521,9 @@ mod tests {
             chunk(0..7, &[1.0]),
         ];
         let mut store = SqliteStore::in_memory();
-        store.add_item(&item("/a", &[], Status::Idle)).unwrap();
+        store
+            .add_item(&item("/a", &[], Status::Idle), &Action::example())
+            .unwrap();
         for name in ["1.md", "2.md", "3.md"] {
             let document = Document {
                 name: name.into(),
@@ -1317,7 +1543,7 @@ mod tests {
         assert_eq!(count_after(|_| Ok(())), 6);
         assert_eq!(count_after(|store| store.remove_document("/a", "1.md")), 4);
         assert_eq!(
-            count_after(|store| store.set_status("/a", Status::Disabled)),
+            count_after(|store| store.set_status("/a", Status::Disabled, None).map(drop)),
             0
         );
     }
@@ -1353,13 +1579,15 @@ mod tests {
     fn only_disabling_removes_documents_and_the_mount_point() {
         let mut store = SqliteStore::in_memory();
         for path in ["/a", "/b"] {
-            store.add_item(&item(path, &[], Status::Idle)).unwrap();
+            store
+                .add_item(&item(path, &[], Status::Idle), &Action::example())
+                .unwrap();
             store.add_document(path, &document("1.md"), "").unwrap();
             store.set_mount_point(path, Some("/mnt")).unwrap();
         }
         assert!(store.set_mount_point("/unknown", None).is_err());
         let mut kept = |status| {
-            store.set_status("/a", status).unwrap();
+            store.set_status("/a", status, None).unwrap();
             let items = store.load().unwrap().0.into_iter();
             items
                 .map(|item| (item.document_count, item.mount_point.is_some()))
@@ -1373,9 +1601,9 @@ mod tests {
     #[test]
     fn items_with_an_unknown_tag_leave_nothing_behind() {
         let mut store = SqliteStore::in_memory();
-        store.add_tag(&tag("known", 0)).unwrap();
+        store.add_tag(&tag("known", 0), &Action::example()).unwrap();
         let item = item("/a", &["known", "unknown"], Status::Idle);
-        assert!(store.add_item(&item).is_err());
+        assert!(store.add_item(&item, &Action::example()).is_err());
 
         assert!(store.load().unwrap().0.is_empty());
         let links = query_scalar("SELECT count(*) FROM directory_tags");
@@ -1476,10 +1704,14 @@ mod tests {
     fn undoing_the_color_check_keeps_data() {
         const VERSION_BEFORE: i64 = 1;
         let mut store = SqliteStore::in_memory();
-        store.add_tag(&tag("c", 0x010203)).unwrap();
-        store.add_tag(&tag("a", 0xfefdfc)).unwrap();
         store
-            .add_item(&item("/a", &["a", "c"], Status::Idle))
+            .add_tag(&tag("c", 0x010203), &Action::example())
+            .unwrap();
+        store
+            .add_tag(&tag("a", 0xfefdfc), &Action::example())
+            .unwrap();
+        store
+            .add_item(&item("/a", &["a", "c"], Status::Idle), &Action::example())
             .unwrap();
         let before = store.load().unwrap();
 
