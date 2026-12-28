@@ -10,13 +10,15 @@ mod settings;
 mod sidebar;
 mod text_input;
 mod theme;
+mod window_frame;
 
 use std::io;
 
 use gpui::{
     App, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, KeyBinding,
     ParentElement, Pixels, QuitMode, Render, Role, SharedString, StatefulInteractiveElement,
-    Styled, TaskExt, Window, WindowBounds, WindowOptions, actions, div, px, rgb, size,
+    Styled, TaskExt, TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowOptions,
+    actions, div, px, rgb, size,
 };
 use gpui_platform::application;
 
@@ -27,9 +29,18 @@ use history::History;
 use manage::Manage;
 use settings::Settings;
 use sidebar::{Sidebar, SidebarItem, SidebarTrigger};
+use window_frame::{DragArea, ResizeHandles, WindowButtons};
+
+const APP_NAME: &str = "SPSearch";
+/// Has to match the name of the `.desktop` file, which is how Linux desktops find
+/// the app's icon.
+const APP_ID: &str = "spsearch";
 
 const WINDOW_WIDTH: Pixels = px(1200.0);
 const WINDOW_HEIGHT: Pixels = px(720.0);
+/// Leaves room for the header's buttons next to the expanded sidebar.
+const WINDOW_MIN_WIDTH: Pixels = px(400.0);
+const WINDOW_MIN_HEIGHT: Pixels = px(300.0);
 const HEADER_PADDING: Pixels = px(8.0);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -118,6 +129,7 @@ impl Render for Shell {
         };
 
         div()
+            .relative()
             .flex()
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
@@ -132,15 +144,22 @@ impl Render for Shell {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(
-                        div()
-                            .flex()
-                            .p(HEADER_PADDING)
-                            .child(SidebarTrigger::new(self.sidebar.clone())),
-                    )
+                    .child(header(Some(SidebarTrigger::new(self.sidebar.clone()))))
                     .child(div().flex_1().min_h_0().child(content)),
             )
+            .child(ResizeHandles)
     }
+}
+
+/// The top of the window, with `start` on the left and the window's buttons on the
+/// right. The space between them moves the window.
+fn header(start: Option<SidebarTrigger<Page>>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .child(div().p(HEADER_PADDING).children(start))
+        .child(DragArea)
+        .child(div().p(HEADER_PADDING).child(WindowButtons))
 }
 
 /// Takes the place of [`Shell`] when the data can't be loaded.
@@ -150,26 +169,35 @@ struct StartupError {
 
 impl Render for StartupError {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let message = div()
             .id("startup-error")
             .role(Role::Alert)
             .aria_label(self.message.clone())
             .flex()
             .flex_col()
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .items_center()
             .justify_center()
             .gap_2()
             .p_8()
-            .bg(rgb(theme::BACKGROUND))
-            .text_color(rgb(theme::TEXT))
-            .child(div().text_xl().child("Indexer couldn't start"))
+            .child(div().text_xl().child(format!("{APP_NAME} couldn't start")))
             .child(
                 div()
                     .max_w_full()
                     .text_color(rgb(theme::MUTED_TEXT))
                     .child(self.message.clone()),
-            )
+            );
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme::BACKGROUND))
+            .text_color(rgb(theme::TEXT))
+            .child(header(None))
+            .child(message)
+            .child(ResizeHandles)
     }
 }
 
@@ -179,10 +207,19 @@ pub fn run(load: impl FnOnce() -> io::Result<Catalog> + 'static) {
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
+            cx.set_app_identity(APP_ID, APP_NAME);
             bind_keys(cx);
             let bounds = Bounds::centered(None, size(WINDOW_WIDTH, WINDOW_HEIGHT), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(APP_NAME.into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)),
+                app_id: Some(APP_ID.to_owned()),
+                // Leaves the title bar to `header`, on Linux.
+                window_decorations: Some(WindowDecorations::Client),
                 ..Default::default()
             };
             match load() {

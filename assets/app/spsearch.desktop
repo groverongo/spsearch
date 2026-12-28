@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SPSearch
+Comment=Find documents by what they're about
+Exec=spsearch
+Icon=spsearch
+Terminal=false
+Categories=Utility;
+StartupWMClass=spsearch

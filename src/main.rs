@@ -43,7 +43,7 @@ fn choose_embedder() -> impl Embedder {
     Gemini::from_environment()
 }
 
-/// Handles `indexer migrate up` and `indexer migrate down`, which don't open a
+/// Handles `spsearch migrate up` and `spsearch migrate down`, which don't open a
 /// window. Returns nothing for any other command.
 #[cfg(not(feature = "mock"))]
 fn run_migrate_command() -> Option<ExitCode> {
@@ -53,7 +53,7 @@ fn run_migrate_command() -> Option<ExitCode> {
     }
     let arguments: Vec<OsString> = arguments.collect();
     let Some(direction) = migrate_direction(&arguments) else {
-        eprintln!("Usage: indexer migrate <up|down>");
+        eprintln!("Usage: spsearch migrate <up|down>");
         return Some(ExitCode::FAILURE);
     };
     Some(match sqlite::migrate_default(direction) {
