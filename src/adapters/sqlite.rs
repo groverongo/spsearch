@@ -24,7 +24,8 @@ use crate::{
     },
 };
 
-/// Within the user's data folder.
+/// Within the user's data folder. Keeps the app's previous name, as the app would
+/// otherwise start without the data of its earlier versions.
 const DATABASE_PATH: &str = "indexer/indexer.sqlite3";
 
 /// The row in `settings` with the key for the Gemini API.

@@ -2556,26 +2556,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e44b0a4eaa4c82f441d50a963f2d5f05a787240aeee097597033e72accfd22f"
 
 [[package]]
-name = "indexer"
-version = "0.1.0"
-dependencies = [
- "dirs",
- "dotenvy",
- "gpui",
- "gpui_platform",
- "jiff",
- "serde",
- "serde_json",
- "sha2",
- "smol",
- "sqlx",
- "tempfile",
- "unicode-segmentation",
- "ureq",
- "walkdir",
-]
-
-[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4791,6 +4771,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "spsearch"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "dotenvy",
+ "gpui",
+ "gpui_platform",
+ "jiff",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smol",
+ "sqlx",
+ "tempfile",
+ "unicode-segmentation",
+ "ureq",
+ "walkdir",
 ]
 
 [[package]]

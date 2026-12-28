@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-A desktop app in Rust built directly on [GPUI](https://gpui.rs) 0.3 (`gpui` + `gpui_platform`), without a component library. Items, tags, settings, past queries, what the user did, and documents with their embedded chunks are kept in a local SQLite database.
+SPSearch, a desktop app in Rust built directly on [GPUI](https://gpui.rs) 0.3 (`gpui` + `gpui_platform`), without a component library. Items, tags, settings, past queries, what the user did, and documents with their embedded chunks are kept in a local SQLite database.
 
 ## Commands
 
@@ -39,6 +39,8 @@ The code follows hexagonal architecture (ports and adapters). Dependencies only 
 - `Catalog`'s own tests use `MockStore` and a fake `DocumentSource`. `stores_behave_the_same` in `src/integration_tests.rs` checks that `MockStore` works like `SqliteStore`, so extend it when `Store` changes.
 
 - `Shell` (`src/adapters/ui.rs`) is the root view. It owns the `Entity<Sidebar<Page>>`, observes it, and renders the page given by `sidebar.selected()`. The sidebar is the only place the current page is stored. When the data can't be loaded, `ui::run` opens a window with `StartupError` instead.
+- `src/adapters/ui/window_frame.rs` draws the window's buttons, and the areas to move and resize it with, as the app asks for client-side decorations. They're empty when `window_decorations()` is `Server`, such as on macOS. Every root view needs `header` and, as its last child, `ResizeHandles`; otherwise its window can't be moved, resized or closed with the mouse.
+- `APP_ID` (`src/adapters/ui.rs`) must match the name of `assets/app/spsearch.desktop`, from which Linux desktops get the icon. The database is still in `indexer/`, the app's previous name, so that existing data is found.
 - `Page` (`src/adapters/ui.rs`) defines each page's label and icon. A new variant must also be added to `Page::MAIN` or `Page::FOOTER`, the two parts of the sidebar, which the compiler doesn't check.
 - `Sidebar<T>` (`src/adapters/ui/sidebar.rs`) is generic over the item id and knows nothing about `Page`. `SidebarTrigger` is a separate component that toggles a sidebar entity, so it can be placed anywhere in the window.
 - `Manage` (`src/adapters/ui/manage.rs`) owns the `ItemFilter`, the open filter popover and the form for adding or editing an item. `ItemFilter` (`src/domain/filter.rs`) is meant to become a request: every change goes through `Manage::update_filter`, and `ItemFilter::matches` filters locally until then.

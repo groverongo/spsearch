@@ -1,4 +1,4 @@
-# Indexer
+# SPSearch
 
 A desktop app for keeping track of directories and organizing them with tags. It's written in Rust with [GPUI](https://gpui.rs).
 
@@ -80,13 +80,27 @@ The app reads `.env` when it starts, from the folder it's started in or the clos
 > [!NOTE]
 > The key in the settings is saved in the app's database without encryption. On Linux and macOS, the app makes the database readable only by you when you save a key. Anyone who gets a copy of the database, such as from a backup, can read the key.
 
+## Installing it on Linux
+
+Desktops take the app's name and icon from its `.desktop` file, so they only show the icon once that's installed. This installs the app for your user, from the project's folder:
+
+```sh
+cargo install --path .
+install -Dm644 assets/app/spsearch.desktop -t ~/.local/share/applications
+install -Dm644 assets/app/spsearch.svg -t ~/.local/share/icons/hicolor/scalable/apps
+```
+
+Cargo's `bin` folder, usually `~/.cargo/bin`, has to be in your desktop session's `PATH`.
+
+The icon is a placeholder. To change it, replace `assets/app/spsearch.svg`, keeping its name, and run the last command again.
+
 ## Where data is kept
 
 The app reads and saves its data through the `Store` trait in `src/application/ports.rs`, which has two providers:
 
 | Provider | Used by | Keeps data in |
 |---|---|---|
-| `SqliteStore` | `cargo run` | `indexer/indexer.sqlite3` in your data folder |
+| `SqliteStore` | `cargo run` | `indexer/indexer.sqlite3` in your data folder, after the app's previous name |
 | `MockStore` | `cargo mock` | Memory, until you close the app. It starts with the sample data in `mock/`. |
 
 On Linux, the data folder is `$XDG_DATA_HOME`, or `~/.local/share` if that isn't set. To try the app with a separate database, set it to another folder:
@@ -142,6 +156,7 @@ To check that Gemini still works as expected, set up your key and run `cargo tes
 |---|---|
 | `src/domain/` | Items, tags, documents, chunks, filters and search results, and their rules |
 | `src/application/` | What the app can do, and the traits for what it needs from outside |
+| `assets/app/` | The app's icon and `.desktop` file |
 | `src/adapters/ui.rs`, `src/adapters/ui/` | The window, the pages and shared interface components |
 | `src/adapters/sqlite.rs`, `src/adapters/mock.rs` | The providers that keep data |
 | `src/adapters/disk.rs` | Finding and reading documents on disk |

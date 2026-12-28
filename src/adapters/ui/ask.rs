@@ -227,6 +227,8 @@ impl Ask {
             .on_click(cx.listener(|this, _, window, cx| this.search(window, cx)))
             .text_sm();
         let hint = div()
+            // Wraps rather than leaving the field.
+            .min_w_0()
             .text_xs()
             .text_color(rgb(theme::MUTED_TEXT))
             .child("Enter to search · Shift+Enter for a new line");
@@ -255,11 +257,12 @@ impl Ask {
             .child(
                 div()
                     .flex()
+                    // The button moves below the hint if they don't fit side by side.
+                    .flex_wrap()
                     .items_center()
-                    .justify_between()
                     .gap_2()
                     .child(hint)
-                    .child(search),
+                    .child(search.ml_auto()),
             );
         let greeting = greeting(Zoned::now().hour());
         let heading = div()
@@ -278,7 +281,7 @@ impl Ask {
                     .flex_shrink_0()
                     .text_color(rgb(theme::ACCENT)),
             )
-            .child(greeting);
+            .child(div().min_w_0().child(greeting));
         div()
             .id("ask-form")
             .role(Role::Form)
@@ -288,11 +291,15 @@ impl Ask {
             .flex_col()
             .size_full()
             .items_center()
-            .justify_center()
+            .overflow_y_scroll()
             .px_4()
             .pb(px(FORM_RAISE))
             .child(
                 div()
+                    // Centers the form, but keeps its top in view if it's too high
+                    // for the window.
+                    .my_auto()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_8()
