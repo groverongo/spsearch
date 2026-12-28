@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           spsearch
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Find documents by what they're about
 License:        MIT
@@ -42,3 +42,7 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/spsearch.desktop
 %{_bindir}/spsearch
 %{_datadir}/applications/spsearch.desktop
 %{_datadir}/icons/hicolor/512x512/apps/spsearch.png
+
+%changelog
+* Sun Dec 27 2026 groverongo <ugartegrover@gmail.com> - 0.2.0-1
+- Release 0.2.0
