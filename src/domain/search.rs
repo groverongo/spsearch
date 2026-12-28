@@ -108,11 +108,13 @@ impl Ranking {
 }
 
 impl Candidate {
-    /// Chunks count as matches if they're at least as similar as `threshold`.
+    /// Chunks count as matches if they're at least as similar as `threshold`, and
+    /// have anything in common with the query.
     fn compare(self, threshold: f32) -> DocumentMatch {
         let similarities = self.similarities.iter().copied();
         let best = similarities.clone().fold(0.0, f32::max).min(1.0);
-        let matching = similarities.filter(|similarity| *similarity >= threshold);
+        let matching =
+            similarities.filter(|similarity| *similarity >= threshold && *similarity > 0.0);
         let matching_chunks = matching.count();
         let further = matching_chunks.saturating_sub(1);
         let missing_bonus = BONUS_DECAY.powf(further as f32);
@@ -204,6 +206,27 @@ mod tests {
         assert_eq!(names(&found), ["better", "many"]);
         assert_eq!(found[1].matching_chunks, 0);
         assert!(found.iter().all(|found| found.score <= 1.0));
+    }
+
+    #[test]
+    fn documents_with_nothing_in_common_with_the_query_are_left_out() {
+        assert!(select(&[("a", &[0.0, 0.0]), ("b", &[-0.01, -0.01])], 10).is_empty());
+        // Even if the best chunk is hardly similar either.
+        let found = select(&[("unrelated", &[0.0, 0.0]), ("related", &[0.04, 0.0])], 10);
+        assert_eq!(names(&found), ["related"]);
+        assert_eq!(found[0].matching_chunks, 1);
+    }
+
+    #[test]
+    fn documents_with_the_same_name_are_told_apart_by_directory() {
+        let mut ranking = Ranking::new(vec![1.0]);
+        for directory in ["/a", "/b"] {
+            ranking.add_chunk(directory, "1", &[1.0]);
+        }
+        let found = ranking.select(10);
+        let paths: Vec<_> = found.iter().map(DocumentMatch::path).collect();
+        assert_eq!(paths, ["/a/1", "/b/1"].map(PathBuf::from));
+        assert!(found.iter().all(|found| found.chunk_count == 1));
     }
 
     #[test]

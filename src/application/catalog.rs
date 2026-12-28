@@ -1277,8 +1277,9 @@ mod tests {
         assert_eq!(search(&catalog, "The Cat?").unwrap()[0], "the cat");
         assert_eq!(search(&catalog, "dog").unwrap()[0], "a dog");
         assert!(search(&catalog, " ").is_err());
-        catalog.set_result_limit("2").unwrap();
         assert_eq!(search(&catalog, "cat").unwrap().len(), 2);
+        catalog.set_result_limit("1").unwrap();
+        assert_eq!(search(&catalog, "cat").unwrap().len(), 1);
 
         catalog.toggle_disabled("/a").unwrap();
         assert!(search(&catalog, "cat").is_err());
@@ -1315,6 +1316,9 @@ mod tests {
             assert!(catalog.set_result_limit(refused).is_err(), "{refused}");
             assert_eq!(catalog.result_limit(), 50);
         }
+        let mut store = MockStore::empty();
+        store.set_result_limit(5).unwrap();
+        assert_eq!(catalog_from(store).result_limit(), 5);
         // Such as one saved by a version with other limits.
         let mut store = MockStore::empty();
         store.set_result_limit(1000).unwrap();
