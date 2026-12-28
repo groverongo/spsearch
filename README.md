@@ -6,8 +6,8 @@ The app is at an early stage. It has four pages:
 
 - **Manage** lists your directories. You can add directories and tags, edit a directory's title and tags, process idle directories, disable directories and enable them again, and filter the list by status, tag and creation date.
 - **Ask** finds the documents that fit a request best. See [Searching](#searching).
-- **Settings** has your Gemini API key and how many documents a search returns, under **Semantic**.
-- **History** is a placeholder for now.
+- **Settings** has your Gemini API key, how many documents a search returns, and how many past queries History loads at a time, under **Semantic**.
+- **History** lists what you searched for, with how many documents each search found and when. Click one to see its results as they were then, without searching again. Searches are saved on your computer, unencrypted, and can't be deleted in the app yet.
 
 ## Documents
 

@@ -5,7 +5,6 @@ mod tag;
 
 use std::{
     collections::HashMap,
-    ops::Range,
     path::Path,
     rc::Rc,
     time::{Duration, Instant},
@@ -13,13 +12,16 @@ use std::{
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ListAlignment, ListOffset, ListState, ParentElement, Render, Role, SharedString,
+    ListAlignment, ListState, ParentElement, Render, Role, SharedString,
     StatefulInteractiveElement, Styled, Task, Window, div, list, prelude::FluentBuilder, px, rgb,
 };
 use jiff::tz::TimeZone;
 
 use super::{
-    controls::{Icon, Label, action_button, error_message, popover, toggle_button},
+    controls::{
+        DATE_TIME_FORMAT, Icon, LIST_OVERDRAW, Label, action_button, error_message, popover,
+        replace_rows, reveal_with_neighbors, toggle_button,
+    },
     theme,
 };
 use crate::{
@@ -31,14 +33,10 @@ use item::Item;
 use item_form::{FormClosed, ItemForm};
 use tag::TagOption;
 
-const DATE_TIME_FORMAT: &str = "%-d %b %Y, %H:%M";
 /// Saving documents blocks the window, so this is how long to do that at once,
 /// and how long to leave for everything else in between.
 const PROCESSING_SLICE: Duration = Duration::from_millis(8);
 const PROCESSING_PAUSE: Duration = Duration::from_millis(4);
-/// How far beyond the visible part of the list to measure rows. They aren't
-/// drawn, but scrolling to the next one with Tab takes its height.
-const LIST_OVERDRAW: f32 = 200.0;
 const TAG_LIST_WIDTH: f32 = 260.0;
 const TAG_LIST_MAX_HEIGHT: f32 = 280.0;
 
@@ -488,8 +486,7 @@ impl Manage {
         self.shown = shown;
     }
 
-    /// Scrolls to the row with the focus after the keyboard moved it there. The
-    /// rows next to it are shown too, as Tab only reaches what is drawn.
+    /// Scrolls to the row with the focus after the keyboard moved it there.
     fn follow_focus(&mut self, window: &Window, cx: &Context<Self>) {
         let focused = window.focused(cx);
         if focused == self.last_focus {
@@ -507,12 +504,7 @@ impl Manage {
         let Some(index) = self.shown.iter().position(has_focus) else {
             return;
         };
-        let previous = index.saturating_sub(1);
-        if previous <= self.list.logical_scroll_top().item_ix {
-            self.list.scroll_to_reveal_item(previous);
-        }
-        let next = (index + 1).min(self.shown.len() - 1);
-        self.list.scroll_to_reveal_item(next);
+        reveal_with_neighbors(&self.list, index);
     }
 
     /// Only called for rows in view, or close to it.
@@ -536,21 +528,6 @@ impl Manage {
         let toggle = cx.listener(move |this, _, _, cx| this.toggle_disabled(&path, cx));
         let catalog = self.catalog.read(cx);
         Item::new(item, focus, catalog, process, open, edit, toggle).into_any_element()
-    }
-}
-
-/// Replaces the `old` rows of the list by one for each `focus`. The list keeps
-/// its first visible row in place, so at the top, new rows would end up above it.
-fn replace_rows(
-    list: &ListState,
-    old: Range<usize>,
-    focus: impl IntoIterator<Item = Option<FocusHandle>>,
-) {
-    let top = ListOffset::default();
-    let was_at_top = list.logical_scroll_top() == top;
-    list.splice_focusable(old, focus);
-    if was_at_top {
-        list.scroll_to(top);
     }
 }
 
@@ -629,31 +606,5 @@ impl Render for Manage {
                     )
                     .children(self.form.clone()),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn new_rows_are_visible_at_the_top_of_the_list() {
-        let list = ListState::new(3, ListAlignment::Top, px(LIST_OVERDRAW));
-        let scroll_to = |item_ix| {
-            list.scroll_to(ListOffset {
-                item_ix,
-                ..ListOffset::default()
-            });
-        };
-        // As after scrolling down and back up.
-        scroll_to(0);
-        replace_rows(&list, 0..0, [None]);
-        assert_eq!(list.item_count(), 4);
-        assert_eq!(list.logical_scroll_top().item_ix, 0);
-
-        // Further down, the same rows stay in view.
-        scroll_to(2);
-        replace_rows(&list, 0..0, [None]);
-        assert_eq!(list.logical_scroll_top().item_ix, 3);
     }
 }

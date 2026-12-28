@@ -3,9 +3,14 @@
 
 use std::{collections::HashSet, io, path::Path};
 
-use crate::domain::{Contents, Document, ItemRecord, ReadError, Scan, ScanError, Status, Tag};
+use jiff::Timestamp;
 
-/// Keeps items, their documents with chunks, tags, and settings.
+use crate::domain::{
+    Contents, Document, DocumentMatch, ItemRecord, QueryId, ReadError, SavedQuery, Scan, ScanError,
+    Status, Tag,
+};
+
+/// Keeps items, their documents with chunks, tags, past queries, and settings.
 pub trait Store {
     /// All items and tags, in the order to show them.
     fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)>;
@@ -41,6 +46,25 @@ pub trait Store {
     fn result_limit(&mut self) -> io::Result<Option<usize>>;
     /// Changes how many documents searches should return.
     fn set_result_limit(&mut self, limit: usize) -> io::Result<()>;
+    /// Keeps a query sent at `created_at` with the documents it `found`, in this
+    /// order. The items of all of them must exist. Either all of this is saved or
+    /// nothing is.
+    fn add_query(
+        &mut self,
+        text: &str,
+        created_at: Timestamp,
+        found: &[DocumentMatch],
+    ) -> io::Result<QueryId>;
+    /// Up to `limit` queries, starting with the last one added, or with the one
+    /// added before `before`.
+    fn queries(&mut self, before: Option<QueryId>, limit: usize) -> io::Result<Vec<SavedQuery>>;
+    /// The documents that a query found, as they were then, in the same order.
+    /// They stay the same even if documents are removed.
+    fn query_documents(&mut self, id: QueryId) -> io::Result<Vec<DocumentMatch>>;
+    /// How many queries to load at a time, if the user chose that.
+    fn query_batch_size(&mut self) -> io::Result<Option<usize>>;
+    /// Changes how many queries to load at a time.
+    fn set_query_batch_size(&mut self, size: usize) -> io::Result<()>;
     /// Prepares to read all chunks with embeddings made with `approach`, to run
     /// on another thread. The store can be used meanwhile, and it isn't certain
     /// whether changes made since then are included.

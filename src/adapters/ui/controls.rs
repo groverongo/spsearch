@@ -1,14 +1,16 @@
 //! Controls shared between views.
 
-use std::{rc::Rc, time::Duration};
+use std::{ops::Range, rc::Rc, time::Duration};
 
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, AnyView, App, AppContext, ClickEvent, Context,
-    Div, ElementId, FocusHandle, InteractiveElement, IntoElement, ParentElement, Point, Render,
-    RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Toggled,
-    Transformation, Window, anchored, deferred, div, percentage, prelude::FluentBuilder, px, rgb,
-    svg,
+    Div, ElementId, FocusHandle, InteractiveElement, IntoElement, ListOffset, ListState,
+    ParentElement, Point, Render, RenderOnce, Role, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Toggled, Transformation, Window, anchored, deferred, div,
+    percentage, prelude::FluentBuilder, px, rgb, svg,
 };
+
+use jiff::{Timestamp, tz::TimeZone};
 
 use super::theme;
 
@@ -16,6 +18,10 @@ use super::theme;
 pub const TAB_INDEX: isize = 0;
 
 pub const ICON_SIZE: f32 = 16.0;
+pub const DATE_TIME_FORMAT: &str = "%-d %b %Y, %H:%M";
+/// How far beyond the visible part of the list to measure rows. They aren't
+/// drawn, but scrolling to the next one with Tab takes its height.
+pub const LIST_OVERDRAW: f32 = 200.0;
 const WINDOW_MARGIN: f32 = 8.0;
 /// How long a spinning icon takes to go around once.
 const SPIN_TIME: Duration = Duration::from_secs(1);
@@ -348,4 +354,64 @@ pub fn popover(
             .priority(POPOVER_PRIORITY),
         )
         .into_any_element()
+}
+
+/// Replaces the `old` rows of the list by one for each `focus`. The list keeps
+/// its first visible row in place, so at the top, new rows would end up above it.
+pub fn replace_rows(
+    list: &ListState,
+    old: Range<usize>,
+    focus: impl IntoIterator<Item = Option<FocusHandle>>,
+) {
+    let top = ListOffset::default();
+    let was_at_top = list.logical_scroll_top() == top;
+    list.splice_focusable(old, focus);
+    if was_at_top {
+        list.scroll_to(top);
+    }
+}
+
+/// Scrolls to the row at `index`, which has the focus. The rows next to it are
+/// shown too, as Tab only reaches what is drawn.
+pub fn reveal_with_neighbors(list: &ListState, index: usize) {
+    let previous = index.saturating_sub(1);
+    if previous <= list.logical_scroll_top().item_ix {
+        list.scroll_to_reveal_item(previous);
+    }
+    let last = list.item_count().saturating_sub(1);
+    list.scroll_to_reveal_item((index + 1).min(last));
+}
+
+/// The date and time in the user's time zone.
+pub fn local_time(time: Timestamp) -> String {
+    let time = time.to_zoned(TimeZone::system());
+    time.strftime(DATE_TIME_FORMAT).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::ListAlignment;
+
+    use super::*;
+
+    #[test]
+    fn new_rows_are_visible_at_the_top_of_the_list() {
+        let list = ListState::new(3, ListAlignment::Top, px(LIST_OVERDRAW));
+        let scroll_to = |item_ix| {
+            list.scroll_to(ListOffset {
+                item_ix,
+                ..ListOffset::default()
+            });
+        };
+        // As after scrolling down and back up.
+        scroll_to(0);
+        replace_rows(&list, 0..0, [None]);
+        assert_eq!(list.item_count(), 4);
+        assert_eq!(list.logical_scroll_top().item_ix, 0);
+
+        // Further down, the same rows stay in view.
+        scroll_to(2);
+        replace_rows(&list, 0..0, [None]);
+        assert_eq!(list.logical_scroll_top().item_ix, 3);
+    }
 }

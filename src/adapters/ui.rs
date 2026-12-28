@@ -2,7 +2,9 @@
 
 mod ask;
 mod controls;
+mod history;
 mod manage;
+mod results;
 mod settings;
 mod sidebar;
 mod text_input;
@@ -19,6 +21,7 @@ use gpui_platform::application;
 
 use crate::application::Catalog;
 use ask::Ask;
+use history::History;
 use manage::Manage;
 use settings::Settings;
 use sidebar::{Sidebar, SidebarItem, SidebarTrigger};
@@ -72,6 +75,7 @@ fn bind_keys(cx: &mut App) {
 struct Shell {
     sidebar: Entity<Sidebar<Page>>,
     ask: Entity<Ask>,
+    history: Entity<History>,
     manage: Entity<Manage>,
     settings: Entity<Settings>,
 }
@@ -88,6 +92,7 @@ impl Shell {
         Self {
             sidebar,
             ask: cx.new(|cx| Ask::new(catalog.clone(), cx)),
+            history: cx.new(|cx| History::new(catalog.clone(), cx)),
             manage: cx.new(|cx| Manage::new(catalog.clone(), window, cx)),
             settings: cx.new(|cx| Settings::new(catalog, window, cx)),
         }
@@ -99,17 +104,9 @@ impl Render for Shell {
         let page = self.sidebar.read(cx).selected();
         let content = match page {
             Page::Ask => self.ask.clone().into_any_element(),
+            Page::History => self.history.clone().into_any_element(),
             Page::Manage => self.manage.clone().into_any_element(),
             Page::Settings => self.settings.clone().into_any_element(),
-            // A placeholder until this page has its own view.
-            Page::History => div()
-                .flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .text_3xl()
-                .child(page.label())
-                .into_any_element(),
         };
 
         div()
