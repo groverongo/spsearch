@@ -12,10 +12,15 @@ use std::{io, process::ExitCode};
 
 #[cfg(feature = "mock")]
 use adapters::mock::{MockEmbedder, MockStore};
-use adapters::{disk::Disk, ui};
+use adapters::{
+    disk::Disk,
+    tray::{self, TrayEvent},
+    ui::{self, ExternalEvent, Integration},
+};
 #[cfg(not(feature = "mock"))]
 use adapters::{
     gemini::Gemini,
+    instance::{self, Acquired},
     sqlite::{self, Direction, SqliteStore},
 };
 use application::{
@@ -56,6 +61,14 @@ fn run_migrate_command() -> Option<ExitCode> {
         eprintln!("Usage: spsearch migrate <up|down>");
         return Some(ExitCode::FAILURE);
     };
+    let _migrate_lock =
+        match sqlite::default_data_dir().and_then(|dir| instance::acquire_for_migrate(&dir)) {
+            Ok(lock) => lock,
+            Err(error) => {
+                eprintln!("{error}");
+                return Some(ExitCode::FAILURE);
+            }
+        };
     Some(match sqlite::migrate_default(direction) {
         Ok(version) => {
             println!("The database is now at version {version}");
@@ -85,7 +98,61 @@ fn main() -> ExitCode {
         return exit_code;
     }
 
-    ui::run(|| Catalog::load(open_store()?, Disk, choose_embedder()));
+    let (events_tx, events_rx) = smol::channel::unbounded();
+
+    #[cfg(not(feature = "mock"))]
+    let _instance_guard = {
+        let data_dir = match sqlite::default_data_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let show_tx = events_tx.clone();
+        match instance::acquire(&data_dir, move || {
+            let _ = show_tx.try_send(ExternalEvent::Show);
+        }) {
+            Ok(Acquired::First(guard)) => guard,
+            Ok(Acquired::Existing) => return ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Couldn't acquire single-instance lock: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    let tray_tx = events_tx;
+    let tray = tray::spawn(move |event| {
+        let event = match event {
+            TrayEvent::Show => ExternalEvent::Show,
+            TrayEvent::InterruptProcessing => ExternalEvent::InterruptProcessing,
+            TrayEvent::Quit => ExternalEvent::Quit,
+        };
+        let _ = tray_tx.try_send(event);
+    });
+    let integration = match tray {
+        Some(tray) => {
+            let tray = std::rc::Rc::new(tray);
+            let progress = std::rc::Rc::clone(&tray);
+            let shutdown = std::rc::Rc::clone(&tray);
+            Integration {
+                events: events_rx,
+                on_progress: Box::new(move |percent| progress.set_progress(percent)),
+                on_shutdown: Box::new(move || shutdown.shutdown()),
+            }
+        }
+        None => Integration {
+            events: events_rx,
+            on_progress: Box::new(|_| {}),
+            on_shutdown: Box::new(|| {}),
+        },
+    };
+
+    ui::run(
+        || Catalog::load(open_store()?, Disk, choose_embedder()),
+        integration,
+    );
     ExitCode::SUCCESS
 }
 

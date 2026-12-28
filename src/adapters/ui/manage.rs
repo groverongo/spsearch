@@ -3,12 +3,7 @@ mod item;
 mod item_form;
 mod tag;
 
-use std::{
-    collections::HashMap,
-    path::Path,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, path::Path, rc::Rc};
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
@@ -23,9 +18,10 @@ use super::{
         replace_rows, reveal_with_neighbors, toggle_button,
     },
     theme,
+    worker::{Processor, ProcessorEvent},
 };
 use crate::{
-    application::{Catalog, ScanQueue, Step},
+    application::{Catalog, ScanQueue},
     domain::{ItemFilter, ItemRecord, Scan, ScanError, Status},
 };
 use date_range_picker::{DateRangePicker, RangeChanged};
@@ -33,10 +29,6 @@ use item::Item;
 use item_form::{FormClosed, ItemForm};
 use tag::TagOption;
 
-/// Saving documents blocks the window, so this is how long to do that at once,
-/// and how long to leave for everything else in between.
-const PROCESSING_SLICE: Duration = Duration::from_millis(8);
-const PROCESSING_PAUSE: Duration = Duration::from_millis(4);
 const TAG_LIST_WIDTH: f32 = 260.0;
 const TAG_LIST_MAX_HEIGHT: f32 = 280.0;
 
@@ -44,10 +36,12 @@ const TAGS_ICON: &[u8] = include_bytes!("../../../assets/icons/tags.svg");
 const CREATED_ICON: &[u8] = include_bytes!("../../../assets/icons/calendar-range.svg");
 const ADD_ICON: &[u8] = include_bytes!("../../../assets/icons/plus.svg");
 const CLEAR_ICON: &[u8] = include_bytes!("../../../assets/icons/funnel-x.svg");
+const STOP_ICON: &[u8] = include_bytes!("../../../assets/icons/square.svg");
 
 /// The Manage page: a table of items below a row of filters.
 pub struct Manage {
     catalog: Entity<Catalog>,
+    processor: Entity<Processor>,
     filter: ItemFilter,
     open_popover: Option<FilterPopover>,
     popover_focus: FocusHandle,
@@ -73,10 +67,25 @@ enum FilterPopover {
 }
 
 impl Manage {
-    pub fn new(catalog: Entity<Catalog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        catalog: Entity<Catalog>,
+        processor: Entity<Processor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&catalog, |this, _, cx| {
             this.scan_unchecked(cx);
             cx.notify();
+        })
+        .detach();
+        cx.subscribe(&processor, |this, _, event, cx| match event {
+            ProcessorEvent::Error(error) => {
+                this.error = Some(error.clone().into());
+                cx.notify();
+            }
+            ProcessorEvent::Rescan(paths) => {
+                this.scan_where(cx, |_, scanned| paths.iter().any(|path| path == scanned));
+            }
         })
         .detach();
         // Files may have changed, or a drive may have been mounted, while the
@@ -88,13 +97,15 @@ impl Manage {
         })
         .detach();
 
+        let error = processor.read(cx).last_error().map(SharedString::from);
         let mut this = Self {
             catalog,
+            processor,
             filter: ItemFilter::default(),
             open_popover: None,
             popover_focus: cx.focus_handle(),
             form: None,
-            error: None,
+            error,
             shown: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
             row_focus: HashMap::new(),
@@ -156,90 +167,19 @@ impl Manage {
         cx.notify();
     }
 
-    /// Removes deleted documents of the item at `path`, and embeds and registers
-    /// new ones one by one. Then enables it, unless some couldn't be read. It's
-    /// locked meanwhile.
+    /// Starts processing the item at `path` in the app-level [`Processor`].
     fn process(&mut self, path: String, cx: &mut Context<Self>) {
-        let started = self.catalog.update(cx, |catalog, cx| {
-            cx.notify();
-            catalog.start_processing(&path)
+        self.error = None;
+        self.processor.update(cx, |processor, cx| {
+            processor.clear_error();
+            processor.process(path, cx);
         });
-        self.error = started.err().map(Into::into);
         cx.notify();
-        if self.error.is_some() {
-            return;
-        }
-
-        // What the row shows may be outdated.
-        let scan = self.scan(&path, cx);
-        cx.spawn(async move |this, cx| {
-            let scan = scan.await;
-            let planned = this.update(cx, |this, cx| {
-                let planned = this.catalog.update(cx, |catalog, cx| {
-                    cx.notify();
-                    catalog.plan_processing(&path, scan)
-                });
-                this.show_error(planned, cx).is_some()
-            });
-            // Updating fails once the app has quit, which may be at any time.
-            if !planned.unwrap_or(false) {
-                return;
-            }
-            while let Ok(Some(step)) = this.update(cx, |this, cx| this.process_slice(&path, cx)) {
-                match step {
-                    Step::Embed(job) => {
-                        // This mostly waits for the network, so it shouldn't
-                        // take up the threads that scans need.
-                        let document = smol::unblock(job).await;
-                        let finished = this.update(cx, |this, cx| {
-                            let finished = this.catalog.update(cx, |catalog, cx| {
-                                cx.notify();
-                                catalog.finish_document(&path, document)
-                            });
-                            this.show_error(finished, cx).is_some()
-                        });
-                        if !finished.unwrap_or(false) {
-                            break;
-                        }
-                    }
-                    Step::Continue => {}
-                    Step::Done => break,
-                }
-                cx.background_executor().timer(PROCESSING_PAUSE).await;
-            }
-            // Files may have changed since the scan at the start.
-            this.update(cx, |this, cx| {
-                this.scan_where(cx, |_, scanned| scanned == path);
-            })
-            .ok();
-        })
-        .detach();
     }
 
-    /// Processes the item at `path` for a moment. Returns what it takes next,
-    /// unless there was an error.
-    fn process_slice(&mut self, path: &str, cx: &mut Context<Self>) -> Option<Step> {
-        let start = Instant::now();
-        let result = self.catalog.update(cx, |catalog, cx| {
-            cx.notify();
-            loop {
-                match catalog.process_next(path) {
-                    Ok(Step::Continue) if start.elapsed() < PROCESSING_SLICE => {}
-                    result => return result,
-                }
-            }
-        });
-        self.show_error(result, cx)
-    }
-
-    /// Shows the error if processing stopped because of one.
-    fn show_error<T>(&mut self, result: Result<T, String>, cx: &mut Context<Self>) -> Option<T> {
-        result
-            .map_err(|error| {
-                self.error = Some(error.into());
-                cx.notify();
-            })
-            .ok()
+    fn stop_processing(&mut self, cx: &mut Context<Self>) {
+        self.processor.update(cx, Processor::interrupt_all);
+        cx.notify();
     }
 
     /// Opens the directory at `path` in the system's file manager.
@@ -375,6 +315,12 @@ impl Manage {
         action_button("clear-filters", Label::with_icon(icon, "Clear all")).on_click(cx.listener(
             |this, _, _, cx| this.update_filter(cx, |filter| *filter = ItemFilter::default()),
         ))
+    }
+
+    fn render_stop_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let icon = Icon::new(STOP_ICON, theme::TEXT);
+        action_button("stop-processing", Label::with_icon(icon, "Stop processing"))
+            .on_click(cx.listener(|this, _, _, cx| this.stop_processing(cx)))
     }
 
     fn render_tags_filter(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -564,6 +510,9 @@ impl Render for Manage {
                             .flex()
                             .gap_2()
                             .ml_auto()
+                            .when(self.catalog.read(cx).is_any_processing(), |actions| {
+                                actions.child(self.render_stop_button(cx))
+                            })
                             .child(self.render_clear_button(cx))
                             .child(self.render_add_button(cx)),
                     ),

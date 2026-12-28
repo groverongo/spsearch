@@ -53,6 +53,8 @@ pub struct Catalog {
     actions: Vec<Rc<SavedAction>>,
     /// Whether the store may have older ones.
     has_more_actions: bool,
+    /// Whether closing the window quits the app instead of keeping it running.
+    quit_on_close: bool,
 }
 
 /// What is needed to add an item.
@@ -160,6 +162,7 @@ impl Catalog {
         let result_limit = result_limit.filter(|limit| RESULT_LIMITS.contains(limit));
         let query_batch_size = store.query_batch_size()?;
         let query_batch_size = query_batch_size.filter(|size| QUERY_BATCH_SIZES.contains(size));
+        let quit_on_close = store.quit_on_close()?.unwrap_or(false);
         Ok(Self {
             items: items.into_iter().map(Rc::new).collect(),
             tags,
@@ -176,6 +179,7 @@ impl Catalog {
             query_batch_size: query_batch_size.unwrap_or(DEFAULT_QUERY_BATCH_SIZE),
             actions: Vec::new(),
             has_more_actions: true,
+            quit_on_close,
         })
     }
 
@@ -250,6 +254,20 @@ impl Catalog {
             .set_result_limit(limit)
             .map_err(|error| format!("Couldn't save the number of documents: {error}"))?;
         self.result_limit = limit;
+        Ok(())
+    }
+
+    /// Whether closing the window quits the app instead of keeping it running.
+    pub fn quit_on_close(&self) -> bool {
+        self.quit_on_close
+    }
+
+    /// Saves whether closing the window quits the app.
+    pub fn set_quit_on_close(&mut self, quit: bool) -> Result<(), String> {
+        self.store
+            .set_quit_on_close(quit)
+            .map_err(|error| format!("Couldn't save the window close behavior: {error}"))?;
+        self.quit_on_close = quit;
         Ok(())
     }
 
@@ -472,6 +490,33 @@ impl Catalog {
 
     pub fn is_processing(&self, path: &str) -> bool {
         self.processing.contains_key(path)
+    }
+
+    /// Whether any item is currently being processed.
+    pub fn is_any_processing(&self) -> bool {
+        !self.processing.is_empty()
+    }
+
+    /// Completion percentage across all items currently being processed, or
+    /// `None` when nothing is running.
+    pub fn processing_progress(&self) -> Option<u8> {
+        if self.processing.is_empty() {
+            return None;
+        }
+        let total: usize = self.processing.values().map(|p| p.total).sum();
+        if total == 0 {
+            return Some(0);
+        }
+        const PERCENT: usize = 100;
+        let remaining: usize = self.processing.values().map(|p| p.remaining.len()).sum();
+        let done = total.saturating_sub(remaining).min(total);
+        Some(((done * PERCENT) / total) as u8)
+    }
+
+    /// Unlocks every item being processed, keeping documents already saved,
+    /// and returns their paths.
+    pub fn interrupt_processing(&mut self) -> Vec<String> {
+        self.processing.drain().map(|(path, _)| path).collect()
     }
 
     /// What the last scan of the item at `path` found, if there was one. What has
@@ -1252,6 +1297,51 @@ mod tests {
     }
 
     #[test]
+    fn quit_on_close_defaults_to_false_and_persists() {
+        let mut catalog = empty_catalog();
+        assert!(!catalog.quit_on_close());
+        catalog.set_quit_on_close(true).unwrap();
+        assert!(catalog.quit_on_close());
+        catalog.set_quit_on_close(false).unwrap();
+        assert!(!catalog.quit_on_close());
+    }
+
+    #[test]
+    fn processing_progress_aggregates_all_jobs_and_interrupt_unlocks_them() {
+        let mut catalog = empty_catalog();
+        catalog.add_item(idle_item("A", "/a")).unwrap();
+        catalog.add_item(idle_item("B", "/b")).unwrap();
+        assert_eq!(catalog.processing_progress(), None);
+
+        catalog.start_processing("/a").unwrap();
+        catalog.start_processing("/b").unwrap();
+        assert_eq!(catalog.processing_progress(), Some(0));
+
+        catalog.plan_processing("/a", scan(&["1", "2"])).unwrap();
+        catalog.plan_processing("/b", scan(&["3", "4"])).unwrap();
+        assert_eq!(catalog.processing_progress(), Some(0));
+
+        let Step::Embed(job) = catalog.process_next("/a").unwrap() else {
+            panic!("expected embed step");
+        };
+        catalog.finish_document("/a", job()).unwrap();
+        assert_eq!(catalog.processing_progress(), Some(25));
+
+        let Step::Embed(job) = catalog.process_next("/b").unwrap() else {
+            panic!("expected embed step");
+        };
+        catalog.finish_document("/b", job()).unwrap();
+        assert_eq!(catalog.processing_progress(), Some(50));
+
+        let mut interrupted = catalog.interrupt_processing();
+        interrupted.sort();
+        assert_eq!(interrupted, ["/a", "/b"]);
+        assert_eq!(catalog.processing_progress(), None);
+        assert!(!catalog.is_processing("/a"));
+        assert!(!catalog.is_processing("/b"));
+    }
+
+    #[test]
     fn processing_locks_idle_items_and_enables_them() {
         let mut catalog = empty_catalog();
         let idle = idle_item("A", "/a");
@@ -1822,6 +1912,12 @@ mod tests {
             fn set_query_batch_size(&mut self, _: usize) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
+            fn quit_on_close(&mut self) -> io::Result<Option<bool>> {
+                Ok(None)
+            }
+            fn set_quit_on_close(&mut self, _: bool) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
             fn add_action(&mut self, _: &Action) -> io::Result<ActionId> {
                 if self.saves_actions {
                     Ok(ActionId(1))
@@ -1988,6 +2084,12 @@ mod tests {
                 Ok(None)
             }
             fn set_query_batch_size(&mut self, _: usize) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn quit_on_close(&mut self) -> io::Result<Option<bool>> {
+                Ok(None)
+            }
+            fn set_quit_on_close(&mut self, _: bool) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
             fn add_action(&mut self, _: &Action) -> io::Result<ActionId> {
