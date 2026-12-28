@@ -11,8 +11,8 @@ use jiff::Timestamp;
 
 use super::ports::{DocumentSource, Embedder, Store};
 use crate::domain::{
-    Chunk, Color, Contents, Document, ItemRecord, ReadError, Scan, ScanError, Status, Tag,
-    check_details, simplified_path, split,
+    Chunk, Color, Contents, DEFAULT_RESULT_LIMIT, Document, ItemRecord, RESULT_LIMITS, Ranking,
+    ReadError, Scan, ScanError, Status, Tag, check_details, check_query, simplified_path, split,
 };
 
 /// All items, and all tags they can have.
@@ -35,6 +35,8 @@ pub struct Catalog {
     embedder: Arc<dyn Embedder>,
     /// The key itself is only kept by the store and the embedder.
     has_api_key: bool,
+    /// How many documents searches return.
+    result_limit: usize,
 }
 
 /// What is needed to add an item.
@@ -103,6 +105,12 @@ pub enum Step {
     Done,
 }
 
+/// Returns the embedding of a query, or a message for the user.
+pub type QueryJob = Box<dyn FnOnce() -> Result<Vec<f32>, String> + Send>;
+
+/// Compares a query with all chunks, or returns a message for the user.
+pub type RankingJob = Box<dyn FnOnce() -> Result<Ranking, String> + Send>;
+
 pub type EmbedJob = Box<dyn FnOnce() -> Result<Document, EmbedError> + Send>;
 
 /// Why a document has no chunks.
@@ -127,6 +135,8 @@ impl Catalog {
         let (items, tags) = store.load()?;
         let api_key = store.api_key()?;
         embedder.set_api_key(api_key.as_deref());
+        let result_limit = store.result_limit()?;
+        let result_limit = result_limit.filter(|limit| RESULT_LIMITS.contains(limit));
         Ok(Self {
             items: items.into_iter().map(Rc::new).collect(),
             tags,
@@ -136,6 +146,7 @@ impl Catalog {
             source: Arc::new(source),
             embedder: Arc::new(embedder),
             has_api_key: api_key.is_some(),
+            result_limit: result_limit.unwrap_or(DEFAULT_RESULT_LIMIT),
         })
     }
 
@@ -178,6 +189,56 @@ impl Catalog {
         self.embedder.set_api_key(None);
         self.has_api_key = false;
         Ok(())
+    }
+
+    /// How many documents searches should return.
+    pub fn result_limit(&self) -> usize {
+        self.result_limit
+    }
+
+    /// Saves how many documents searches should return, from the next one on.
+    /// `limit` is what the user entered.
+    pub fn set_result_limit(&mut self, limit: &str) -> Result<(), String> {
+        let limit = limit.trim().parse().ok();
+        let Some(limit) = limit.filter(|limit| RESULT_LIMITS.contains(limit)) else {
+            let (first, last) = (RESULT_LIMITS.start(), RESULT_LIMITS.end());
+            return Err(format!("Enter a number from {first} to {last}"));
+        };
+        self.store
+            .set_result_limit(limit)
+            .map_err(|error| format!("Couldn't save the number of documents: {error}"))?;
+        self.result_limit = limit;
+        Ok(())
+    }
+
+    /// Prepares the first step of a search, to run on another thread: to embed
+    /// the `query`. Fails if there is no use in searching.
+    pub fn query_job(&self, query: &str) -> Result<QueryJob, String> {
+        let query = check_query(query)?.to_owned();
+        if self.items.iter().all(|item| item.document_count == 0) {
+            return Err(
+                "There are no documents to search yet. Process a directory in Manage".into(),
+            );
+        }
+        let embedder = Arc::clone(&self.embedder);
+        Ok(Box::new(move || {
+            embedder
+                .embed_query(&query)
+                .map_err(|error| format!("Couldn't analyze your request: {error}"))
+        }))
+    }
+
+    /// Prepares the second step of a search, to run on another thread: to compare
+    /// the `embedding` of the query with all chunks. What's left is
+    /// [`Ranking::select`].
+    pub fn ranking_job(&self, embedding: Vec<f32>) -> RankingJob {
+        let read_chunks = self.store.chunks_job(self.embedder.approach());
+        Box::new(move || {
+            let mut ranking = Ranking::new(embedding);
+            read_chunks(&mut |chunk| ranking.add_chunk(chunk.path, chunk.name, chunk.embedding))
+                .map_err(|error| format!("Couldn't search your documents: {error}"))?;
+            Ok(ranking)
+        })
     }
 
     /// The color of the tag called `name`, if there is one.
@@ -274,6 +335,23 @@ impl Catalog {
     pub fn check_job(&self, path: &str) -> impl FnOnce() -> Result<(), ScanError> + Send + use<> {
         self.source_job(path, |source, path, mount_point| {
             source.check_directory(path, mount_point)
+        })
+    }
+
+    /// Prepares a check of whether the document called `name` of the item at `path`
+    /// can be read, to run on another thread. It fails with a message for the user.
+    pub fn check_document_job(
+        &self,
+        path: &str,
+        name: &str,
+    ) -> impl FnOnce() -> Result<(), String> + Send + use<> {
+        let name = name.to_owned();
+        self.source_job(path, move |source, path, mount_point| {
+            match source.read_document(path, mount_point, &name) {
+                Ok(_) => Ok(()),
+                Err(ReadError::Directory(error)) => Err(error.to_string()),
+                Err(ReadError::Document(error)) => Err(error),
+            }
         })
     }
 
@@ -644,6 +722,7 @@ mod tests {
     use super::*;
     use crate::{
         adapters::mock::{MockEmbedder, MockStore},
+        application::ports::ChunksJob,
         domain::MAX_TAGS,
     };
 
@@ -1017,6 +1096,11 @@ mod tests {
                 _ => Ok(vec![vec![1.0]; texts.len()]),
             }
         }
+
+        fn embed_query(&self, query: &str) -> io::Result<Vec<f32>> {
+            let mut embeddings = self.embed("", &[query.to_owned()])?;
+            Ok(embeddings.remove(0))
+        }
     }
 
     #[test]
@@ -1083,6 +1167,9 @@ mod tests {
                 assert_eq!(title, self.0);
                 Ok(texts.iter().map(|text| vec![text.len() as f32]).collect())
             }
+            fn embed_query(&self, _: &str) -> io::Result<Vec<f32>> {
+                unreachable!("nothing is searched");
+            }
         }
 
         // The text is the same, and long enough for several chunks.
@@ -1140,6 +1227,9 @@ mod tests {
         fn embed(&self, _: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
             Ok(vec![Vec::new(); texts.len()])
         }
+        fn embed_query(&self, _: &str) -> io::Result<Vec<f32>> {
+            Ok(Vec::new())
+        }
         fn set_api_key(&self, key: Option<&str>) {
             *self.0.lock().unwrap() = key.map(str::to_owned);
         }
@@ -1167,6 +1257,72 @@ mod tests {
         assert!(!catalog.has_api_key());
         assert_eq!(used(), None);
         assert_eq!(catalog.store.api_key().unwrap(), None);
+    }
+
+    #[test]
+    fn searches_find_documents_until_they_are_removed() {
+        let search = |catalog: &Catalog, query: &str| -> Result<Vec<String>, String> {
+            let embedding = catalog.query_job(query)?()?;
+            let ranking = catalog.ranking_job(embedding)()?;
+            let found = ranking.select(catalog.result_limit()).into_iter();
+            Ok(found.map(|found| found.name).collect())
+        };
+        let mut catalog = empty_catalog();
+        catalog.add_item(idle_item("A", "/a")).unwrap();
+        let error = search(&catalog, "cat").unwrap_err();
+        assert!(error.contains("Manage"), "{error}");
+
+        // The text of each document is its name.
+        process(&mut catalog, "/a", &["a dog", "a cat", "the cat"]).unwrap();
+        assert_eq!(search(&catalog, "The Cat?").unwrap()[0], "the cat");
+        assert_eq!(search(&catalog, "dog").unwrap()[0], "a dog");
+        assert!(search(&catalog, " ").is_err());
+        assert_eq!(search(&catalog, "cat").unwrap().len(), 2);
+        catalog.set_result_limit("1").unwrap();
+        assert_eq!(search(&catalog, "cat").unwrap().len(), 1);
+
+        catalog.toggle_disabled("/a").unwrap();
+        assert!(search(&catalog, "cat").is_err());
+    }
+
+    #[test]
+    fn failed_searches_say_why() {
+        let mut store = MockStore::empty();
+        store.add_item(&idle_item("A", "/a")).unwrap();
+        let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
+        process(&mut catalog, "/a", &["a"]).unwrap();
+        let error = catalog.query_job("refused").unwrap()().unwrap_err();
+        assert_eq!(error, "Couldn't analyze your request: Quota exceeded");
+        assert_eq!(catalog.check_document_job("/a", "a")(), Ok(()));
+        for (name, reason) in [
+            ("locked", "Permission denied"),
+            ("unmounted", "No drive is mounted at /mnt"),
+        ] {
+            let error = catalog.check_document_job("/a", name)().unwrap_err();
+            assert_eq!(error, reason);
+        }
+    }
+
+    #[test]
+    fn result_limits_are_saved_if_they_are_in_range() {
+        let mut catalog = empty_catalog();
+        assert_eq!(catalog.result_limit(), DEFAULT_RESULT_LIMIT);
+        for (entered, limit) in [(" 1 ", 1), ("50", 50)] {
+            catalog.set_result_limit(entered).unwrap();
+            assert_eq!(catalog.result_limit(), limit);
+            assert_eq!(catalog.store.result_limit().unwrap(), Some(limit));
+        }
+        for refused in ["", "0", "51", "-1", "1.5", "ten"] {
+            assert!(catalog.set_result_limit(refused).is_err(), "{refused}");
+            assert_eq!(catalog.result_limit(), 50);
+        }
+        let mut store = MockStore::empty();
+        store.set_result_limit(5).unwrap();
+        assert_eq!(catalog_from(store).result_limit(), 5);
+        // Such as one saved by a version with other limits.
+        let mut store = MockStore::empty();
+        store.set_result_limit(1000).unwrap();
+        assert_eq!(catalog_from(store).result_limit(), DEFAULT_RESULT_LIMIT);
     }
 
     #[test]
@@ -1207,6 +1363,15 @@ mod tests {
             fn set_api_key(&mut self, _: Option<&str>) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
+            fn result_limit(&mut self) -> io::Result<Option<usize>> {
+                Ok(None)
+            }
+            fn set_result_limit(&mut self, _: usize) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn chunks_job(&self, _: &str) -> ChunksJob {
+                Box::new(|_| Err(io::Error::other("disk I/O error")))
+            }
         }
 
         let embedder = KeyedEmbedder::default();
@@ -1215,6 +1380,10 @@ mod tests {
         assert!(catalog.set_api_key("new").is_err());
         assert!(catalog.remove_api_key().is_err());
         assert!(catalog.has_api_key());
+        assert!(catalog.set_result_limit("5").is_err());
+        assert_eq!(catalog.result_limit(), DEFAULT_RESULT_LIMIT);
+        let error = catalog.ranking_job(Vec::new())().err().unwrap();
+        assert_eq!(error, "Couldn't search your documents: disk I/O error");
         assert_eq!(key.lock().unwrap().as_deref(), Some("saved"));
         let before = catalog.items().to_vec();
         assert!(catalog.add_item(item("A", "/a")).is_err());
@@ -1285,6 +1454,15 @@ mod tests {
             }
             fn set_api_key(&mut self, _: Option<&str>) -> io::Result<()> {
                 Ok(())
+            }
+            fn result_limit(&mut self) -> io::Result<Option<usize>> {
+                Ok(None)
+            }
+            fn set_result_limit(&mut self, _: usize) -> io::Result<()> {
+                Ok(())
+            }
+            fn chunks_job(&self, _: &str) -> ChunksJob {
+                Box::new(|_| Err(io::Error::other("disk I/O error")))
             }
         }
 

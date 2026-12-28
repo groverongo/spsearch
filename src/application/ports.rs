@@ -37,6 +37,27 @@ pub trait Store {
     fn api_key(&mut self) -> io::Result<Option<String>>;
     /// Replaces the key for the embedder, or removes it.
     fn set_api_key(&mut self, key: Option<&str>) -> io::Result<()>;
+    /// How many documents searches should return, if the user chose that.
+    fn result_limit(&mut self) -> io::Result<Option<usize>>;
+    /// Changes how many documents searches should return.
+    fn set_result_limit(&mut self, limit: usize) -> io::Result<()>;
+    /// Prepares to read all chunks with embeddings made with `approach`, to run
+    /// on another thread. The store can be used meanwhile, and it isn't certain
+    /// whether changes made since then are included.
+    fn chunks_job(&self, approach: &str) -> ChunksJob;
+}
+
+/// Calls the function with each chunk, one by one, as all of them may not fit in
+/// memory. Those of the same document come one after another.
+pub type ChunksJob = Box<dyn FnOnce(&mut dyn FnMut(SavedChunk)) -> io::Result<()> + Send>;
+
+/// What a search needs to know about a chunk.
+pub struct SavedChunk<'a> {
+    /// The path of the item with the document.
+    pub path: &'a str,
+    /// The name of the document.
+    pub name: &'a str,
+    pub embedding: &'a [f32],
 }
 
 /// Finds the documents of items. It knows nothing about which of them are
@@ -88,8 +109,10 @@ pub trait Embedder: Send + Sync {
     /// Returns one embedding for each of the `texts`, in the same order. Errors
     /// are messages for the user.
     fn embed(&self, title: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>>;
-    /// Uses the `key` that the user saved from the next call of [`Self::embed`]
-    /// on, or none if it was removed. This must not wait for a call in progress,
+    /// Embeds what the user is looking for, to compare it with embeddings from
+    /// [`Self::embed`]. Errors are messages for the user.
+    fn embed_query(&self, query: &str) -> io::Result<Vec<f32>>;
+    /// Uses the `key` that the user saved from the next call of the others on, or none if it was removed. This must not wait for a call in progress,
     /// as the window would wait too. Embedders that don't need a key ignore it.
     fn set_api_key(&self, _key: Option<&str>) {}
 }

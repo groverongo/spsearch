@@ -58,6 +58,19 @@ struct EmbedRequest<'a> {
     output_dimensionality: usize,
 }
 
+impl EmbedRequest<'_> {
+    /// `text` has to start with what it's for, in the way this model expects.
+    fn new(text: String) -> Self {
+        Self {
+            model: MODEL,
+            content: Content {
+                parts: [Part { text }],
+            },
+            output_dimensionality: DIMENSIONS,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Content {
     parts: [Part; 1],
@@ -240,20 +253,21 @@ impl Embedder for Gemini {
         let key = self.current_key()?;
         let mut embeddings = Vec::with_capacity(texts.len());
         for batch in texts.chunks(BATCH_SIZE) {
-            let requests = batch.iter().map(|text| EmbedRequest {
-                model: MODEL,
-                content: Content {
-                    // How this model wants to be told what the text is for.
-                    parts: [Part {
-                        text: format!("title: {title} | text: {text}"),
-                    }],
-                },
-                output_dimensionality: DIMENSIONS,
-            });
+            let requests = batch
+                .iter()
+                .map(|text| EmbedRequest::new(format!("title: {title} | text: {text}")));
             let requests = requests.collect();
             embeddings.extend(self.embed_batch(&key, &BatchRequest { requests })?);
         }
         Ok(embeddings)
+    }
+
+    fn embed_query(&self, query: &str) -> io::Result<Vec<f32>> {
+        let request = EmbedRequest::new(format!("task: search result | query: {query}"));
+        let requests = vec![request];
+        let embeddings = self.embed_batch(&self.current_key()?, &BatchRequest { requests })?;
+        // There is one for each request.
+        Ok(embeddings.into_iter().flatten().collect())
     }
 
     fn set_api_key(&self, key: Option<&str>) {
@@ -402,6 +416,17 @@ mod tests {
     }
 
     #[test]
+    fn queries_say_that_they_are_searches() {
+        let (gemini, server) = serve(vec![embeddings(7..8)]);
+        let embedding = gemini.embed_query("a cat").unwrap();
+        assert_eq!((embedding.len(), embedding[0]), (DIMENSIONS, 7.0));
+        let request = &server.join().unwrap()[0].body["requests"];
+        assert_eq!(request.as_array().unwrap().len(), 1);
+        let text = &request[0]["content"]["parts"][0]["text"];
+        assert_eq!(text, "task: search result | query: a cat");
+    }
+
+    #[test]
     fn only_temporary_failures_are_tried_again() {
         let busy = || failure(429, "Quota exceeded.");
         let (gemini, server) = serve(vec![busy(), failure(503, ""), embeddings(0..1)]);
@@ -535,5 +560,19 @@ mod tests {
             let length = values.iter().map(|value| value * value).sum::<f32>().sqrt();
             assert!((length - 1.0).abs() < 0.01, "{length}");
         }
+    }
+
+    /// Like the other one, but for searches.
+    #[test]
+    #[ignore = "needs a key and sends text to Gemini"]
+    fn live_queries_are_closest_to_what_answers_them() {
+        let texts = ["The cat sat on the mat.", "Interest rates went up."].map(String::from);
+        let gemini = Gemini::from_environment();
+        let embedded = gemini.embed("test.md", &texts).unwrap();
+        let query = gemini.embed_query("Where is the pet?").unwrap();
+        let similarity =
+            |values: &[f32]| values.iter().zip(&query).map(|(a, b)| a * b).sum::<f32>();
+        let (cat, rates) = (similarity(&embedded[0]), similarity(&embedded[1]));
+        assert!(cat > rates, "{cat} {rates}");
     }
 }

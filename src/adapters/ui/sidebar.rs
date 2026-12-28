@@ -1,11 +1,14 @@
 use gpui::{
-    AnimationExt, AnyElement, AnyView, App, AppContext, Context, Div, ElementId, Entity,
-    InteractiveElement, IntoElement, ParentElement, Render, RenderOnce, Role, SharedString,
-    SpringAnimation, SpringConfig, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    AnimationExt, AnyElement, App, Context, Div, ElementId, Entity, InteractiveElement,
+    IntoElement, ParentElement, Render, RenderOnce, Role, SharedString, SpringAnimation,
+    SpringConfig, Stateful, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px, rgb, svg,
 };
 
-use super::{controls::TAB_INDEX, theme};
+use super::{
+    controls::{TAB_INDEX, tooltip},
+    theme,
+};
 
 // Plain numbers because `Pixels` arithmetic isn't available in constants.
 const ICON_SIZE: f32 = 16.0;
@@ -13,8 +16,6 @@ const ICON_LABEL_GAP: f32 = 8.0;
 const BUTTON_PADDING: f32 = 8.0;
 const BUTTON_GAP: f32 = 4.0;
 const SIDEBAR_PADDING: f32 = 8.0;
-const TOOLTIP_PADDING_X: f32 = 8.0;
-const TOOLTIP_PADDING_Y: f32 = 4.0;
 
 /// A button that shows only its icon is a square of this size.
 const BUTTON_SIZE: f32 = ICON_SIZE + 2.0 * BUTTON_PADDING;
@@ -216,30 +217,4 @@ fn sidebar_button(
                 .flex_shrink_0()
                 .text_color(rgb(theme::TEXT)),
         )
-}
-
-struct Tooltip {
-    label: SharedString,
-}
-
-impl Render for Tooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(TOOLTIP_PADDING_X))
-            .py(px(TOOLTIP_PADDING_Y))
-            .rounded_md()
-            .bg(rgb(theme::TOOLTIP_BACKGROUND))
-            .text_sm()
-            .text_color(rgb(theme::TEXT))
-            .child(self.label.clone())
-    }
-}
-
-fn tooltip(label: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    move |_, cx| {
-        cx.new(|_| Tooltip {
-            label: label.clone(),
-        })
-        .into()
-    }
 }

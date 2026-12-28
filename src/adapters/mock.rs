@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     io,
     path::Path,
 };
@@ -8,7 +9,7 @@ use jiff::Timestamp;
 use serde::Deserialize;
 
 use crate::{
-    application::ports::{Embedder, Store},
+    application::ports::{ChunksJob, Embedder, SavedChunk, Store},
     domain::{Color, Document, ItemRecord, Status, Tag},
 };
 
@@ -25,12 +26,17 @@ pub struct MockStore {
     /// The registered documents, by the path of their item.
     documents: HashMap<String, Documents>,
     api_key: Option<String>,
+    result_limit: Option<usize>,
 }
 
 /// Each document, by name, with the approach of its embeddings.
 type Documents = HashMap<String, (Document, String)>;
 
-/// Makes embeddings that mean nothing, without going online.
+/// More would make it less likely that different words look the same.
+const DIMENSIONS: usize = 512;
+
+/// Makes embeddings that are similar if texts share words, without going online.
+/// It knows nothing about what words mean.
 pub struct MockEmbedder;
 
 impl Embedder for MockEmbedder {
@@ -38,10 +44,25 @@ impl Embedder for MockEmbedder {
         "mock"
     }
 
-    /// They only tell texts of different lengths apart.
     fn embed(&self, _: &str, texts: &[String]) -> io::Result<Vec<Vec<f32>>> {
-        Ok(texts.iter().map(|text| vec![text.len() as f32]).collect())
+        Ok(texts.iter().map(|text| count_words(text)).collect())
     }
+
+    fn embed_query(&self, query: &str) -> io::Result<Vec<f32>> {
+        Ok(count_words(query))
+    }
+}
+
+/// How often each word is in `text`. Words are told apart by their hash.
+fn count_words(text: &str) -> Vec<f32> {
+    let mut counts = vec![0.0; DIMENSIONS];
+    let words = text.split(|character: char| !character.is_alphanumeric());
+    for word in words.filter(|word| !word.is_empty()) {
+        let mut hasher = DefaultHasher::new();
+        word.to_lowercase().hash(&mut hasher);
+        counts[hasher.finish() as usize % DIMENSIONS] += 1.0;
+    }
+    counts
 }
 
 /// An item in `mock/items.json`.
@@ -116,6 +137,7 @@ impl MockStore {
             tags: tags.collect(),
             documents,
             api_key: None,
+            result_limit: None,
         }
     }
 
@@ -127,6 +149,7 @@ impl MockStore {
             tags: Vec::new(),
             documents: HashMap::new(),
             api_key: None,
+            result_limit: None,
         }
     }
 
@@ -222,6 +245,37 @@ impl Store for MockStore {
     fn set_api_key(&mut self, key: Option<&str>) -> io::Result<()> {
         self.api_key = key.map(str::to_owned);
         Ok(())
+    }
+
+    fn result_limit(&mut self) -> io::Result<Option<usize>> {
+        Ok(self.result_limit)
+    }
+
+    fn set_result_limit(&mut self, limit: usize) -> io::Result<()> {
+        self.result_limit = Some(limit);
+        Ok(())
+    }
+
+    fn chunks_job(&self, approach: &str) -> ChunksJob {
+        let documents = self.documents.clone();
+        let approach = approach.to_owned();
+        Box::new(move |add| {
+            for (path, documents) in &documents {
+                for (document, made_with) in documents.values() {
+                    if *made_with != approach {
+                        continue;
+                    }
+                    for chunk in &document.chunks {
+                        add(SavedChunk {
+                            path,
+                            name: &document.name,
+                            embedding: &chunk.embedding,
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 }
 
