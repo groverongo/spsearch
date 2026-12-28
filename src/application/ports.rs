@@ -6,23 +6,39 @@ use std::{collections::HashSet, io, path::Path};
 use jiff::Timestamp;
 
 use crate::domain::{
-    Contents, Document, DocumentMatch, ItemRecord, QueryId, ReadError, SavedQuery, Scan, ScanError,
-    Status, Tag,
+    Action, ActionId, Contents, Document, DocumentMatch, ItemRecord, QueryId, ReadError,
+    SavedAction, SavedQuery, Scan, ScanError, Status, Tag,
 };
 
-/// Keeps items, their documents with chunks, tags, past queries, and settings.
+/// Keeps items, their documents with chunks, tags, past queries, what the user
+/// did, and settings.
+///
+/// Changes that take an [`Action`] keep it too. Either both are saved or neither
+/// is.
 pub trait Store {
     /// All items and tags, in the order to show them.
     fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)>;
     /// Keeps `item` before the others.
-    fn add_item(&mut self, item: &ItemRecord) -> io::Result<()>;
+    fn add_item(&mut self, item: &ItemRecord, action: &Action) -> io::Result<ActionId>;
     /// Keeps `tag` after the others.
-    fn add_tag(&mut self, tag: &Tag) -> io::Result<()>;
+    fn add_tag(&mut self, tag: &Tag, action: &Action) -> io::Result<ActionId>;
     /// Replaces the title and tags of the item at `path`, which must exist.
-    fn edit_item(&mut self, path: &str, title: &str, tags: &[String]) -> io::Result<()>;
+    fn edit_item(
+        &mut self,
+        path: &str,
+        title: &str,
+        tags: &[String],
+        action: &Action,
+    ) -> io::Result<ActionId>;
     /// Changes the status of the item at `path`, which must exist. Disabling it
-    /// also removes its documents and forgets its mount point.
-    fn set_status(&mut self, path: &str, status: Status) -> io::Result<()>;
+    /// also removes its documents and forgets its mount point. There is only an
+    /// `action`, and an id for it, if the user did this.
+    fn set_status(
+        &mut self,
+        path: &str,
+        status: Status,
+        action: Option<&Action>,
+    ) -> io::Result<Option<ActionId>>;
     /// Changes where the drive with the item at `path`, which must exist, was
     /// last mounted.
     fn set_mount_point(&mut self, path: &str, mount_point: Option<&str>) -> io::Result<()>;
@@ -65,6 +81,11 @@ pub trait Store {
     fn query_batch_size(&mut self) -> io::Result<Option<usize>>;
     /// Changes how many queries to load at a time.
     fn set_query_batch_size(&mut self, size: usize) -> io::Result<()>;
+    /// Keeps an action that changes nothing else in the store.
+    fn add_action(&mut self, action: &Action) -> io::Result<ActionId>;
+    /// Up to `limit` actions, starting with the last one added, or with the one
+    /// added before `before`.
+    fn actions(&mut self, before: Option<ActionId>, limit: usize) -> io::Result<Vec<SavedAction>>;
     /// Prepares to read all chunks with embeddings made with `approach`, to run
     /// on another thread. The store can be used meanwhile, and it isn't certain
     /// whether changes made since then are included.

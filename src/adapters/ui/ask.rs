@@ -35,7 +35,8 @@ pub struct Ask {
     catalog: Entity<Catalog>,
     input: Entity<TextInput>,
     state: State,
-    /// Why the last search failed, or couldn't be saved in the history.
+    /// Why the last search failed, or couldn't be saved in the history or the
+    /// audit.
     error: Option<SharedString>,
     /// Has the focus once the input is gone, so that Tab continues from here.
     focus: FocusHandle,
@@ -104,7 +105,13 @@ impl Ask {
                 return;
             }
         };
-        self.error = None;
+        let sent_at = Timestamp::now();
+        let recorded = self.catalog.update(cx, |catalog, cx| {
+            cx.notify();
+            catalog.record_search(&query, sent_at)
+        });
+        // Searching is still useful if this fails.
+        self.error = recorded.err().map(SharedString::from);
         let task = cx.spawn_in(window, async move |this, cx| {
             let found = Self::find(&this, job, cx).await;
             this.update_in(cx, |this, window, cx| this.finish(found, window, cx))
@@ -113,7 +120,7 @@ impl Ask {
         });
         self.state = State::Searching {
             query: query.into(),
-            sent_at: Timestamp::now(),
+            sent_at,
             step: Step::Analyzing,
             _task: task,
         };
@@ -173,8 +180,11 @@ impl Ask {
                     cx.notify();
                     catalog.record_query(&query, sent_at, &found)
                 });
-                // The results are still useful if this fails.
-                self.error = saved.err().map(SharedString::from);
+                // The results are still useful if this fails. Otherwise, there
+                // may be an error from when the search started.
+                if let Err(error) = saved {
+                    self.error = Some(error.into());
+                }
                 let results = cx.new(|cx| Results::new(self.catalog.clone(), found, cx));
                 self.state = State::Done { query, results };
             }

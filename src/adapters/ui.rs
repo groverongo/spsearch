@@ -1,6 +1,7 @@
 //! The app's window and its pages.
 
 mod ask;
+mod audit;
 mod controls;
 mod history;
 mod manage;
@@ -21,6 +22,7 @@ use gpui_platform::application;
 
 use crate::application::Catalog;
 use ask::Ask;
+use audit::Audit;
 use history::History;
 use manage::Manage;
 use settings::Settings;
@@ -35,19 +37,21 @@ enum Page {
     Ask,
     History,
     Manage,
+    Audit,
     Settings,
 }
 
 impl Page {
     const MAIN: [Page; 3] = [Page::Ask, Page::History, Page::Manage];
     /// At the bottom of the sidebar.
-    const FOOTER: [Page; 1] = [Page::Settings];
+    const FOOTER: [Page; 2] = [Page::Audit, Page::Settings];
 
     fn label(self) -> &'static str {
         match self {
             Page::Ask => "Ask",
             Page::History => "History",
             Page::Manage => "Manage",
+            Page::Audit => "Audit",
             Page::Settings => "Settings",
         }
     }
@@ -57,6 +61,7 @@ impl Page {
             Page::Ask => include_bytes!("../../assets/icons/message-circle.svg"),
             Page::History => include_bytes!("../../assets/icons/rotate-ccw-clock.svg"),
             Page::Manage => include_bytes!("../../assets/icons/settings-2.svg"),
+            Page::Audit => include_bytes!("../../assets/icons/scroll-text.svg"),
             Page::Settings => include_bytes!("../../assets/icons/settings.svg"),
         }
     }
@@ -77,6 +82,7 @@ struct Shell {
     ask: Entity<Ask>,
     history: Entity<History>,
     manage: Entity<Manage>,
+    audit: Entity<Audit>,
     settings: Entity<Settings>,
 }
 
@@ -94,6 +100,7 @@ impl Shell {
             ask: cx.new(|cx| Ask::new(catalog.clone(), cx)),
             history: cx.new(|cx| History::new(catalog.clone(), cx)),
             manage: cx.new(|cx| Manage::new(catalog.clone(), window, cx)),
+            audit: cx.new(|cx| Audit::new(catalog.clone(), cx)),
             settings: cx.new(|cx| Settings::new(catalog, window, cx)),
         }
     }
@@ -106,6 +113,7 @@ impl Render for Shell {
             Page::Ask => self.ask.clone().into_any_element(),
             Page::History => self.history.clone().into_any_element(),
             Page::Manage => self.manage.clone().into_any_element(),
+            Page::Audit => self.audit.clone().into_any_element(),
             Page::Settings => self.settings.clone().into_any_element(),
         };
 

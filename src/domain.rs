@@ -1,9 +1,10 @@
-//! Items, their documents, chunks and tags, searches with their history, and the
-//! rules they follow.
+//! Items, their documents, chunks and tags, searches with their history, what the
+//! user did, and the rules they follow.
 //!
 //! This only depends on the standard library and on jiff, for times. It knows
 //! nothing about where data is kept or how it's drawn.
 
+mod audit;
 mod chunks;
 mod documents;
 mod filter;
@@ -12,6 +13,7 @@ mod item;
 mod search;
 mod tag;
 
+pub use audit::{ACTION_BATCH_SIZE, Action, ActionId, ActionKind, SavedAction};
 pub use chunks::{Chunk, split};
 pub use documents::{Contents, Document, ReadError, Scan, ScanError, is_document};
 pub use filter::{CreatedRange, ItemFilter};

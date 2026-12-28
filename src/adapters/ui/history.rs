@@ -10,24 +10,16 @@ use gpui::{
 
 use super::{
     controls::{
-        Icon, LIST_OVERDRAW, Label, TAB_INDEX, action_button, counted, error_message, local_time,
-        replace_rows, reveal_with_neighbors, table_row,
+        Icon, LIST_OVERDRAW, Label, ROWS_LEFT_TO_LOAD_MORE, TAB_INDEX, TIME_WIDTH, action_button,
+        alert, counted, local_time, preview, replace_rows, reveal_with_neighbors, table_row,
     },
     results::{Results, render_query},
     theme,
 };
 use crate::{application::Catalog, domain::SavedQuery};
 
-/// How close to the last row to get before loading more, so that scrolling
-/// doesn't have to stop.
-const ROWS_LEFT_TO_LOAD_MORE: usize = 5;
-/// How many characters of a query its row starts with. Queries can be much longer
-/// than what fits in the window.
-const PREVIEW_LENGTH: usize = 300;
-/// Both are fixed, so that they line up in all rows. This fits "No documents".
+/// Fixed, so that counts line up in all rows. This fits "No documents".
 const COUNT_WIDTH: f32 = 104.0;
-/// Fits "30 Sep 2026, 00:00".
-const TIME_WIDTH: f32 = 144.0;
 
 const QUERY_ICON: &[u8] = include_bytes!("../../../assets/icons/search.svg");
 const BACK_ICON: &[u8] = include_bytes!("../../../assets/icons/chevron-left.svg");
@@ -323,29 +315,6 @@ impl History {
     }
 }
 
-/// Says what went wrong, above the list.
-fn alert(id: &'static str, error: SharedString) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .role(Role::Alert)
-        .aria_label(error.clone())
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .gap_4()
-        .px_4()
-        .py_2()
-        .border_b_1()
-        .border_color(rgb(theme::BORDER))
-        .child(error_message(error))
-}
-
-/// The start of a query on a single line.
-fn preview(query: &str) -> String {
-    let start: String = query.chars().take(PREVIEW_LENGTH).collect();
-    start.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn describe_count(count: usize) -> String {
     if count == 0 {
         "No documents".into()
@@ -371,12 +340,6 @@ impl Render for History {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn previews_are_short_and_on_one_line() {
-        assert_eq!(preview("cats\n\n  and dogs"), "cats and dogs");
-        assert_eq!(preview(&"ñ".repeat(1000)), "ñ".repeat(PREVIEW_LENGTH));
-    }
 
     #[test]
     fn counts_say_when_nothing_was_found() {

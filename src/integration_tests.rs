@@ -12,7 +12,9 @@ use crate::{
         Catalog, NewItem, Step,
         ports::{DocumentSource, Embedder, Store},
     },
-    domain::{Chunk, Color, Document, DocumentMatch, ItemRecord, QueryId, Status, Tag},
+    domain::{
+        Action, ActionId, Chunk, Color, Document, DocumentMatch, ItemRecord, QueryId, Status, Tag,
+    },
 };
 
 fn write_documents(directory: &Path, names: &[&str]) {
@@ -225,18 +227,38 @@ fn stores_behave_the_same() {
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 30] = [
-        (true, Box::new(|store| store.add_tag(&tag("2")))),
-        (true, Box::new(|store| store.add_tag(&tag("1")))),
-        (true, Box::new(move |store| store.add_item(&a))),
-        (true, Box::new(move |store| store.add_item(&b))),
+    let changes: [(bool, Change); 31] = [
         (
             true,
-            Box::new(|store| store.edit_item("/b", "New", &["1".into()])),
+            Box::new(|store| store.add_tag(&tag("2"), &Action::example()).map(drop)),
+        ),
+        (
+            true,
+            Box::new(|store| store.add_tag(&tag("1"), &Action::example()).map(drop)),
+        ),
+        (
+            true,
+            Box::new(move |store| store.add_item(&a, &Action::example()).map(drop)),
+        ),
+        (
+            true,
+            Box::new(move |store| store.add_item(&b, &Action::example()).map(drop)),
+        ),
+        (
+            true,
+            Box::new(|store| {
+                store
+                    .edit_item("/b", "New", &["1".into()], &Action::example())
+                    .map(drop)
+            }),
         ),
         (
             false,
-            Box::new(|store| store.edit_item("/unknown", "New", &[])),
+            Box::new(|store| {
+                store
+                    .edit_item("/unknown", "New", &[], &Action::example())
+                    .map(drop)
+            }),
         ),
         (
             true,
@@ -283,15 +305,23 @@ fn stores_behave_the_same() {
         ),
         (
             true,
-            Box::new(|store| store.set_status("/a", Status::Enabled)),
+            Box::new(|store| store.set_status("/a", Status::Enabled, None).map(drop)),
         ),
         (
             true,
-            Box::new(|store| store.set_status("/a", Status::Disabled)),
+            Box::new(|store| {
+                store
+                    .set_status("/a", Status::Disabled, Some(&Action::example()))
+                    .map(drop)
+            }),
         ),
         (
             false,
-            Box::new(|store| store.set_status("/unknown", Status::Disabled)),
+            Box::new(|store| {
+                store
+                    .set_status("/unknown", Status::Disabled, Some(&Action::example()))
+                    .map(drop)
+            }),
         ),
         (true, Box::new(|store| store.set_api_key(Some("first")))),
         (true, Box::new(|store| store.set_api_key(Some("second")))),
@@ -304,6 +334,10 @@ fn stores_behave_the_same() {
         (
             true,
             Box::new(move |store| store.add_query("first", sent, &[]).map(drop)),
+        ),
+        (
+            true,
+            Box::new(|store| store.add_action(&Action::example()).map(drop)),
         ),
     ];
 
@@ -328,6 +362,12 @@ fn stores_behave_the_same() {
             for limit in [1, 10] {
                 let queries = (mock.queries(before, limit), sqlite.queries(before, limit));
                 assert_eq!(queries.0.unwrap(), queries.1.unwrap(), "change {index}");
+            }
+        }
+        for before in [None, Some(ActionId(3)), Some(ActionId(1))] {
+            for limit in [1, 10] {
+                let actions = (mock.actions(before, limit), sqlite.actions(before, limit));
+                assert_eq!(actions.0.unwrap(), actions.1.unwrap(), "change {index}");
             }
         }
         for id in [1, 2, 3].map(QueryId) {
