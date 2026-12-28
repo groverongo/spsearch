@@ -87,12 +87,12 @@ Desktops take the app's name and icon from its `.desktop` file, so they only sho
 ```sh
 cargo install --path .
 install -Dm644 assets/app/spsearch.desktop -t ~/.local/share/applications
-install -Dm644 assets/app/spsearch.svg -t ~/.local/share/icons/hicolor/scalable/apps
+install -Dm644 assets/app/spsearch.png -t ~/.local/share/icons/hicolor/512x512/apps
 ```
 
 Cargo's `bin` folder, usually `~/.cargo/bin`, has to be in your desktop session's `PATH`.
 
-The icon is a placeholder. To change it, replace `assets/app/spsearch.svg`, keeping its name, and run the last command again.
+To change the icon, replace `assets/app/spsearch.png` with another PNG of 512 × 512 pixels, and run the last command again.
 
 ## Where data is kept
 

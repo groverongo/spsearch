@@ -1,8 +1,0 @@
-<!-- A placeholder. Replace it with the real icon under the same name. -->
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-  <rect x="32" y="32" width="448" height="448" rx="96" fill="#1e1e2e" />
-  <g fill="none" stroke="#89b4fa" stroke-width="40" stroke-linecap="round">
-    <circle cx="232" cy="232" r="96" />
-    <path d="M304 304 376 376" />
-  </g>
-</svg>
