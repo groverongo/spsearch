@@ -735,19 +735,17 @@ impl StyledText {
         let mut rows = Vec::new();
         let mut line_start = 0;
         for (line, shaped) in lines.iter().enumerate() {
-            let mut start = 0;
             let wraps = shaped.wrap_boundaries().iter().map(|boundary| {
                 let glyph = &shaped.runs()[boundary.run_ix].glyphs[boundary.glyph_ix];
                 glyph.index
             });
-            for end in wraps.chain([shaped.len()]) {
+            for range in row_ranges(wraps.collect(), shaped.len()) {
                 rows.push(Row {
                     line,
                     line_start,
-                    range: line_start + start..line_start + end,
-                    x: shaped.unwrapped_layout.x_for_index(start),
+                    range: line_start + range.start..line_start + range.end,
+                    x: shaped.unwrapped_layout.x_for_index(range.start),
                 });
-                start = end;
             }
             line_start += shaped.len() + '\n'.len_utf8();
         }
@@ -758,6 +756,19 @@ impl StyledText {
             line_height: self.line_height,
         }
     }
+}
+
+/// The parts of a line of this `length` that is wrapped at the offsets `wraps`.
+///
+/// GPUI returns those from left to right. In text that is read from right to left,
+/// that's not their order in the text, so the rows are only approximate there. They
+/// must be in order, as everything else relies on that. There are always as many
+/// as GPUI draws.
+fn row_ranges(mut wraps: Vec<usize>, length: usize) -> Vec<Range<usize>> {
+    wraps.sort_unstable();
+    let starts = [0].into_iter().chain(wraps.iter().copied());
+    let ends = wraps.iter().copied().chain([length]);
+    starts.zip(ends).map(|(start, end)| start..end).collect()
 }
 
 /// Where each part of a text is drawn. Offsets are those in the text as it's
@@ -1017,8 +1028,9 @@ impl Element for TextElement {
         let field = bounds.size;
         let mut cursor = layout.position(cursor);
         if is_multiline {
-            // Spaces at the end of a row can be outside of the field.
-            cursor.x = cursor.x.min(wrap_width(field.width));
+            // Spaces at the end of a row can be outside of the field, and so can
+            // wrapped text that is read from right to left.
+            cursor.x = cursor.x.clamp(Pixels::ZERO, wrap_width(field.width));
         }
         let content = layout.size();
         let mut scroll = input.scroll;
@@ -1201,6 +1213,15 @@ mod tests {
             assert_eq!(unmasked_offset(text, displayed), offset);
         }
         assert_eq!(unmasked_offset("", 0), 0);
+    }
+
+    #[test]
+    fn rows_are_in_order_even_if_wraps_are_not() {
+        assert_eq!(row_ranges(vec![], 5), vec![0..5]);
+        assert_eq!(row_ranges(vec![40, 79], 119), [0..40, 40..79, 79..119]);
+        // Such as for Hebrew after a Latin word.
+        let rows = row_ranges(vec![276, 197, 123, 52], 340);
+        assert_eq!(rows, [0..52, 52..123, 123..197, 197..276, 276..340]);
     }
 
     #[test]
