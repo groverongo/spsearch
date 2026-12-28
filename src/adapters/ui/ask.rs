@@ -3,7 +3,7 @@
 use std::path::{MAIN_SEPARATOR, Path};
 
 use gpui::{
-    App, AppContext, AsyncApp, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    App, AppContext, AsyncApp, Context, Div, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Pixels, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, px, rgb, svg,
 };
@@ -28,6 +28,9 @@ const INPUT_MAX_HEIGHT: f32 = 0.4;
 const SENT_QUERY_MAX_HEIGHT: f32 = 0.1;
 const SENT_QUERY_LINE_HEIGHT: f32 = 20.0;
 const SENT_QUERY_PADDING_Y: f32 = 4.0;
+/// Between the box around the sent query and its contents.
+const SENT_BOX_PADDING_Y: f32 = 8.0;
+const BOX_BORDER_WIDTH: f32 = 1.0;
 const FORM_MAX_WIDTH: f32 = 656.0;
 /// Space below the form, which looks too low when it's exactly in the middle.
 const FORM_RAISE: f32 = 80.0;
@@ -296,7 +299,7 @@ impl Ask {
             theme::HOVERED
         };
         // Looks like one large field, so clicking anywhere in it has to work.
-        let field = div()
+        let field = query_box()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 // The text and the button take care of their own clicks.
                 if !window.default_prevented() {
@@ -309,10 +312,7 @@ impl Ask {
             .flex_col()
             .gap_6()
             .p_4()
-            .rounded_xl()
-            .border_1()
             .border_color(rgb(border))
-            .bg(rgb(theme::SELECTED))
             .child(self.input.clone())
             .child(
                 div()
@@ -377,16 +377,15 @@ impl Ask {
         let new = action_button("new-query", label)
             .on_click(cx.listener(|this, _, window, cx| this.start_over(window, cx)))
             .aria_label("New request")
+            // The usual color is the same as the box's background.
+            .border_color(rgb(theme::HOVERED))
             .text_sm();
-        div()
+        let sent = query_box()
             .flex()
-            .flex_shrink_0()
             .items_start()
-            .gap_2()
+            .gap_4()
             .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .py(px(SENT_BOX_PADDING_Y))
             .child(
                 div()
                     .id("query")
@@ -401,7 +400,8 @@ impl Ask {
                     .line_height(px(SENT_QUERY_LINE_HEIGHT))
                     .child(query.clone()),
             )
-            .child(new)
+            .child(new);
+        div().flex_shrink_0().px_4().pt_4().pb_2().child(sent)
     }
 
     fn render_results(
@@ -603,10 +603,20 @@ fn render_steps(current: Step) -> impl IntoElement {
         .children(steps)
 }
 
-/// Leaves room for at least one line.
+/// The box around the query, which looks the same before and after it's sent.
+fn query_box() -> Div {
+    div()
+        .rounded_xl()
+        .border(px(BOX_BORDER_WIDTH))
+        .border_color(rgb(theme::HOVERED))
+        .bg(rgb(theme::SELECTED))
+}
+
+/// How high the sent query can be within its box. Leaves room for at least one line.
 fn sent_query_max_height(window_height: Pixels) -> Pixels {
     let one_line = px(SENT_QUERY_LINE_HEIGHT + 2.0 * SENT_QUERY_PADDING_Y);
-    (window_height * SENT_QUERY_MAX_HEIGHT).max(one_line)
+    let around_text = px(2.0 * (SENT_BOX_PADDING_Y + BOX_BORDER_WIDTH));
+    (window_height * SENT_QUERY_MAX_HEIGHT - around_text).max(one_line)
 }
 
 fn describe_score(score: f32) -> String {
@@ -649,8 +659,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sent_queries_take_up_a_tenth_of_the_window_but_at_least_one_line() {
-        assert_eq!(sent_query_max_height(px(720.0)), px(72.0));
+    fn sent_queries_take_up_a_tenth_of_the_window_with_their_box_but_at_least_one_line() {
+        assert_eq!(sent_query_max_height(px(720.0)), px(54.0));
         assert_eq!(sent_query_max_height(px(100.0)), px(28.0));
     }
 
