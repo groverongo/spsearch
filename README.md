@@ -1,3 +1,5 @@
+<img src="assets/app/spsearch.png" alt="SPSearch's icon" width="128">
+
 # SPSearch
 
 A desktop app for keeping track of directories and organizing them with tags. It's written in Rust with [GPUI](https://gpui.rs).
@@ -196,3 +198,7 @@ To check that Gemini still works as expected, set up your key and run `cargo tes
 The code follows hexagonal architecture: `domain` and `application` don't depend on GPUI, SQLite, Gemini or the file system, and only `adapters` do.
 
 `CLAUDE.md` describes the architecture and conventions in more detail.
+
+## License
+
+SPSearch is available under the [MIT License](LICENSE). The icons in `assets/icons/` are from [Lucide](https://lucide.dev) and have [their own license](assets/icons/LICENSE).

@@ -4,7 +4,7 @@ Name:           spsearch
 Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Find documents by what they're about
-License:        LicenseRef-Proprietary
+License:        MIT
 URL:            https://github.com/groverongo/spsearch
 Source0:        %{name}-%{version}.tar.gz
 
@@ -38,6 +38,7 @@ install -Dpm644 assets/app/spsearch.png -t %{buildroot}%{_datadir}/icons/hicolor
 desktop-file-validate %{buildroot}%{_datadir}/applications/spsearch.desktop
 
 %files
+%license LICENSE
 %{_bindir}/spsearch
 %{_datadir}/applications/spsearch.desktop
 %{_datadir}/icons/hicolor/512x512/apps/spsearch.png
