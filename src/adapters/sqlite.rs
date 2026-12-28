@@ -30,6 +30,7 @@ const DATABASE_PATH: &str = "indexer/indexer.sqlite3";
 
 /// The row in `settings` with the key for the Gemini API.
 const API_KEY_SETTING: &str = "gemini_api_key";
+const PARALLEL_EMBEDS_SETTING: &str = "parallel_embeds";
 const RESULT_LIMIT_SETTING: &str = "result_limit";
 const QUERY_BATCH_SIZE_SETTING: &str = "query_batch_size";
 
@@ -286,6 +287,14 @@ impl Store for SqliteStore {
             make_private(&self.path)?;
         }
         block_on(save_setting(&mut self.connection, API_KEY_SETTING, key)).map_err(io_error)
+    }
+
+    fn parallel_embeds(&mut self) -> io::Result<Option<usize>> {
+        self.number_setting(PARALLEL_EMBEDS_SETTING)
+    }
+
+    fn set_parallel_embeds(&mut self, limit: usize) -> io::Result<()> {
+        self.set_number_setting(PARALLEL_EMBEDS_SETTING, limit)
     }
 
     fn result_limit(&mut self) -> io::Result<Option<usize>> {

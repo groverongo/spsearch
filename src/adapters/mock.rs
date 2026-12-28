@@ -29,6 +29,7 @@ pub struct MockStore {
     /// The registered documents, by the path of their item.
     documents: HashMap<String, Documents>,
     api_key: Option<String>,
+    parallel_embeds: Option<usize>,
     result_limit: Option<usize>,
     /// Starting with the first one, with the documents that each one found.
     queries: Vec<(SavedQuery, Vec<DocumentMatch>)>,
@@ -145,6 +146,7 @@ impl MockStore {
             tags: tags.collect(),
             documents,
             api_key: None,
+            parallel_embeds: None,
             result_limit: None,
             queries: Vec::new(),
             query_batch_size: None,
@@ -160,6 +162,7 @@ impl MockStore {
             tags: Vec::new(),
             documents: HashMap::new(),
             api_key: None,
+            parallel_embeds: None,
             result_limit: None,
             queries: Vec::new(),
             query_batch_size: None,
@@ -269,6 +272,15 @@ impl Store for MockStore {
 
     fn set_api_key(&mut self, key: Option<&str>) -> io::Result<()> {
         self.api_key = key.map(str::to_owned);
+        Ok(())
+    }
+
+    fn parallel_embeds(&mut self) -> io::Result<Option<usize>> {
+        Ok(self.parallel_embeds)
+    }
+
+    fn set_parallel_embeds(&mut self, limit: usize) -> io::Result<()> {
+        self.parallel_embeds = Some(limit);
         Ok(())
     }
 

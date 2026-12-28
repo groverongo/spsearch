@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     application::Catalog,
-    domain::{QUERY_BATCH_SIZES, RESULT_LIMITS},
+    domain::{PARALLEL_EMBEDS, QUERY_BATCH_SIZES, RESULT_LIMITS},
 };
 
 const CONTENT_MAX_WIDTH: f32 = 560.0;
@@ -24,6 +24,7 @@ pub struct Settings {
     api_key: Entity<TextInput>,
     /// Why the key couldn't be saved or removed.
     error: Option<SharedString>,
+    parallel_embeds: NumberField,
     result_limit: NumberField,
     query_batch_size: NumberField,
 }
@@ -31,6 +32,7 @@ pub struct Settings {
 /// A setting that is a number.
 #[derive(Clone, Copy)]
 enum Number {
+    ParallelEmbeds,
     ResultLimit,
     QueryBatchSize,
 }
@@ -38,6 +40,7 @@ enum Number {
 impl Number {
     fn label(self) -> &'static str {
         match self {
+            Number::ParallelEmbeds => "Parallel embedding calls",
             Number::ResultLimit => "Documents to return",
             Number::QueryBatchSize => "Queries to load at a time",
         }
@@ -64,12 +67,14 @@ impl NumberField {
 impl Settings {
     pub fn new(catalog: Entity<Catalog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
+        let parallel = catalog.read(cx).parallel_embeds();
         let limit = catalog.read(cx).result_limit();
         let size = catalog.read(cx).query_batch_size();
         Self {
             catalog,
             api_key: cx.new(|cx| TextInput::new("Gemini API key", "Enter a key", cx).hidden()),
             error: None,
+            parallel_embeds: NumberField::new(Number::ParallelEmbeds, parallel, window, cx),
             result_limit: NumberField::new(Number::ResultLimit, limit, window, cx),
             query_batch_size: NumberField::new(Number::QueryBatchSize, size, window, cx),
         }
@@ -109,12 +114,14 @@ impl Settings {
         let saved = self.catalog.update(cx, |catalog, cx| {
             cx.notify();
             match number {
+                Number::ParallelEmbeds => catalog.set_parallel_embeds(&entered),
                 Number::ResultLimit => catalog.set_result_limit(&entered),
                 Number::QueryBatchSize => catalog.set_query_batch_size(&entered),
             }
         });
         let error = saved.err().map(SharedString::from);
         match number {
+            Number::ParallelEmbeds => self.parallel_embeds.error = error,
             Number::ResultLimit => self.result_limit.error = error,
             Number::QueryBatchSize => self.query_batch_size.error = error,
         }
@@ -123,6 +130,7 @@ impl Settings {
 
     fn number(&self, number: Number) -> &NumberField {
         match number {
+            Number::ParallelEmbeds => &self.parallel_embeds,
             Number::ResultLimit => &self.result_limit,
             Number::QueryBatchSize => &self.query_batch_size,
         }
@@ -195,14 +203,34 @@ impl Settings {
             .child(div().flex_1().min_w_0().child(self.api_key.clone()))
             .child(save)
             .children(remove);
-
-        group("gemini", "Gemini")
+        let api_key = div()
+            .id("gemini-api-key")
+            .flex()
+            .flex_col()
+            .gap_3()
             .on_action(cx.listener(|this, _: &Confirm, window, cx| this.save_api_key(window, cx)))
             .child(field("API key", input))
             .child(div().text_color(rgb(theme::MUTED_TEXT)).child(status))
             .when_some(self.error.clone(), |section, error| {
                 section.child(error_message(error))
-            })
+            });
+
+        let limit = self.catalog.read(cx).parallel_embeds();
+        let (first, last) = (PARALLEL_EMBEDS.start(), PARALLEL_EMBEDS.end());
+        let noun = if limit == 1 { "call" } else { "calls" };
+        let status = format!(
+            "Up to {limit} embedding {noun} can be sent to Gemini at the same time. You can \
+             enter a number from {first} to {last}."
+        );
+        let parallel = self.render_number(
+            div().id("gemini-parallel-embeds").flex().flex_col().gap_3(),
+            Number::ParallelEmbeds,
+            "save-parallel-embeds",
+            status,
+            cx,
+        );
+
+        group("gemini", "Gemini").child(api_key).child(parallel)
     }
 }
 

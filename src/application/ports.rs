@@ -58,6 +58,10 @@ pub trait Store {
     fn api_key(&mut self) -> io::Result<Option<String>>;
     /// Replaces the key for the embedder, or removes it.
     fn set_api_key(&mut self, key: Option<&str>) -> io::Result<()>;
+    /// How many embedding calls can run at the same time, if the user chose that.
+    fn parallel_embeds(&mut self) -> io::Result<Option<usize>>;
+    /// Changes how many embedding calls can run at the same time.
+    fn set_parallel_embeds(&mut self, limit: usize) -> io::Result<()>;
     /// How many documents searches should return, if the user chose that.
     fn result_limit(&mut self) -> io::Result<Option<usize>>;
     /// Changes how many documents searches should return.
@@ -160,4 +164,9 @@ pub trait Embedder: Send + Sync {
     /// Uses the `key` that the user saved from the next call of the others on, or none if it was removed. This must not wait for a call in progress,
     /// as the window would wait too. Embedders that don't need a key ignore it.
     fn set_api_key(&self, _key: Option<&str>) {}
+    /// Limits how many calls to [`Self::embed`] and [`Self::embed_query`] may
+    /// send requests at the same time from now on. This must not wait for calls
+    /// in progress, as the window would wait too. Embedders that don't make
+    /// requests ignore it.
+    fn set_parallel_embeds(&self, _limit: usize) {}
 }
