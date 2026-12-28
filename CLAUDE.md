@@ -69,7 +69,7 @@ The code follows hexagonal architecture (ports and adapters). Dependencies only 
 - `migrate` in `src/adapters/sqlite.rs` runs all migrations in one transaction, because sqlx doesn't lock SQLite databases, so `-- no-transaction` migrations don't work. `adopt` converts databases from before the app used sqlx.
 - `src/adapters/ui/text_input.rs` is adapted from GPUI's `input` example, since GPUI has no text field. It leaves Enter (`Confirm`) for a parent to handle. With `hidden()` it draws dots, so offsets in the text and in what's drawn differ; convert them with `displayed_offset` and `text_offset`. With `multiline()` it wraps text and grows up to a fraction of the window's height; Shift+Enter starts a new line. `TextLayout` knows where each row is in both cases.
 - `DateRangePicker` works in local time and emits `RangeChanged`; the filter stores UTC timestamps with an exclusive end. A new picker is created from the filter each time the popover opens.
-- `src/adapters/ui/controls.rs` holds shared buttons, table rows and `popover`, whose backdrop swallows the outside click so that clicking the trigger closes the popover instead of reopening it.
+- `src/adapters/ui/controls.rs` holds shared buttons, table rows, tooltips and `popover`, whose backdrop swallows the outside click so that clicking the trigger closes the popover instead of reopening it.
 
 ## Conventions
 

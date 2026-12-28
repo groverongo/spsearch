@@ -13,8 +13,8 @@ use super::{
 use crate::{
     adapters::ui::{
         controls::{
-            ClickListener, Icon, Label, action_button, error_message, locked_button, row_text,
-            table_row,
+            ClickListener, Icon, Label, action_button, counted, error_message, locked_button,
+            row_text, table_row,
         },
         theme,
     },
@@ -152,11 +152,6 @@ fn status_label(record: &ItemRecord, processing: bool) -> &'static str {
     } else {
         record.status.label()
     }
-}
-
-fn counted(count: usize, noun: &str) -> String {
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {noun}{plural}")
 }
 
 impl RenderOnce for Item {

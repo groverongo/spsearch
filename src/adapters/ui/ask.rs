@@ -1,6 +1,6 @@
 //! The page for finding documents by what they're about.
 
-use std::path::Path;
+use std::path::{MAIN_SEPARATOR, Path};
 
 use gpui::{
     App, AppContext, AsyncApp, Context, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -10,7 +10,8 @@ use gpui::{
 
 use super::{
     controls::{
-        ICON_SIZE, Icon, Label, action_button, error_message, primary_button, row_text, table_row,
+        ICON_SIZE, Icon, Label, action_button, counted, error_message, icon_button, primary_button,
+        row_text, table_row, tooltip,
     },
     text_input::{Confirm, TextInput},
     theme,
@@ -26,7 +27,11 @@ const INPUT_MAX_HEIGHT: f32 = 0.4;
 const SENT_QUERY_MAX_HEIGHT: f32 = 0.1;
 const SENT_QUERY_LINE_HEIGHT: f32 = 20.0;
 const SENT_QUERY_PADDING_Y: f32 = 4.0;
-const FORM_MAX_WIDTH: f32 = 800.0;
+/// Fixed, so that the scores of all rows line up.
+const SCORE_BAR_WIDTH: f32 = 64.0;
+const SCORE_BAR_HEIGHT: f32 = 4.0;
+/// Fits "100%".
+const SCORE_TEXT_WIDTH: f32 = 40.0;
 
 const SEARCH_ICON: &[u8] = include_bytes!("../../../assets/icons/search.svg");
 const NEW_ICON: &[u8] = include_bytes!("../../../assets/icons/plus.svg");
@@ -272,34 +277,34 @@ impl Ask {
         let search = primary_button("search", label)
             .on_click(cx.listener(|this, _, window, cx| this.search(window, cx)))
             .text_sm();
+        // The input is where the query will be once it's sent.
         div()
+            .id("ask-form")
+            .role(Role::Form)
+            .aria_label("Ask")
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| this.search(window, cx)))
             .flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .p_4()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_2()
             .child(
                 div()
-                    .id("ask-form")
-                    .role(Role::Form)
-                    .aria_label("Ask")
-                    .on_action(cx.listener(|this, _: &Confirm, window, cx| this.search(window, cx)))
                     .flex()
-                    .flex_col()
-                    .gap_3()
-                    .w_full()
-                    .max_w(px(FORM_MAX_WIDTH))
-                    .child(
-                        div()
-                            .flex()
-                            // The button stays next to the last line.
-                            .items_end()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0().child(self.input.clone()))
-                            .child(search),
-                    )
-                    .children(self.render_error()),
+                    // The button stays next to the last line.
+                    .items_end()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(self.input.clone()))
+                    .child(search),
             )
+            .child(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED_TEXT))
+                    .child("Enter to search · Shift+Enter for a new line"),
+            )
+            .children(self.render_error())
     }
 
     /// The query that was sent, with a button to write another one.
@@ -332,6 +337,9 @@ impl Ask {
                     .min_w_0()
                     .max_h(sent_query_max_height(window.viewport_size().height))
                     .overflow_y_scroll()
+                    // Like in the input, so that the text stays in place.
+                    .px_2()
+                    .text_sm()
                     .py(px(SENT_QUERY_PADDING_Y))
                     .line_height(px(SENT_QUERY_LINE_HEIGHT))
                     .child(query.clone()),
@@ -349,24 +357,38 @@ impl Ask {
             .enumerate()
             .map(|(index, found)| self.render_result(index, found, cx).into_any_element())
             .collect();
-        let is_empty = rows.is_empty();
+        let count = if rows.is_empty() {
+            "No documents found".into()
+        } else {
+            counted(rows.len(), "document")
+        };
         div()
-            .id("results")
-            .role(Role::List)
-            .aria_label("Documents")
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .children(rows)
-            .children(is_empty.then(|| {
+            .child(
                 div()
-                    .p_4()
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_2()
+                    .text_sm()
                     .text_color(rgb(theme::MUTED_TEXT))
-                    .child("No documents found")
-            }))
+                    .child(count),
+            )
+            .child(
+                div()
+                    .id("results")
+                    .role(Role::List)
+                    .aria_label("Documents")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(rows),
+            )
     }
 
     fn render_result(
@@ -378,11 +400,13 @@ impl Ask {
         let document = &found.document;
         let name = SharedString::from(&document.name);
         let item = self.catalog.read(cx).item(&document.directory);
-        // The item's title says more than its path, but it may have none anymore.
-        let location = match item {
-            Some(item) => format!("{} · {}", item.title, item.path),
-            None => document.directory.clone(),
-        };
+        let path = SharedString::from(document.path().display().to_string());
+        // The item may have been removed since the search.
+        let title = item.map_or(&document.directory, |item| &item.title);
+        let location = div()
+            .id("location")
+            .tooltip(tooltip(path.clone()))
+            .child(SharedString::from(title));
         let score = describe_score(document.score);
         let chunks = describe_chunks(document);
 
@@ -395,30 +419,89 @@ impl Ask {
             .aria_label(format!("Open {name}"))
             .text_sm();
         let revealed = document.clone();
-        let reveal_label = Label::with_icon(Icon::new(FOLDER_ICON, theme::TEXT), "Show in folder");
-        let reveal = action_button("show-in-folder", reveal_label)
+        let reveal_label = SharedString::from("Show in folder");
+        let reveal = icon_button("show-in-folder", FOLDER_ICON, reveal_label.clone())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open(&revealed, App::reveal_path, cx);
             }))
             .aria_label(format!("Show {name} in its folder"))
-            .text_sm();
+            .tooltip(tooltip(reveal_label))
+            .px_2()
+            .border_1()
+            .border_color(rgb(theme::BORDER));
 
         table_row(("result", index), name.clone())
-            .aria_description(format!("{score}. {chunks}. {location}"))
+            .aria_description(format!("{score}. {chunks}. {title}. {path}"))
             .track_focus(&found.focus)
             .child(Icon::new(DOCUMENT_ICON, theme::MUTED_TEXT))
-            .child(row_text(div().truncate().child(name), location, chunks))
-            .child(div().flex_shrink_0().text_sm().child(score))
+            .child(row_text(render_name(&document.name), location, chunks))
+            .child(render_score(document.score))
             .child(
                 div()
                     .flex()
                     .flex_shrink_0()
-                    .items_center()
+                    // Both buttons are as high as the one with text.
+                    .items_stretch()
                     .gap_2()
                     .child(open)
                     .child(reveal),
             )
     }
+}
+
+/// The file name stands out from its subfolder, which is cut off first.
+fn render_name(name: &str) -> impl IntoElement + use<> {
+    let (folder, file) = split_name(name);
+    let folder = (!folder.is_empty()).then(|| {
+        div()
+            .min_w_0()
+            .truncate()
+            .text_color(rgb(theme::MUTED_TEXT))
+            .child(SharedString::from(folder))
+    });
+    let file = div()
+        .flex_shrink_0()
+        .max_w_full()
+        .truncate()
+        .child(SharedString::from(file));
+    div().flex().min_w_0().children(folder).child(file)
+}
+
+/// Splits a document's name into its subfolder, with the separator, and its file name.
+fn split_name(name: &str) -> (&str, &str) {
+    let file_start = name
+        .rfind(MAIN_SEPARATOR)
+        .map_or(0, |index| index + MAIN_SEPARATOR.len_utf8());
+    name.split_at(file_start)
+}
+
+/// A bar makes it visible how much better some results are than others. It has one
+/// color, as scores don't say whether a result is right.
+fn render_score(score: f32) -> impl IntoElement {
+    let bar = div()
+        .w(px(SCORE_BAR_WIDTH))
+        .h(px(SCORE_BAR_HEIGHT))
+        .rounded_full()
+        .bg(rgb(theme::SELECTED))
+        .child(
+            div()
+                .w(px(SCORE_BAR_WIDTH * score))
+                .h_full()
+                .rounded_full()
+                .bg(rgb(theme::ACCENT)),
+        );
+    let text = div()
+        .w(px(SCORE_TEXT_WIDTH))
+        .text_sm()
+        .text_right()
+        .child(describe_score(score));
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .child(bar)
+        .child(text)
 }
 
 /// Shows which steps are done and which one is in progress.
@@ -465,9 +548,9 @@ fn describe_score(score: f32) -> String {
 
 fn describe_chunks(document: &DocumentMatch) -> String {
     let (matching, count) = (document.matching_chunks, document.chunk_count);
-    let plural = if count == 1 { "" } else { "s" };
+    let chunks = counted(count, "chunk");
     let verb = if matching == 1 { "matches" } else { "match" };
-    format!("{matching} of {count} chunk{plural} {verb}")
+    format!("{matching} of {chunks} {verb}")
 }
 
 impl Render for Ask {
@@ -501,6 +584,15 @@ mod tests {
     fn sent_queries_take_up_a_tenth_of_the_window_but_at_least_one_line() {
         assert_eq!(sent_query_max_height(px(720.0)), px(72.0));
         assert_eq!(sent_query_max_height(px(100.0)), px(28.0));
+    }
+
+    #[test]
+    fn names_are_split_after_the_last_folder() {
+        let name = ["reports", "2026", "summary.md"].join(std::path::MAIN_SEPARATOR_STR);
+        let (folder, file) = split_name(&name);
+        assert_eq!(file, "summary.md");
+        assert_eq!(format!("{folder}{file}"), name);
+        assert_eq!(split_name("summary.md"), ("", "summary.md"));
     }
 
     #[test]
