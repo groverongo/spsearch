@@ -4,9 +4,10 @@ use std::path::{MAIN_SEPARATOR, Path};
 
 use gpui::{
     App, AppContext, AsyncApp, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, px, rgb,
+    IntoElement, MouseButton, ParentElement, Pixels, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, px, rgb, svg,
 };
+use jiff::Zoned;
 
 use super::{
     controls::{
@@ -27,6 +28,12 @@ const INPUT_MAX_HEIGHT: f32 = 0.4;
 const SENT_QUERY_MAX_HEIGHT: f32 = 0.1;
 const SENT_QUERY_LINE_HEIGHT: f32 = 20.0;
 const SENT_QUERY_PADDING_Y: f32 = 4.0;
+const FORM_MAX_WIDTH: f32 = 656.0;
+/// Space below the form, which looks too low when it's exactly in the middle.
+const FORM_RAISE: f32 = 80.0;
+const GREETING_ICON_SIZE: f32 = 32.0;
+const NOON: i8 = 12;
+const EVENING_START: i8 = 18;
 /// Fixed, so that the scores of all rows line up.
 const SCORE_BAR_WIDTH: f32 = 64.0;
 const SCORE_BAR_HEIGHT: f32 = 4.0;
@@ -99,6 +106,7 @@ impl Ask {
         let input = cx.new(|cx| {
             TextInput::new("Your request", "What are you looking for?", cx)
                 .multiline(INPUT_MAX_HEIGHT)
+                .frameless()
         });
         Self {
             catalog,
@@ -272,12 +280,67 @@ impl Ask {
         })
     }
 
-    fn render_form(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_form(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let label = Label::with_icon(Icon::new(SEARCH_ICON, theme::TEXT), "Search");
         let search = primary_button("search", label)
             .on_click(cx.listener(|this, _, window, cx| this.search(window, cx)))
             .text_sm();
-        // The input is where the query will be once it's sent.
+        let hint = div()
+            .text_xs()
+            .text_color(rgb(theme::MUTED_TEXT))
+            .child("Enter to search · Shift+Enter for a new line");
+        let input_focus = self.input.focus_handle(cx);
+        let border = if input_focus.is_focused(window) {
+            theme::ACCENT
+        } else {
+            theme::HOVERED
+        };
+        // Looks like one large field, so clicking anywhere in it has to work.
+        let field = div()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                // The text and the button take care of their own clicks.
+                if !window.default_prevented() {
+                    window.focus(&input_focus, cx);
+                    window.prevent_default();
+                }
+            })
+            .cursor_text()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .p_4()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(theme::SELECTED))
+            .child(self.input.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(hint)
+                    .child(search),
+            );
+        let greeting = greeting(Zoned::now().hour());
+        let heading = div()
+            .id("greeting")
+            .role(Role::Heading)
+            .aria_label(greeting)
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .text_3xl()
+            .child(
+                svg()
+                    .data(SEARCH_ICON)
+                    .size(px(GREETING_ICON_SIZE))
+                    .flex_shrink_0()
+                    .text_color(rgb(theme::ACCENT)),
+            )
+            .child(greeting);
         div()
             .id("ask-form")
             .role(Role::Form)
@@ -285,26 +348,22 @@ impl Ask {
             .on_action(cx.listener(|this, _: &Confirm, window, cx| this.search(window, cx)))
             .flex()
             .flex_col()
-            .gap_2()
+            .size_full()
+            .items_center()
+            .justify_center()
             .px_4()
-            .py_2()
+            .pb(px(FORM_RAISE))
             .child(
                 div()
                     .flex()
-                    // The button stays next to the last line.
-                    .items_end()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(self.input.clone()))
-                    .child(search),
+                    .flex_col()
+                    .gap_8()
+                    .w_full()
+                    .max_w(px(FORM_MAX_WIDTH))
+                    .child(heading)
+                    .child(field)
+                    .children(self.render_error()),
             )
-            .child(
-                div()
-                    .px_2()
-                    .text_xs()
-                    .text_color(rgb(theme::MUTED_TEXT))
-                    .child("Enter to search · Shift+Enter for a new line"),
-            )
-            .children(self.render_error())
     }
 
     /// The query that was sent, with a button to write another one.
@@ -337,8 +396,6 @@ impl Ask {
                     .min_w_0()
                     .max_h(sent_query_max_height(window.viewport_size().height))
                     .overflow_y_scroll()
-                    // Like in the input, so that the text stays in place.
-                    .px_2()
                     .text_sm()
                     .py(px(SENT_QUERY_PADDING_Y))
                     .line_height(px(SENT_QUERY_LINE_HEIGHT))
@@ -446,6 +503,17 @@ impl Ask {
                     .child(open)
                     .child(reveal),
             )
+    }
+}
+
+/// Fits the hour of the day, in local time.
+fn greeting(hour: i8) -> &'static str {
+    if hour < NOON {
+        "Good morning"
+    } else if hour < EVENING_START {
+        "Good afternoon"
+    } else {
+        "Good evening"
     }
 }
 
@@ -557,7 +625,7 @@ impl Render for Ask {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_focus(window, cx);
         let (query, content) = match &self.state {
-            State::Composing => return self.render_form(cx).into_any_element(),
+            State::Composing => return self.render_form(window, cx).into_any_element(),
             State::Searching { query, step, .. } => (query, render_steps(*step).into_any_element()),
             State::Done { query, results } => {
                 (query, self.render_results(results, cx).into_any_element())
@@ -584,6 +652,13 @@ mod tests {
     fn sent_queries_take_up_a_tenth_of_the_window_but_at_least_one_line() {
         assert_eq!(sent_query_max_height(px(720.0)), px(72.0));
         assert_eq!(sent_query_max_height(px(100.0)), px(28.0));
+    }
+
+    #[test]
+    fn greetings_fit_the_time_of_day() {
+        assert_eq!(greeting(0), "Good morning");
+        assert_eq!(greeting(12), "Good afternoon");
+        assert_eq!(greeting(18), "Good evening");
     }
 
     #[test]

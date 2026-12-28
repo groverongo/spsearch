@@ -93,6 +93,8 @@ pub struct TextInput {
     /// Whether the text is secret, so it isn't drawn, copied or given to other
     /// programs.
     is_hidden: bool,
+    /// Whether a parent draws the border and the background.
+    is_frameless: bool,
     /// How much of the window's height the field can take up, if it can have
     /// several lines.
     max_height: Option<f32>,
@@ -125,6 +127,7 @@ impl TextInput {
             content: SharedString::default(),
             placeholder: placeholder.into(),
             is_hidden: false,
+            is_frameless: false,
             max_height: None,
             selected_range: 0..0,
             selection_reversed: false,
@@ -152,6 +155,15 @@ impl TextInput {
     pub fn multiline(self, max_height: f32) -> Self {
         Self {
             max_height: Some(max_height),
+            ..self
+        }
+    }
+
+    /// Draws only the text, for a parent that draws the field around it. The parent
+    /// also has to show whether the field has the focus.
+    pub fn frameless(self) -> Self {
+        Self {
+            is_frameless: true,
             ..self
         }
     }
@@ -1147,13 +1159,16 @@ impl Render for TextInput {
                     .on_scroll(cx.listener(Self::on_scroll))
             })
             .w_full()
-            .px_2()
-            .py(px(PADDING_Y))
-            .rounded_md()
-            .border(px(BORDER_WIDTH))
-            .border_color(rgb(theme::BORDER))
-            .focus(|style| style.border_color(rgb(theme::ACCENT)))
-            .bg(rgb(theme::BACKGROUND))
+            .when(!self.is_frameless, |field| {
+                field
+                    .px_2()
+                    .py(px(PADDING_Y))
+                    .rounded_md()
+                    .border(px(BORDER_WIDTH))
+                    .border_color(rgb(theme::BORDER))
+                    .focus(|style| style.border_color(rgb(theme::ACCENT)))
+                    .bg(rgb(theme::BACKGROUND))
+            })
             .text_sm()
             .child(
                 // Clips scrolled text without covering the padding.
