@@ -13,6 +13,7 @@ use std::{io, process::ExitCode, rc::Rc};
 #[cfg(feature = "mock")]
 use adapters::mock::{MockEmbedder, MockStore};
 use adapters::{
+    desktop::{self, DesktopNotification},
     disk::Disk,
     tray::{self, TrayEvent, TrayHandle, TrayStatus},
     ui::{self, Activity, ExternalEvent, Integration},
@@ -27,9 +28,7 @@ use application::{
     Catalog,
     ports::{Embedder, Store},
 };
-use smol::channel::Receiver;
-#[cfg(not(feature = "mock"))]
-use smol::channel::Sender;
+use smol::channel::{Receiver, Sender};
 
 #[cfg(feature = "mock")]
 fn open_store() -> io::Result<impl Store> {
@@ -120,12 +119,28 @@ fn single_instance(events: Sender<ExternalEvent>) -> io::Result<Option<InstanceG
     }
 }
 
-/// Connects the window with the tray, if there is one.
-fn integration(events: Receiver<ExternalEvent>, tray: Option<TrayHandle>) -> Integration {
+/// Connects the window with the desktop: the tray, if there is one, and
+/// notifications. Clicking one sends [`ExternalEvent::ShowInbox`] to `events_tx`.
+fn integration(
+    events: Receiver<ExternalEvent>,
+    events_tx: Sender<ExternalEvent>,
+    tray: Option<TrayHandle>,
+) -> Integration {
     let tray = tray.map(Rc::new);
     let (for_activity, for_visible, for_shutdown) = (tray.clone(), tray.clone(), tray);
     Integration {
         events,
+        notify_desktop: Box::new(move |notification| {
+            let events_tx = events_tx.clone();
+            let notification = DesktopNotification {
+                title: notification.kind.title().into(),
+                body: notification.message.clone(),
+                urgent: notification.kind.is_failure(),
+            };
+            desktop::show(notification, move || {
+                let _ = events_tx.try_send(ExternalEvent::ShowInbox);
+            });
+        }),
         on_activity: Box::new(move |activity| {
             if let Some(tray) = &for_activity {
                 tray.set_status(match activity {
@@ -158,22 +173,23 @@ fn main() -> ExitCode {
         Ok(None) => return ExitCode::SUCCESS,
         Err(error) => {
             // Shown in a window, as the app is usually started from a desktop.
-            ui::run(move || Err(error), integration(events_rx, None));
+            ui::run(move || Err(error), integration(events_rx, events_tx, None));
             return ExitCode::FAILURE;
         }
     };
 
+    let events_for_tray = events_tx.clone();
     let tray = tray::spawn(move |event| {
         let event = match event {
             TrayEvent::Show => ExternalEvent::Show,
             TrayEvent::InterruptProcessing => ExternalEvent::InterruptProcessing,
             TrayEvent::Quit => ExternalEvent::Quit,
         };
-        let _ = events_tx.try_send(event);
+        let _ = events_for_tray.try_send(event);
     });
     ui::run(
         || Catalog::load(open_store()?, Disk, choose_embedder()),
-        integration(events_rx, tray),
+        integration(events_rx, events_tx, tray),
     );
     ExitCode::SUCCESS
 }

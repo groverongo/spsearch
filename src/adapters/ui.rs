@@ -24,7 +24,7 @@ use gpui::{
 };
 use gpui_platform::application;
 
-use crate::application::Catalog;
+use crate::{application::Catalog, domain::Notification};
 use ask::Ask;
 use audit::Audit;
 use history::History;
@@ -100,6 +100,9 @@ fn bind_keys(cx: &mut App) {
 #[derive(Clone, Copy, Debug)]
 pub enum ExternalEvent {
     Show,
+    /// Shows the window with the Inbox, such as when a notification on the
+    /// desktop is clicked.
+    ShowInbox,
     InterruptProcessing,
     Quit,
 }
@@ -118,6 +121,9 @@ pub enum Activity {
 pub struct Integration {
     pub events: smol::channel::Receiver<ExternalEvent>,
     pub on_activity: Box<dyn FnMut(Activity)>,
+    /// Shows a notification on the desktop. It's called for each new one while
+    /// the window is closed or another one is active.
+    pub notify_desktop: Box<dyn FnMut(&Notification)>,
     /// Whether a tray icon is shown, from which the window can be opened again
     /// and the app quit. Without one, closing the window quits the app.
     pub tray_visible: Rc<dyn Fn() -> bool>,
@@ -141,7 +147,38 @@ struct AppState {
 }
 
 impl AppState {
-    fn open_or_focus_window(state: &Rc<RefCell<Self>>, cx: &mut App) {
+    /// Whether the window is open and has the focus.
+    fn is_window_active(state: &Rc<RefCell<Self>>, cx: &mut App) -> bool {
+        let window = state.borrow().window;
+        match window {
+            WindowState::Open(handle) => handle
+                .update(cx, |_, window, _| window.is_window_active())
+                .unwrap_or(false),
+            WindowState::Opening | WindowState::Closed => false,
+        }
+    }
+
+    /// Opens the window on `page`, or shows `page` in it if it's open.
+    fn show_page(state: &Rc<RefCell<Self>>, page: Page, cx: &mut App) {
+        let window = {
+            let mut state = state.borrow_mut();
+            state.last_page = page;
+            state.window
+        };
+        if let WindowState::Open(handle) = window
+            && let Some(shell) = handle.downcast::<Shell>()
+        {
+            let _ = shell.update(cx, |shell, _, cx| {
+                shell
+                    .sidebar
+                    .update(cx, |sidebar, cx| sidebar.select(page, cx));
+            });
+        }
+        Self::open_or_focus_window(state, Some(page), cx);
+    }
+
+    /// Opens the window on `page`, or where it's most needed if there's none.
+    fn open_or_focus_window(state: &Rc<RefCell<Self>>, page: Option<Page>, cx: &mut App) {
         let window = state.borrow().window;
         match window {
             WindowState::Open(handle)
@@ -167,10 +204,10 @@ impl AppState {
             )
         };
         // Errors that happened while the window was closed are shown there.
-        let initial_page = if processor.read(cx).errors().is_empty() {
-            last_page
-        } else {
-            Page::Manage
+        let initial_page = match page {
+            Some(page) => page,
+            None if processor.read(cx).errors().is_empty() => last_page,
+            None => Page::Manage,
         };
         let state_for_shell = Rc::clone(state);
         let state_for_task = Rc::clone(state);
@@ -234,10 +271,19 @@ impl Shell {
             processor,
             tray_visible,
         } = pages;
-        let sidebar = cx.new(|_| {
+        let sidebar = cx.new(|cx| {
             let item = |page: Page| SidebarItem::new(page, page.icon(), page.label());
-            Sidebar::new(Page::MAIN.map(item), Page::FOOTER.map(item), initial_page)
+            let mut sidebar =
+                Sidebar::new(Page::MAIN.map(item), Page::FOOTER.map(item), initial_page);
+            sidebar.set_badge(Page::Inbox, inbox_badge(catalog.read(cx)), cx);
+            sidebar
         });
+        cx.observe(&catalog, |this: &mut Self, catalog, cx| {
+            let count = inbox_badge(catalog.read(cx));
+            this.sidebar
+                .update(cx, |sidebar, cx| sidebar.set_badge(Page::Inbox, count, cx));
+        })
+        .detach();
         cx.observe(&sidebar, move |_, sidebar, cx| {
             app_state.borrow_mut().last_page = sidebar.read(cx).selected();
             cx.notify();
@@ -303,6 +349,13 @@ impl Render for Shell {
             )
             .child(ResizeHandles)
     }
+}
+
+/// How many notifications are waiting in the Inbox to be dismissed.
+fn inbox_badge(catalog: &Catalog) -> usize {
+    catalog
+        .notification_count()
+        .unwrap_or(catalog.notifications().len())
 }
 
 /// The top of the window, with `start` on the left and the window's buttons on the
@@ -414,6 +467,27 @@ fn report_activity(
     .detach();
 }
 
+/// Passes each new notification to `notify_desktop`, unless the window is
+/// active, as the Inbox is then at hand.
+fn notify_desktop(
+    catalog: &Entity<Catalog>,
+    state: &Rc<RefCell<AppState>>,
+    mut notify_desktop: Box<dyn FnMut(&Notification)>,
+    cx: &mut App,
+) {
+    let state = Rc::clone(state);
+    cx.observe(catalog, move |catalog, cx| {
+        let new = catalog.update(cx, |catalog, _| catalog.take_new_notifications());
+        if new.is_empty() || AppState::is_window_active(&state, cx) {
+            return;
+        }
+        for saved in new {
+            notify_desktop(&saved.notification);
+        }
+    })
+    .detach();
+}
+
 /// Starts the app, opens the main window, and stays running until the user
 /// quits, or closes the window while `quit_on_close` is enabled or no tray
 /// icon is shown. Shows the error instead of the pages if `load` fails.
@@ -421,6 +495,7 @@ pub fn run(load: impl FnOnce() -> io::Result<Catalog> + 'static, integration: In
     let Integration {
         events,
         on_activity,
+        notify_desktop: on_notification,
         tray_visible,
         on_shutdown,
     } = integration;
@@ -445,12 +520,13 @@ pub fn run(load: impl FnOnce() -> io::Result<Catalog> + 'static, integration: In
                     let processor = cx.new(|_| Processor::new(catalog.clone()));
                     report_activity(&catalog, &processor, on_activity, cx);
                     let state = Rc::new(RefCell::new(AppState {
-                        catalog,
+                        catalog: catalog.clone(),
                         processor: processor.clone(),
                         window: WindowState::Closed,
                         last_page: Page::Ask,
                         tray_visible,
                     }));
+                    notify_desktop(&catalog, &state, on_notification, cx);
 
                     let state_for_close = Rc::clone(&state);
                     cx.on_window_closed(move |cx, closed_id| {
@@ -472,7 +548,10 @@ pub fn run(load: impl FnOnce() -> io::Result<Catalog> + 'static, integration: In
                     let state_for_events = Rc::clone(&state);
                     listen(events, cx, move |event, cx| match event {
                         ExternalEvent::Show => {
-                            AppState::open_or_focus_window(&state_for_events, cx);
+                            AppState::open_or_focus_window(&state_for_events, None, cx);
+                        }
+                        ExternalEvent::ShowInbox => {
+                            AppState::show_page(&state_for_events, Page::Inbox, cx);
                         }
                         ExternalEvent::InterruptProcessing => {
                             processor.update(cx, Processor::interrupt_all);
@@ -480,7 +559,7 @@ pub fn run(load: impl FnOnce() -> io::Result<Catalog> + 'static, integration: In
                         ExternalEvent::Quit => cx.quit(),
                     });
 
-                    AppState::open_or_focus_window(&state, cx);
+                    AppState::open_or_focus_window(&state, None, cx);
                 }
                 Err(error) => {
                     eprintln!("{error}");
@@ -502,7 +581,7 @@ pub fn run(load: impl FnOnce() -> io::Result<Catalog> + 'static, integration: In
                     .detach();
                     // The tray and later launches can still show the error, or quit.
                     listen(events, cx, move |event, cx| match event {
-                        ExternalEvent::Show => {
+                        ExternalEvent::Show | ExternalEvent::ShowInbox => {
                             if let Some(handle) = *window_for_events.borrow() {
                                 let _ = handle.update(cx, |_, window, _| window.activate_window());
                             }

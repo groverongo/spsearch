@@ -2,6 +2,7 @@
 //! app, and the others implement the traits in [`crate::application::ports`].
 //! Adapters don't depend on each other; `main` puts them together.
 
+pub mod desktop;
 pub mod disk;
 // Like `sqlite`, it's compiled even when unused.
 #[cfg_attr(feature = "mock", allow(dead_code))]
