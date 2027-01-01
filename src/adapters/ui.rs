@@ -18,8 +18,8 @@ use std::{cell::RefCell, io, rc::Rc};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement,
     KeyBinding, ParentElement, Pixels, QuitMode, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, TaskExt, TitlebarOptions, Window, WindowBounds,
-    WindowDecorations, WindowOptions, actions, div, px, rgb, size,
+    StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds, WindowDecorations,
+    WindowOptions, actions, div, px, rgb, size,
 };
 use gpui_platform::application;
 
@@ -31,7 +31,7 @@ use manage::Manage;
 use settings::Settings;
 use sidebar::{Sidebar, SidebarItem, SidebarTrigger};
 use window_frame::{DragArea, ResizeHandles, WindowButtons};
-use worker::{Processor, interrupt_all};
+use worker::Processor;
 
 const APP_NAME: &str = "SPSearch";
 /// Has to match the name of the `.desktop` file, which is how Linux desktops find
@@ -99,75 +99,111 @@ pub enum ExternalEvent {
     Quit,
 }
 
+/// What the app is doing, for the tray.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    Idle,
+    /// How much is done, in percent.
+    Processing(u8),
+    /// Processing stopped with errors that the window shows.
+    Failed,
+}
+
 /// Bridges the UI with external adapters chosen by `main`.
 pub struct Integration {
     pub events: smol::channel::Receiver<ExternalEvent>,
-    pub on_progress: Box<dyn FnMut(Option<u8>)>,
+    pub on_activity: Box<dyn FnMut(Activity)>,
+    /// Whether a tray icon is shown, from which the window can be opened again
+    /// and the app quit. Without one, closing the window quits the app.
+    pub tray_visible: Rc<dyn Fn() -> bool>,
     pub on_shutdown: Box<dyn FnOnce()>,
+}
+
+#[derive(Clone, Copy)]
+enum WindowState {
+    Closed,
+    Opening,
+    Open(AnyWindowHandle),
 }
 
 /// App-level state that outlives individual window open/close cycles.
 struct AppState {
     catalog: Entity<Catalog>,
     processor: Entity<Processor>,
-    window: Option<AnyWindowHandle>,
-    opening: bool,
+    window: WindowState,
     last_page: Page,
-    last_progress: Option<u8>,
+    tray_visible: Rc<dyn Fn() -> bool>,
 }
 
 impl AppState {
     fn open_or_focus_window(state: &Rc<RefCell<Self>>, cx: &mut App) {
-        let (existing, opening) = {
-            let borrowed = state.borrow();
-            (borrowed.window, borrowed.opening)
-        };
-        if let Some(handle) = existing
-            && handle
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-        {
-            return;
+        let window = state.borrow().window;
+        match window {
+            WindowState::Open(handle)
+                if handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_ok() =>
+            {
+                return;
+            }
+            WindowState::Opening => return,
+            WindowState::Open(_) | WindowState::Closed => {}
         }
-        if opening {
-            return;
-        }
-        state.borrow_mut().opening = true;
-        let (catalog, processor, initial_page) = {
-            let borrowed = state.borrow();
+        state.borrow_mut().window = WindowState::Opening;
+        let (catalog, processor, tray_visible, last_page) = {
+            let state = state.borrow();
+            let processor = state.processor.clone();
+            let tray_visible = Rc::clone(&state.tray_visible);
             (
-                borrowed.catalog.clone(),
-                borrowed.processor.clone(),
-                borrowed.last_page,
+                state.catalog.clone(),
+                processor,
+                tray_visible,
+                state.last_page,
             )
+        };
+        // Errors that happened while the window was closed are shown there.
+        let initial_page = if processor.read(cx).errors().is_empty() {
+            last_page
+        } else {
+            Page::Manage
         };
         let state_for_shell = Rc::clone(state);
         let state_for_task = Rc::clone(state);
-        let options = window_options(cx);
-        let task = cx.open_window(options, move |window, cx| {
-            state_for_shell.borrow_mut().window = Some(window.window_handle());
+        let task = cx.open_window(window_options(cx), move |window, cx| {
+            state_for_shell.borrow_mut().window = WindowState::Open(window.window_handle());
             cx.new(|cx| {
-                Shell::new(
+                let pages = Pages {
                     catalog,
                     processor,
-                    initial_page,
-                    state_for_shell,
-                    window,
-                    cx,
-                )
+                    tray_visible,
+                };
+                Shell::new(pages, initial_page, state_for_shell, window, cx)
             })
         });
-        cx.spawn(async move |_| {
-            let result = task.await;
-            let mut state = state_for_task.borrow_mut();
-            state.opening = false;
-            match result {
-                Ok(handle) => state.window = Some(handle.into()),
-                Err(error) => eprintln!("Couldn't open window: {error}"),
+        cx.spawn(async move |cx| {
+            if let Err(error) = task.await {
+                eprintln!("Couldn't open the window: {error}");
+                state_for_task.borrow_mut().window = WindowState::Closed;
+                // Nothing would be left to quit from.
+                cx.update(quit_without_windows);
             }
         })
         .detach();
     }
+}
+
+/// Quits if no window is open.
+fn quit_without_windows(cx: &mut App) {
+    if cx.windows().is_empty() {
+        cx.quit();
+    }
+}
+
+/// What the pages share.
+struct Pages {
+    catalog: Entity<Catalog>,
+    processor: Entity<Processor>,
+    tray_visible: Rc<dyn Fn() -> bool>,
 }
 
 struct Shell {
@@ -181,13 +217,17 @@ struct Shell {
 
 impl Shell {
     fn new(
-        catalog: Entity<Catalog>,
-        processor: Entity<Processor>,
+        pages: Pages,
         initial_page: Page,
         app_state: Rc<RefCell<AppState>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let Pages {
+            catalog,
+            processor,
+            tray_visible,
+        } = pages;
         let sidebar = cx.new(|_| {
             let item = |page: Page| SidebarItem::new(page, page.icon(), page.label());
             Sidebar::new(Page::MAIN.map(item), Page::FOOTER.map(item), initial_page)
@@ -204,7 +244,7 @@ impl Shell {
             history: cx.new(|cx| History::new(catalog.clone(), cx)),
             manage: cx.new(|cx| Manage::new(catalog.clone(), processor, window, cx)),
             audit: cx.new(|cx| Audit::new(catalog.clone(), cx)),
-            settings: cx.new(|cx| Settings::new(catalog, window, cx)),
+            settings: cx.new(|cx| Settings::new(catalog, tray_visible, window, cx)),
         }
     }
 }
@@ -309,13 +349,57 @@ fn window_options(cx: &App) -> WindowOptions {
     }
 }
 
+/// Passes each event from outside the window to `handle`.
+fn listen(
+    events: smol::channel::Receiver<ExternalEvent>,
+    cx: &mut App,
+    mut handle: impl FnMut(ExternalEvent, &mut App) + 'static,
+) {
+    cx.spawn(async move |cx| {
+        while let Ok(event) = events.recv().await {
+            cx.update(|cx| handle(event, cx));
+        }
+    })
+    .detach();
+}
+
+/// Tells `on_activity` what the app is doing whenever that changes.
+fn report_activity(
+    catalog: &Entity<Catalog>,
+    processor: &Entity<Processor>,
+    mut on_activity: Box<dyn FnMut(Activity)>,
+    cx: &mut App,
+) {
+    let mut last = Activity::Idle;
+    let (catalog_for_report, processor_for_report) = (catalog.clone(), processor.clone());
+    let report = Rc::new(RefCell::new(move |cx: &mut App| {
+        let activity = match catalog_for_report.read(cx).processing_progress() {
+            Some(percent) => Activity::Processing(percent),
+            None if processor_for_report.read(cx).errors().is_empty() => Activity::Idle,
+            None => Activity::Failed,
+        };
+        if activity != last {
+            last = activity;
+            on_activity(activity);
+        }
+    }));
+    let report_for_processor = Rc::clone(&report);
+    cx.observe(catalog, move |_, cx| (report.borrow_mut())(cx))
+        .detach();
+    cx.observe(processor, move |_, cx| {
+        (report_for_processor.borrow_mut())(cx)
+    })
+    .detach();
+}
+
 /// Starts the app, opens the main window, and stays running until the user
-/// quits (or closes the window when `quit_on_close` is enabled). Shows the
-/// error instead of the pages if `load` fails.
+/// quits, or closes the window while `quit_on_close` is enabled or no tray
+/// icon is shown. Shows the error instead of the pages if `load` fails.
 pub fn run(load: impl FnOnce() -> io::Result<Catalog> + 'static, integration: Integration) {
     let Integration {
         events,
-        on_progress,
+        on_activity,
+        tray_visible,
         on_shutdown,
     } = integration;
     application()
@@ -337,79 +421,73 @@ pub fn run(load: impl FnOnce() -> io::Result<Catalog> + 'static, integration: In
                 Ok(catalog) => {
                     let catalog = cx.new(|_| catalog);
                     let processor = cx.new(|_| Processor::new(catalog.clone()));
+                    report_activity(&catalog, &processor, on_activity, cx);
                     let state = Rc::new(RefCell::new(AppState {
-                        catalog: catalog.clone(),
+                        catalog,
                         processor: processor.clone(),
-                        window: None,
-                        opening: false,
+                        window: WindowState::Closed,
                         last_page: Page::Ask,
-                        last_progress: None,
+                        tray_visible,
                     }));
-
-                    let on_progress = Rc::new(RefCell::new(on_progress));
-                    let state_for_progress = Rc::clone(&state);
-                    cx.observe(&catalog, move |catalog, cx| {
-                        let progress = catalog.read(cx).processing_progress();
-                        let changed = {
-                            let mut state = state_for_progress.borrow_mut();
-                            if state.last_progress != progress {
-                                state.last_progress = progress;
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if changed {
-                            (on_progress.borrow_mut())(progress);
-                        }
-                    })
-                    .detach();
 
                     let state_for_close = Rc::clone(&state);
                     cx.on_window_closed(move |cx, closed_id| {
-                        let quit_on_close = {
+                        let keep_running = {
                             let mut state = state_for_close.borrow_mut();
-                            if state.window.is_some_and(|w| w.window_id() == closed_id) {
-                                state.window = None;
+                            if let WindowState::Open(handle) = state.window
+                                && handle.window_id() == closed_id
+                            {
+                                state.window = WindowState::Closed;
                             }
-                            state.catalog.read(cx).quit_on_close()
+                            !state.catalog.read(cx).quit_on_close() && (state.tray_visible)()
                         };
-                        if quit_on_close && cx.windows().is_empty() {
-                            cx.quit();
+                        if !keep_running {
+                            quit_without_windows(cx);
                         }
                     })
                     .detach();
 
                     let state_for_events = Rc::clone(&state);
-                    cx.spawn(async move |cx| {
-                        while let Ok(event) = events.recv().await {
-                            cx.update(|cx| match event {
-                                ExternalEvent::Show => {
-                                    AppState::open_or_focus_window(&state_for_events, cx);
-                                }
-                                ExternalEvent::InterruptProcessing => {
-                                    interrupt_all(&processor, cx);
-                                }
-                                ExternalEvent::Quit => cx.quit(),
-                            });
+                    listen(events, cx, move |event, cx| match event {
+                        ExternalEvent::Show => {
+                            AppState::open_or_focus_window(&state_for_events, cx);
                         }
-                    })
-                    .detach();
+                        ExternalEvent::InterruptProcessing => {
+                            processor.update(cx, Processor::interrupt_all);
+                        }
+                        ExternalEvent::Quit => cx.quit(),
+                    });
 
                     AppState::open_or_focus_window(&state, cx);
                 }
                 Err(error) => {
                     eprintln!("{error}");
                     let message = error.to_string().into();
-                    let options = window_options(cx);
-                    cx.on_window_closed(|cx, _| {
-                        if cx.windows().is_empty() {
-                            cx.quit();
+                    cx.on_window_closed(|cx, _| quit_without_windows(cx))
+                        .detach();
+                    let task = cx.open_window(window_options(cx), |_, cx| {
+                        cx.new(|_| StartupError { message })
+                    });
+                    let window = Rc::new(RefCell::new(None));
+                    let window_for_events = Rc::clone(&window);
+                    cx.spawn(async move |cx| match task.await {
+                        Ok(handle) => *window.borrow_mut() = Some(AnyWindowHandle::from(handle)),
+                        Err(error) => {
+                            eprintln!("Couldn't open the window: {error}");
+                            cx.update(quit_without_windows);
                         }
                     })
                     .detach();
-                    cx.open_window(options, |_, cx| cx.new(|_| StartupError { message }))
-                        .detach_and_log_err(cx);
+                    // The tray and later launches can still show the error, or quit.
+                    listen(events, cx, move |event, cx| match event {
+                        ExternalEvent::Show => {
+                            if let Some(handle) = *window_for_events.borrow() {
+                                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                            }
+                        }
+                        ExternalEvent::InterruptProcessing => {}
+                        ExternalEvent::Quit => cx.quit(),
+                    });
                 }
             }
             cx.activate(true);

@@ -8,25 +8,28 @@ mod integration_tests;
 
 #[cfg(not(feature = "mock"))]
 use std::ffi::OsString;
-use std::{io, process::ExitCode};
+use std::{io, process::ExitCode, rc::Rc};
 
 #[cfg(feature = "mock")]
 use adapters::mock::{MockEmbedder, MockStore};
 use adapters::{
     disk::Disk,
-    tray::{self, TrayEvent},
-    ui::{self, ExternalEvent, Integration},
+    tray::{self, TrayEvent, TrayHandle, TrayStatus},
+    ui::{self, Activity, ExternalEvent, Integration},
 };
 #[cfg(not(feature = "mock"))]
 use adapters::{
     gemini::Gemini,
-    instance::{self, Acquired},
+    instance::{self, Acquired, InstanceGuard},
     sqlite::{self, Direction, SqliteStore},
 };
 use application::{
     Catalog,
     ports::{Embedder, Store},
 };
+use smol::channel::Receiver;
+#[cfg(not(feature = "mock"))]
+use smol::channel::Sender;
 
 #[cfg(feature = "mock")]
 fn open_store() -> io::Result<impl Store> {
@@ -92,6 +95,55 @@ fn migrate_direction(arguments: &[OsString]) -> Option<Direction> {
     }
 }
 
+/// Makes sure this is the only instance for the data folder. Returns nothing
+/// if another one was running, and showed its window.
+#[cfg(not(feature = "mock"))]
+fn single_instance(events: Sender<ExternalEvent>) -> io::Result<Option<InstanceGuard>> {
+    let data_dir = sqlite::default_data_dir()?;
+    let on_show = move || {
+        let _ = events.try_send(ExternalEvent::Show);
+    };
+    let acquired = instance::acquire(&data_dir, on_show).map_err(|error| {
+        let message = format!("Couldn't make sure that SPSearch runs only once: {error}");
+        io::Error::new(error.kind(), message)
+    })?;
+    match acquired {
+        Acquired::First(guard) => Ok(Some(guard)),
+        Acquired::Notified => Ok(None),
+        Acquired::Unresponsive(error) => {
+            let message = format!(
+                "SPSearch is already running, or its database is being migrated, \
+                 but it didn't respond: {error}"
+            );
+            Err(io::Error::new(error.kind(), message))
+        }
+    }
+}
+
+/// Connects the window with the tray, if there is one.
+fn integration(events: Receiver<ExternalEvent>, tray: Option<TrayHandle>) -> Integration {
+    let tray = tray.map(Rc::new);
+    let (for_activity, for_visible, for_shutdown) = (tray.clone(), tray.clone(), tray);
+    Integration {
+        events,
+        on_activity: Box::new(move |activity| {
+            if let Some(tray) = &for_activity {
+                tray.set_status(match activity {
+                    Activity::Idle => TrayStatus::Idle,
+                    Activity::Processing(percent) => TrayStatus::Processing(percent),
+                    Activity::Failed => TrayStatus::Failed,
+                });
+            }
+        }),
+        tray_visible: Rc::new(move || for_visible.as_ref().is_some_and(|tray| tray.is_visible())),
+        on_shutdown: Box::new(move || {
+            if let Some(tray) = for_shutdown {
+                tray.shutdown();
+            }
+        }),
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(not(feature = "mock"))]
     if let Some(exit_code) = run_migrate_command() {
@@ -101,57 +153,27 @@ fn main() -> ExitCode {
     let (events_tx, events_rx) = smol::channel::unbounded();
 
     #[cfg(not(feature = "mock"))]
-    let _instance_guard = {
-        let data_dir = match sqlite::default_data_dir() {
-            Ok(dir) => dir,
-            Err(error) => {
-                eprintln!("{error}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let show_tx = events_tx.clone();
-        match instance::acquire(&data_dir, move || {
-            let _ = show_tx.try_send(ExternalEvent::Show);
-        }) {
-            Ok(Acquired::First(guard)) => guard,
-            Ok(Acquired::Existing) => return ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("Couldn't acquire single-instance lock: {error}");
-                return ExitCode::FAILURE;
-            }
+    let _instance_guard = match single_instance(events_tx.clone()) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(error) => {
+            // Shown in a window, as the app is usually started from a desktop.
+            ui::run(move || Err(error), integration(events_rx, None));
+            return ExitCode::FAILURE;
         }
     };
 
-    let tray_tx = events_tx;
     let tray = tray::spawn(move |event| {
         let event = match event {
             TrayEvent::Show => ExternalEvent::Show,
             TrayEvent::InterruptProcessing => ExternalEvent::InterruptProcessing,
             TrayEvent::Quit => ExternalEvent::Quit,
         };
-        let _ = tray_tx.try_send(event);
+        let _ = events_tx.try_send(event);
     });
-    let integration = match tray {
-        Some(tray) => {
-            let tray = std::rc::Rc::new(tray);
-            let progress = std::rc::Rc::clone(&tray);
-            let shutdown = std::rc::Rc::clone(&tray);
-            Integration {
-                events: events_rx,
-                on_progress: Box::new(move |percent| progress.set_progress(percent)),
-                on_shutdown: Box::new(move || shutdown.shutdown()),
-            }
-        }
-        None => Integration {
-            events: events_rx,
-            on_progress: Box::new(|_| {}),
-            on_shutdown: Box::new(|| {}),
-        },
-    };
-
     ui::run(
         || Catalog::load(open_store()?, Disk, choose_embedder()),
-        integration,
+        integration(events_rx, tray),
     );
     ExitCode::SUCCESS
 }

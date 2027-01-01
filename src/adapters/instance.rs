@@ -19,23 +19,34 @@ const SHOW_MESSAGE: &str = "SHOW\n";
 const OK_REPLY: &str = "OK\n";
 const ONLY_USER: u32 = 0o600;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(2);
+/// The instance that holds the lock binds its socket right after taking it, so
+/// a launch at the same time may find no socket yet.
+const CONNECT_ATTEMPTS: u32 = 10;
+const CONNECT_RETRY: Duration = Duration::from_millis(100);
 
 /// Result of trying to become the single running instance.
 pub enum Acquired {
     First(InstanceGuard),
-    /// Another instance is already running and was asked to show its window.
-    Existing,
+    /// Another instance was running, and showed its window.
+    Notified,
+    /// Another process holds the lock but didn't answer: a migration, an
+    /// instance that couldn't create its socket, or one that hangs.
+    Unresponsive(io::Error),
 }
 
 /// Holds the single-instance lock and removes the socket when dropped.
 pub struct InstanceGuard {
     _lock: File,
-    socket_path: PathBuf,
+    /// `None` if the socket couldn't be created, so later launches can't reach
+    /// this instance.
+    socket_path: Option<PathBuf>,
 }
 
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.socket_path);
+        if let Some(socket_path) = &self.socket_path {
+            let _ = fs::remove_file(socket_path);
+        }
     }
 }
 
@@ -48,44 +59,59 @@ pub struct MigrateLock {
 /// Tries to acquire the single-instance lock for `data_dir`. If another instance
 /// holds it, asks that instance to open its window. Otherwise starts a listener
 /// thread that calls `on_show` whenever another launch connects.
-pub fn acquire(
-    data_dir: &Path,
-    mut on_show: impl FnMut() + Send + 'static,
-) -> io::Result<Acquired> {
-    let lock = match try_lock(data_dir)? {
-        Some(lock) => lock,
-        None => {
-            notify_existing(&data_dir.join(SOCKET_FILE));
-            return Ok(Acquired::Existing);
+///
+/// Fails only if the lock can't be taken. If the socket can't be created, the
+/// app still runs, but later launches can't show its window.
+pub fn acquire(data_dir: &Path, on_show: impl FnMut() + Send + 'static) -> io::Result<Acquired> {
+    let socket_path = data_dir.join(SOCKET_FILE);
+    let Some(lock) = try_lock(data_dir)? else {
+        return Ok(match notify_existing(&socket_path) {
+            Ok(()) => Acquired::Notified,
+            Err(error) => Acquired::Unresponsive(error),
+        });
+    };
+    let socket_path = match listen(&socket_path, on_show) {
+        Ok(()) => Some(socket_path),
+        Err(error) => {
+            eprintln!(
+                "Couldn't create {}, so launching SPSearch again won't show this window: {error}",
+                socket_path.display()
+            );
+            let _ = fs::remove_file(&socket_path);
+            None
         }
     };
-
-    let socket_path = data_dir.join(SOCKET_FILE);
-    match fs::remove_file(&socket_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let listener = UnixListener::bind(&socket_path)?;
-    fs::set_permissions(&socket_path, fs::Permissions::from_mode(ONLY_USER))?;
-
-    thread::Builder::new()
-        .name("spsearch-instance".into())
-        .spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else {
-                    continue;
-                };
-                if handle_client(stream) {
-                    on_show();
-                }
-            }
-        })?;
-
     Ok(Acquired::First(InstanceGuard {
         _lock: lock,
         socket_path,
     }))
+}
+
+/// Replaces any socket left by an instance that crashed, which is safe as the
+/// caller holds the lock, and answers launches on another thread.
+fn listen(socket_path: &Path, mut on_show: impl FnMut() + Send + 'static) -> io::Result<()> {
+    match fs::remove_file(socket_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let listener = UnixListener::bind(socket_path)?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(ONLY_USER))?;
+    thread::Builder::new()
+        .name("spsearch-instance".into())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(stream) => {
+                        if handle_client(stream) {
+                            on_show();
+                        }
+                    }
+                    Err(error) => eprintln!("Couldn't answer a launch of SPSearch: {error}"),
+                }
+            }
+        })?;
+    Ok(())
 }
 
 /// Acquires the lock exclusively for running database migrations. Refuses if
@@ -117,18 +143,43 @@ fn try_lock(data_dir: &Path) -> io::Result<Option<File>> {
     }
 }
 
-fn notify_existing(socket_path: &Path) {
-    let Ok(mut stream) = UnixStream::connect(socket_path) else {
-        return;
-    };
-    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-    if stream.write_all(SHOW_MESSAGE.as_bytes()).is_err() {
-        return;
-    }
-    let _ = stream.flush();
+/// Asks the instance listening at `socket_path` to show its window, and
+/// succeeds only once it confirms.
+fn notify_existing(socket_path: &Path) -> io::Result<()> {
+    let mut stream = connect(socket_path)?;
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+    stream.write_all(SHOW_MESSAGE.as_bytes())?;
+    stream.flush()?;
     let mut reply = String::new();
-    let _ = BufReader::new(stream).read_line(&mut reply);
+    BufReader::new(stream).read_line(&mut reply)?;
+    if reply != OK_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the running instance didn't confirm",
+        ));
+    }
+    Ok(())
+}
+
+fn connect(socket_path: &Path) -> io::Result<UnixStream> {
+    let mut attempt = 1;
+    loop {
+        match UnixStream::connect(socket_path) {
+            Ok(stream) => return Ok(stream),
+            Err(error)
+                if attempt < CONNECT_ATTEMPTS
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+            {
+                attempt += 1;
+                thread::sleep(CONNECT_RETRY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn handle_client(stream: UnixStream) -> bool {
@@ -163,12 +214,12 @@ mod tests {
         .unwrap()
         {
             Acquired::First(guard) => guard,
-            Acquired::Existing => panic!("expected first instance"),
+            _ => panic!("expected first instance"),
         };
 
         assert!(matches!(
             acquire(dir.path(), || {}).unwrap(),
-            Acquired::Existing
+            Acquired::Notified
         ));
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
@@ -178,6 +229,17 @@ mod tests {
         drop(guard);
         assert!(!dir.path().join(SOCKET_FILE).exists());
         assert!(acquire_for_migrate(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn launches_during_a_migration_report_that_nobody_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let _migrating = acquire_for_migrate(dir.path()).unwrap();
+        let acquired = acquire(dir.path(), || panic!("nothing should be shown")).unwrap();
+        let Acquired::Unresponsive(error) = acquired else {
+            panic!("expected nobody to answer");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
@@ -209,7 +271,10 @@ mod tests {
                     count.fetch_add(1, Ordering::SeqCst);
                     Some(guard)
                 }
-                Acquired::Existing => None,
+                Acquired::Notified => None,
+                Acquired::Unresponsive(error) => {
+                    panic!("the first instance didn't answer: {error}")
+                }
             }
         };
 

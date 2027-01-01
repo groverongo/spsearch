@@ -47,8 +47,9 @@ pub struct Manage {
     popover_focus: FocusHandle,
     /// Open while an item is being added or edited.
     form: Option<Entity<ItemForm>>,
-    /// Why the last attempt to scan, process, open, disable or enable an item
-    /// failed.
+    /// Why the last attempt to scan, open, disable or enable an item failed.
+    /// Processing errors are kept by the [`Processor`], as the window may be
+    /// closed while they happen.
     error: Option<SharedString>,
     /// The items that match the filter, as last drawn.
     shown: Vec<Rc<ItemRecord>>,
@@ -78,14 +79,9 @@ impl Manage {
             cx.notify();
         })
         .detach();
-        cx.subscribe(&processor, |this, _, event, cx| match event {
-            ProcessorEvent::Error(error) => {
-                this.error = Some(error.clone().into());
-                cx.notify();
-            }
-            ProcessorEvent::Rescan(paths) => {
-                this.scan_where(cx, |_, scanned| paths.iter().any(|path| path == scanned));
-            }
+        cx.observe(&processor, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&processor, |this, _, ProcessorEvent::Rescan(paths), cx| {
+            this.scan_where(cx, |_, scanned| paths.iter().any(|path| path == scanned));
         })
         .detach();
         // Files may have changed, or a drive may have been mounted, while the
@@ -97,7 +93,6 @@ impl Manage {
         })
         .detach();
 
-        let error = processor.read(cx).last_error().map(SharedString::from);
         let mut this = Self {
             catalog,
             processor,
@@ -105,7 +100,7 @@ impl Manage {
             open_popover: None,
             popover_focus: cx.focus_handle(),
             form: None,
-            error,
+            error: None,
             shown: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
             row_focus: HashMap::new(),
@@ -167,14 +162,18 @@ impl Manage {
         cx.notify();
     }
 
+    /// Removes the errors shown, once the user does something else.
+    fn clear_errors(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.processor.update(cx, Processor::dismiss_errors);
+        cx.notify();
+    }
+
     /// Starts processing the item at `path` in the app-level [`Processor`].
     fn process(&mut self, path: String, cx: &mut Context<Self>) {
-        self.error = None;
-        self.processor.update(cx, |processor, cx| {
-            processor.clear_error();
-            processor.process(path, cx);
-        });
-        cx.notify();
+        self.clear_errors(cx);
+        self.processor
+            .update(cx, |processor, cx| processor.process(path, cx));
     }
 
     fn stop_processing(&mut self, cx: &mut Context<Self>) {
@@ -184,8 +183,7 @@ impl Manage {
 
     /// Opens the directory at `path` in the system's file manager.
     fn open_folder(&mut self, path: String, cx: &mut Context<Self>) {
-        self.error = None;
-        cx.notify();
+        self.clear_errors(cx);
         let check = self.catalog.read(cx).check_job(&path);
         let checked = cx.background_executor().spawn(async move { check() });
         cx.spawn(async move |this, cx| {
@@ -208,8 +206,8 @@ impl Manage {
             cx.notify();
             catalog.toggle_disabled(path)
         });
+        self.clear_errors(cx);
         self.error = toggled.err().map(Into::into);
-        cx.notify();
     }
 
     fn open(&mut self, popover: FilterPopover, window: &mut Window, cx: &mut Context<Self>) {
@@ -485,6 +483,10 @@ impl Render for Manage {
             self.list.clone(),
             cx.processor(|this, index, _, cx| this.render_row(index, cx)),
         );
+        let processing_errors = self.processor.read(cx).errors().iter();
+        let errors: Vec<SharedString> = (self.error.iter().cloned())
+            .chain(processing_errors.map(|error| error.clone().into()))
+            .collect();
 
         div()
             .flex()
@@ -517,9 +519,9 @@ impl Render for Manage {
                             .child(self.render_add_button(cx)),
                     ),
             )
-            .children(self.error.clone().map(|error| {
+            .children(errors.into_iter().enumerate().map(|(index, error)| {
                 div()
-                    .id("item-error")
+                    .id(("item-error", index))
                     .role(Role::Alert)
                     .aria_label(error.clone())
                     .flex_shrink_0()

@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{App, Context, Entity, EventEmitter, Task};
+use gpui::{Context, Entity, EventEmitter, Task};
 
 use crate::application::{Catalog, Step};
 
@@ -15,9 +15,9 @@ use crate::application::{Catalog, Step};
 const PROCESSING_SLICE: Duration = Duration::from_millis(8);
 const PROCESSING_PAUSE: Duration = Duration::from_millis(4);
 
-/// Events emitted by [`Processor`] for any open view that wants to react.
+/// Events emitted by [`Processor`] for any open view that wants to react. No
+/// view may be open, so what they tell is also kept in the [`Processor`].
 pub enum ProcessorEvent {
-    Error(String),
     /// Items that finished or were interrupted and should be scanned again.
     Rescan(Vec<String>),
 }
@@ -25,12 +25,14 @@ pub enum ProcessorEvent {
 /// Coordinates background processing jobs for a shared [`Catalog`].
 pub struct Processor {
     catalog: Entity<Catalog>,
-    /// Active processing tasks by item path. Dropping a task stops it between
-    /// steps, and `generation` ensures any in-flight embedding result is ignored.
+    /// Active processing tasks by item path. Dropping a task stops it at its
+    /// next step, and `generation` makes sure a result that arrives later is
+    /// ignored.
     tasks: HashMap<String, (u64, Task<()>)>,
     next_generation: u64,
-    /// Last processing error, kept so a reopened window can still display it.
-    last_error: Option<String>,
+    /// Errors the user hasn't dismissed yet, oldest first. They're kept while
+    /// no window is open, so that a reopened one still shows them.
+    errors: Vec<String>,
 }
 
 impl EventEmitter<ProcessorEvent> for Processor {}
@@ -41,16 +43,19 @@ impl Processor {
             catalog,
             tasks: HashMap::new(),
             next_generation: 0,
-            last_error: None,
+            errors: Vec::new(),
         }
     }
 
-    pub fn last_error(&self) -> Option<&str> {
-        self.last_error.as_deref()
+    pub fn errors(&self) -> &[String] {
+        &self.errors
     }
 
-    pub fn clear_error(&mut self) {
-        self.last_error = None;
+    pub fn dismiss_errors(&mut self, cx: &mut Context<Self>) {
+        if !self.errors.is_empty() {
+            self.errors.clear();
+            cx.notify();
+        }
     }
 
     /// Removes deleted documents of the item at `path`, and embeds and registers
@@ -60,16 +65,13 @@ impl Processor {
             cx.notify();
             catalog.start_processing(&path)
         });
-        if let Err(error) = started {
-            self.record_error(error, cx);
+        if self.ok_or_record(started, cx).is_none() {
             return;
         }
-        self.last_error = None;
 
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = self.next_generation;
-        let scan_path = path.clone();
-        let scan = self.catalog.read(cx).scan_job(&scan_path);
+        let scan = self.catalog.read(cx).scan_job(&path);
         let scan = cx.background_executor().spawn(async move { scan() });
 
         let task_path = path.clone();
@@ -83,13 +85,7 @@ impl Processor {
                     cx.notify();
                     catalog.plan_processing(&task_path, scan)
                 });
-                match planned {
-                    Ok(()) => true,
-                    Err(error) => {
-                        this.record_error(error, cx);
-                        false
-                    }
-                }
+                this.ok_or_record(planned, cx).is_some()
             });
             if !planned.unwrap_or(false) {
                 this.update(cx, |this, _| {
@@ -117,13 +113,7 @@ impl Processor {
                                 cx.notify();
                                 catalog.finish_document(&task_path, document)
                             });
-                            match finished {
-                                Ok(()) => true,
-                                Err(error) => {
-                                    this.record_error(error, cx);
-                                    false
-                                }
-                            }
+                            this.ok_or_record(finished, cx).is_some()
                         });
                         if !finished.unwrap_or(false) {
                             break;
@@ -148,10 +138,10 @@ impl Processor {
         self.tasks.insert(path, (generation, task));
     }
 
-    /// Stops all active processing jobs immediately, unlocking their items
-    /// while keeping every document already saved.
+    /// Stops all processing jobs at their next step, unlocking their items
+    /// while keeping every document already saved. A document that is being
+    /// embedded right now is still sent, but its result is dropped.
     pub fn interrupt_all(&mut self, cx: &mut Context<Self>) {
-        // Dropping the tasks cancels them at their next await point.
         self.tasks.clear();
         let interrupted = self.catalog.update(cx, |catalog, cx| {
             let paths = catalog.interrupt_processing();
@@ -190,22 +180,20 @@ impl Processor {
                 }
             }
         });
+        self.ok_or_record(result, cx)
+    }
+
+    /// Keeps the error of a failed `result` for the user, and logs it, as the
+    /// window may be closed.
+    fn ok_or_record<T>(&mut self, result: Result<T, String>, cx: &mut Context<Self>) -> Option<T> {
         match result {
-            Ok(step) => Some(step),
+            Ok(value) => Some(value),
             Err(error) => {
-                self.record_error(error, cx);
+                eprintln!("{error}");
+                self.errors.push(error);
+                cx.notify();
                 None
             }
         }
     }
-
-    fn record_error(&mut self, error: String, cx: &mut Context<Self>) {
-        self.last_error = Some(error.clone());
-        cx.emit(ProcessorEvent::Error(error));
-    }
-}
-
-/// Convenience helper for calling [`Processor::interrupt_all`] from outside a view.
-pub fn interrupt_all(processor: &Entity<Processor>, cx: &mut App) {
-    processor.update(cx, Processor::interrupt_all);
 }

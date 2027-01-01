@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
+    str::FromStr,
     time::{Duration, Instant},
 };
 
@@ -167,25 +168,14 @@ impl SqliteStore {
         })
     }
 
-    fn number_setting(&mut self, name: &str) -> io::Result<Option<usize>> {
+    fn setting<T: FromStr>(&mut self, name: &str) -> io::Result<Option<T>> {
         let value = block_on(load_setting(&mut self.connection, name))
             .map_err(|error| describe("read", &self.path, io_error(error)))?;
-        // Anything but a number is no reason not to start.
+        // A value that can't be read is no reason not to start.
         Ok(value.and_then(|value| value.parse().ok()))
     }
 
-    fn set_number_setting(&mut self, name: &str, value: usize) -> io::Result<()> {
-        let value = value.to_string();
-        block_on(save_setting(&mut self.connection, name, Some(&value))).map_err(io_error)
-    }
-
-    fn bool_setting(&mut self, name: &str) -> io::Result<Option<bool>> {
-        let value = block_on(load_setting(&mut self.connection, name))
-            .map_err(|error| describe("read", &self.path, io_error(error)))?;
-        Ok(value.and_then(|value| value.parse().ok()))
-    }
-
-    fn set_bool_setting(&mut self, name: &str, value: bool) -> io::Result<()> {
+    fn set_setting(&mut self, name: &str, value: impl ToString) -> io::Result<()> {
         let value = value.to_string();
         block_on(save_setting(&mut self.connection, name, Some(&value))).map_err(io_error)
     }
@@ -302,19 +292,19 @@ impl Store for SqliteStore {
     }
 
     fn parallel_embeds(&mut self) -> io::Result<Option<usize>> {
-        self.number_setting(PARALLEL_EMBEDS_SETTING)
+        self.setting(PARALLEL_EMBEDS_SETTING)
     }
 
     fn set_parallel_embeds(&mut self, limit: usize) -> io::Result<()> {
-        self.set_number_setting(PARALLEL_EMBEDS_SETTING, limit)
+        self.set_setting(PARALLEL_EMBEDS_SETTING, limit)
     }
 
     fn result_limit(&mut self) -> io::Result<Option<usize>> {
-        self.number_setting(RESULT_LIMIT_SETTING)
+        self.setting(RESULT_LIMIT_SETTING)
     }
 
     fn set_result_limit(&mut self, limit: usize) -> io::Result<()> {
-        self.set_number_setting(RESULT_LIMIT_SETTING, limit)
+        self.set_setting(RESULT_LIMIT_SETTING, limit)
     }
 
     fn add_query(
@@ -336,19 +326,19 @@ impl Store for SqliteStore {
     }
 
     fn query_batch_size(&mut self) -> io::Result<Option<usize>> {
-        self.number_setting(QUERY_BATCH_SIZE_SETTING)
+        self.setting(QUERY_BATCH_SIZE_SETTING)
     }
 
     fn set_query_batch_size(&mut self, size: usize) -> io::Result<()> {
-        self.set_number_setting(QUERY_BATCH_SIZE_SETTING, size)
+        self.set_setting(QUERY_BATCH_SIZE_SETTING, size)
     }
 
     fn quit_on_close(&mut self) -> io::Result<Option<bool>> {
-        self.bool_setting(QUIT_ON_CLOSE_SETTING)
+        self.setting(QUIT_ON_CLOSE_SETTING)
     }
 
     fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()> {
-        self.set_bool_setting(QUIT_ON_CLOSE_SETTING, quit)
+        self.set_setting(QUIT_ON_CLOSE_SETTING, quit)
     }
 
     fn add_action(&mut self, action: &Action) -> io::Result<ActionId> {

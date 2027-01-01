@@ -1,9 +1,13 @@
 //! System tray icon using StatusNotifierItem (Linux/Wayland).
 
-use std::sync::LazyLock;
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use ksni::{
-    Icon, MenuItem, ToolTip, Tray, blocking::Handle, blocking::TrayMethods, menu::StandardItem,
+    Error, Icon, MenuItem, ToolTip, Tray, blocking::Handle, blocking::TrayMethods,
+    menu::StandardItem,
 };
 
 const TRAY_ID: &str = "spsearch";
@@ -25,17 +29,33 @@ pub enum TrayEvent {
     Quit,
 }
 
-/// Keeps the tray service alive and updates the displayed job percentage.
+/// What the tray tells about processing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayStatus {
+    Idle,
+    /// How much is done, in percent.
+    Processing(u8),
+    /// Processing stopped with an error that the window shows.
+    Failed,
+}
+
+/// Keeps the tray service alive and updates what it shows.
 pub struct TrayHandle {
     handle: Handle<SpSearchTray>,
+    visible: Arc<AtomicBool>,
 }
 
 impl TrayHandle {
-    /// Updates the status percentage shown in the tray menu (`None` when idle).
-    pub fn set_progress(&self, progress: Option<u8>) {
+    pub fn set_status(&self, status: TrayStatus) {
         self.handle.update(|tray| {
-            tray.progress = progress;
+            tray.status = status;
         });
+    }
+
+    /// Whether a panel shows the icon. Desktops without one, such as GNOME
+    /// without an extension, accept it but never show it.
+    pub fn is_visible(&self) -> bool {
+        self.visible.load(Ordering::Relaxed)
     }
 
     /// Removes the tray icon from the desktop panel.
@@ -47,14 +67,17 @@ impl TrayHandle {
 /// Spawns the StatusNotifierItem tray service on a background thread.
 ///
 /// Uses `assume_sni_available(true)` so startup succeeds even when no
-/// `StatusNotifierWatcher` is present yet (or on desktops without one).
+/// `StatusNotifierWatcher` is present yet, as when the app starts with the
+/// session. [`TrayHandle::is_visible`] tells whether the icon is shown.
 pub fn spawn(on_event: impl Fn(TrayEvent) + Send + Sync + 'static) -> Option<TrayHandle> {
+    let visible = Arc::new(AtomicBool::new(true));
     let tray = SpSearchTray {
-        progress: None,
+        status: TrayStatus::Idle,
         on_event: Box::new(on_event),
+        visible: Arc::clone(&visible),
     };
     match tray.assume_sni_available(true).spawn() {
-        Ok(handle) => Some(TrayHandle { handle }),
+        Ok(handle) => Some(TrayHandle { handle, visible }),
         Err(error) => {
             eprintln!("Couldn't start tray icon: {error}");
             None
@@ -63,8 +86,19 @@ pub fn spawn(on_event: impl Fn(TrayEvent) + Send + Sync + 'static) -> Option<Tra
 }
 
 struct SpSearchTray {
-    progress: Option<u8>,
+    status: TrayStatus,
     on_event: Box<dyn Fn(TrayEvent) + Send + Sync>,
+    visible: Arc<AtomicBool>,
+}
+
+impl SpSearchTray {
+    fn status_label(&self) -> String {
+        match self.status {
+            TrayStatus::Idle => "Idle".into(),
+            TrayStatus::Processing(percent) => format!("Processing: {percent}%"),
+            TrayStatus::Failed => "Processing stopped with an error".into(),
+        }
+    }
 }
 
 impl Tray for SpSearchTray {
@@ -85,10 +119,21 @@ impl Tray for SpSearchTray {
         PIXMAP.iter().cloned().collect()
     }
 
+    fn tray_unavailable(&self, reason: Error) -> bool {
+        eprintln!("The tray icon can't be shown: {reason}");
+        self.visible.store(false, Ordering::Relaxed);
+        // Keeps waiting, in case a panel starts later.
+        true
+    }
+
+    fn tray_available(&self) {
+        self.visible.store(true, Ordering::Relaxed);
+    }
+
     fn tool_tip(&self) -> ToolTip {
-        let title = match self.progress {
-            Some(percent) => format!("{APP_NAME} — {percent}%"),
-            None => APP_NAME.into(),
+        let title = match self.status {
+            TrayStatus::Idle => APP_NAME.into(),
+            _ => format!("{APP_NAME} — {}", self.status_label()),
         };
         ToolTip {
             title,
@@ -101,11 +146,8 @@ impl Tray for SpSearchTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let status_label = match self.progress {
-            Some(percent) => format!("{percent}%"),
-            None => "Idle".into(),
-        };
-        let is_processing = self.progress.is_some();
+        let is_processing = matches!(self.status, TrayStatus::Processing(_));
+        let failed = self.status == TrayStatus::Failed;
 
         vec![
             StandardItem {
@@ -118,14 +160,17 @@ impl Tray for SpSearchTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: status_label,
-                enabled: false,
+                label: self.status_label(),
+                // Opens the window, which shows the error.
+                enabled: failed,
+                activate: Box::new(|this: &mut Self, _| {
+                    (this.on_event)(TrayEvent::Show);
+                }),
                 ..Default::default()
             }
             .into(),
             StandardItem {
                 label: "Stop processing".into(),
-                enabled: is_processing,
                 visible: is_processing,
                 activate: Box::new(|this: &mut Self, _| {
                     (this.on_event)(TrayEvent::InterruptProcessing);
@@ -177,10 +222,7 @@ fn decode_tray_icon() -> Option<Icon> {
                     count += 1;
                 }
             }
-            let r = (sum[0] / count) as u8;
-            let g = (sum[1] / count) as u8;
-            let b = (sum[2] / count) as u8;
-            let a = (sum[3] / count) as u8;
+            let [r, g, b, a] = sum.map(|total| (total / count) as u8);
             // SNI icon_pixmap expects ARGB32 in network byte order.
             data.extend_from_slice(&[a, r, g, b]);
         }
@@ -206,5 +248,14 @@ mod tests {
             icon.data.len(),
             TRAY_ICON_SIZE * TRAY_ICON_SIZE * BYTES_PER_PIXEL
         );
+        // A pixel of the front bell, which is #365c6e, in ARGB order.
+        let (x, y) = (11, 24);
+        let offset = (y * TRAY_ICON_SIZE + x) * BYTES_PER_PIXEL;
+        assert_eq!(
+            icon.data[offset..offset + BYTES_PER_PIXEL],
+            [255, 54, 92, 110]
+        );
+        // A corner, which is transparent.
+        assert_eq!(icon.data[0], 0);
     }
 }

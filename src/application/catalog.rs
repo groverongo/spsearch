@@ -34,6 +34,10 @@ pub struct Catalog {
     /// Only the documents already registered are saved, so if the app closes,
     /// the items are idle again and the next scan finds what is left to do.
     processing: HashMap<String, Processing>,
+    /// How many documents the items that stopped being processed had, since
+    /// nothing was. They count as done, so that progress doesn't go back when
+    /// one of several items finishes.
+    processed_in_batch: usize,
     store: Box<dyn Store>,
     source: Arc<dyn DocumentSource>,
     embedder: Arc<dyn Embedder>,
@@ -168,6 +172,7 @@ impl Catalog {
             tags,
             checks: HashMap::new(),
             processing: HashMap::new(),
+            processed_in_batch: 0,
             store: Box::new(store),
             source: Arc::new(source),
             embedder: Arc::new(embedder),
@@ -497,26 +502,40 @@ impl Catalog {
         !self.processing.is_empty()
     }
 
-    /// Completion percentage across all items currently being processed, or
-    /// `None` when nothing is running.
+    /// How much of the documents to process is done, in percent, counting the
+    /// items that finished since processing started, or `None` when nothing is
+    /// being processed. It doesn't go back while items finish.
     pub fn processing_progress(&self) -> Option<u8> {
+        const PERCENT: usize = 100;
         if self.processing.is_empty() {
             return None;
         }
-        let total: usize = self.processing.values().map(|p| p.total).sum();
+        let active = self.processing.values();
+        let total = self.processed_in_batch + active.clone().map(|p| p.total).sum::<usize>();
         if total == 0 {
             return Some(0);
         }
-        const PERCENT: usize = 100;
-        let remaining: usize = self.processing.values().map(|p| p.remaining.len()).sum();
-        let done = total.saturating_sub(remaining).min(total);
-        Some(((done * PERCENT) / total) as u8)
+        let remaining: usize = active.map(|p| p.remaining.len()).sum();
+        let done = total.saturating_sub(remaining);
+        Some(u8::try_from(done * PERCENT / total).unwrap_or(u8::MAX))
     }
 
     /// Unlocks every item being processed, keeping documents already saved,
     /// and returns their paths.
     pub fn interrupt_processing(&mut self) -> Vec<String> {
+        self.processed_in_batch = 0;
         self.processing.drain().map(|(path, _)| path).collect()
+    }
+
+    /// Unlocks the item at `path` and returns how far it got.
+    fn end_processing(&mut self, path: &str) -> Processing {
+        let processing = self.processing.remove(path).unwrap_or_default();
+        self.processed_in_batch = if self.processing.is_empty() {
+            0
+        } else {
+            self.processed_in_batch + processing.total
+        };
+        processing
     }
 
     /// What the last scan of the item at `path` found, if there was one. What has
@@ -728,7 +747,7 @@ impl Catalog {
                 Ok(())
             }
             Err(error) => {
-                self.processing.remove(path);
+                self.end_processing(path);
                 Err(error)
             }
         }
@@ -822,7 +841,7 @@ impl Catalog {
 
     /// Unlocks the item at `path`, and enables it if no documents were skipped.
     fn finish_processing(&mut self, path: &str) -> Result<(), String> {
-        let processing = self.processing.remove(path).unwrap_or_default();
+        let processing = self.end_processing(path);
         let title = &find_item(&mut self.items, path)?.title;
         match processing.describe_skipped(title) {
             Some(message) => Err(message),
@@ -833,7 +852,7 @@ impl Catalog {
     /// Unlocks the item at `path`, which stays idle, and returns a message about
     /// the `error` and the documents skipped before.
     fn stop_processing(&mut self, path: &str, error: impl Display) -> String {
-        let processing = self.processing.remove(path).unwrap_or_default();
+        let processing = self.end_processing(path);
         let title = self.item(path).map_or(path, |item| &item.title);
         let total = processing.total;
         let done = total - processing.remaining.len() - processing.skipped.len();
@@ -1304,6 +1323,67 @@ mod tests {
         assert!(catalog.quit_on_close());
         catalog.set_quit_on_close(false).unwrap();
         assert!(!catalog.quit_on_close());
+
+        let mut store = MockStore::empty();
+        store.set_quit_on_close(true).unwrap();
+        assert!(catalog_from(store).quit_on_close());
+    }
+
+    #[test]
+    fn progress_does_not_go_back_when_one_of_several_items_finishes() {
+        let mut catalog = empty_catalog();
+        catalog.add_item(idle_item("A", "/a")).unwrap();
+        catalog.add_item(idle_item("B", "/b")).unwrap();
+        catalog.start_processing("/a").unwrap();
+        catalog.start_processing("/b").unwrap();
+        catalog.plan_processing("/a", scan(&["1", "2"])).unwrap();
+        catalog.plan_processing("/b", scan(&["3", "4"])).unwrap();
+
+        while take_step(&mut catalog, "/a").unwrap() {}
+        assert!(!catalog.is_processing("/a"));
+        assert_eq!(catalog.processing_progress(), Some(50));
+
+        let Step::Embed(job) = catalog.process_next("/b").unwrap() else {
+            panic!("expected embed step");
+        };
+        catalog.finish_document("/b", job()).unwrap();
+        assert_eq!(catalog.processing_progress(), Some(75));
+
+        while take_step(&mut catalog, "/b").unwrap() {}
+        assert_eq!(catalog.processing_progress(), None);
+
+        // A new batch starts from zero.
+        catalog.add_item(idle_item("C", "/c")).unwrap();
+        catalog.start_processing("/c").unwrap();
+        catalog.plan_processing("/c", scan(&["5", "6"])).unwrap();
+        assert_eq!(catalog.processing_progress(), Some(0));
+    }
+
+    #[test]
+    fn results_that_arrive_after_an_interruption_are_refused() {
+        let mut catalog = empty_catalog();
+        catalog.add_item(idle_item("A", "/a")).unwrap();
+        catalog.start_processing("/a").unwrap();
+        catalog.plan_processing("/a", scan(&["1", "2"])).unwrap();
+        let Step::Embed(job) = catalog.process_next("/a").unwrap() else {
+            panic!("expected embed step");
+        };
+        catalog.finish_document("/a", job()).unwrap();
+        let Step::Embed(late) = catalog.process_next("/a").unwrap() else {
+            panic!("expected embed step");
+        };
+
+        assert_eq!(catalog.interrupt_processing(), ["/a"]);
+        assert!(catalog.finish_document("/a", late()).is_err());
+        let item = catalog.item("/a").unwrap();
+        assert_eq!(item.status, Status::Idle);
+        assert_eq!(item.document_count, 1);
+
+        // It can be processed again, and continues where it stopped.
+        process(&mut catalog, "/a", &["1", "2"]).unwrap();
+        let item = catalog.item("/a").unwrap();
+        assert_eq!(item.status, Status::Enabled);
+        assert_eq!(item.document_count, 2);
     }
 
     #[test]
@@ -1950,6 +2030,8 @@ mod tests {
         assert_eq!(catalog.result_limit(), DEFAULT_RESULT_LIMIT);
         assert!(catalog.set_query_batch_size("10").is_err());
         assert_eq!(catalog.query_batch_size(), DEFAULT_QUERY_BATCH_SIZE);
+        assert!(catalog.set_quit_on_close(true).is_err());
+        assert!(!catalog.quit_on_close());
         let sent = Timestamp::UNIX_EPOCH;
         assert!(catalog.record_query("cat", sent, &[]).is_err());
         assert!(catalog.load_history().is_err());

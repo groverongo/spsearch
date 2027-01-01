@@ -1,5 +1,7 @@
 //! The page for changing how the app works.
 
+use std::rc::Rc;
+
 use gpui::{
     App, AppContext, Context, Div, Entity, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, Role, SharedString, Stateful, StatefulInteractiveElement, Styled,
@@ -29,6 +31,8 @@ pub struct Settings {
     query_batch_size: NumberField,
     /// Why the window close setting couldn't be saved.
     window_error: Option<SharedString>,
+    /// Whether a tray icon is shown. Without one, closing the window quits.
+    tray_visible: Rc<dyn Fn() -> bool>,
 }
 
 /// A setting that is a number.
@@ -67,7 +71,12 @@ impl NumberField {
 }
 
 impl Settings {
-    pub fn new(catalog: Entity<Catalog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        catalog: Entity<Catalog>,
+        tray_visible: Rc<dyn Fn() -> bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
         let parallel = catalog.read(cx).parallel_embeds();
         let limit = catalog.read(cx).result_limit();
@@ -80,6 +89,7 @@ impl Settings {
             result_limit: NumberField::new(Number::ResultLimit, limit, window, cx),
             query_batch_size: NumberField::new(Number::QueryBatchSize, size, window, cx),
             window_error: None,
+            tray_visible,
         }
     }
 
@@ -182,9 +192,12 @@ impl Settings {
             .on_click(cx.listener(|this, _, _, cx| this.set_quit_on_close(true, cx)));
         let status = if quit_on_close {
             "Closing the window quits SPSearch and stops any processing in progress."
+        } else if !(self.tray_visible)() {
+            "This desktop shows no tray icon, from which SPSearch could be opened again or \
+             quit, so closing the window quits it and stops any processing in progress."
         } else {
             "Closing the window keeps SPSearch running in the background and processing active \
-             jobs. Use Quit in the notification tray icon to exit."
+             jobs. To quit, use Quit in its tray icon."
         };
 
         group("window", "Close window")
