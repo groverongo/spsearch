@@ -115,6 +115,14 @@ struct Processing {
 }
 
 impl Processing {
+    /// How many documents were registered or removed, leaving out those that
+    /// were skipped, as they're left for the next time.
+    fn done(&self) -> usize {
+        self.total
+            .saturating_sub(self.remaining.len())
+            .saturating_sub(self.skipped.len())
+    }
+
     /// A message about the skipped documents of the item called `title`, if
     /// there are any.
     fn describe_skipped(&self, title: &str) -> Option<String> {
@@ -684,14 +692,17 @@ impl Catalog {
     pub fn interrupt_processing(&mut self) -> Vec<String> {
         self.processed_in_batch = 0;
         let interrupted: Vec<_> = self.processing.drain().collect();
-        let mut paths = Vec::with_capacity(interrupted.len());
-        for (path, processing) in interrupted {
-            let total = processing.total;
-            let done = total.saturating_sub(processing.remaining.len());
-            self.trace_step(processing.action, TraceStep::Interrupted { done, total });
-            paths.push(path);
-        }
-        paths
+        interrupted
+            .into_iter()
+            .map(|(path, processing)| {
+                let step = TraceStep::Interrupted {
+                    done: processing.done(),
+                    total: processing.total,
+                };
+                self.trace_step(processing.action, step);
+                path
+            })
+            .collect()
     }
 
     /// Unlocks the item at `path` and returns how far it got.
@@ -1084,8 +1095,7 @@ impl Catalog {
     ) -> String {
         let processing = self.end_processing(path);
         let title = self.item(path).map_or(path, |item| &item.title);
-        let total = processing.total;
-        let done = total - processing.remaining.len() - processing.skipped.len();
+        let (done, total) = (processing.done(), processing.total);
         let stopped = format!(
             "Processing {title} stopped after {done} of {total} documents: {error}. \
              Process it again to continue"
@@ -1906,6 +1916,18 @@ mod tests {
             traced_processing(&["refused"]).0,
             [Started, Scanned, Failed(FailureReason::Embedder)]
         );
+        assert_eq!(
+            traced_processing(&["a", "unmounted"]),
+            (
+                vec![
+                    Started,
+                    Scanned,
+                    DocumentRegistered,
+                    Failed(FailureReason::MissingDirectory)
+                ],
+                Outcome::Failed
+            )
+        );
 
         // Removing documents, and a scan that fails.
         let mut store = MockStore::empty();
@@ -1957,6 +1979,103 @@ mod tests {
                 .message
                 .starts_with("Stopped by you after 0 of 2 documents")
         );
+    }
+
+    /// Starts and plans processing the item at `path`, which has `names`.
+    fn planned(catalog: &mut Catalog, path: &str, names: &[&'static str]) -> ActionId {
+        catalog.start_processing(path).unwrap();
+        let action = catalog.actions()[0].id;
+        catalog.plan_processing(path, scan(names)).unwrap();
+        action
+    }
+
+    /// Reads and registers the next document of the item at `path`.
+    fn process_one(catalog: &mut Catalog, path: &str) {
+        let Step::Embed(job) = catalog.process_next(path).unwrap() else {
+            panic!("expected embed step");
+        };
+        catalog.finish_document(path, job()).unwrap();
+    }
+
+    fn interruption(catalog: &Catalog, action: ActionId) -> String {
+        let trace = catalog.trace(action).unwrap();
+        let last = trace.events.last().unwrap();
+        assert_eq!(last.kind, TraceKind::Interrupted);
+        assert_eq!(catalog.trace_outcome(action), Some(Outcome::Stopped));
+        without_duration(&last.message).to_owned()
+    }
+
+    /// A message of a step without how long the step took, which is added to it.
+    fn without_duration(message: &str) -> &str {
+        message
+            .rsplit_once(" (")
+            .map_or(message, |(message, _)| message)
+    }
+
+    #[test]
+    fn interruptions_count_the_documents_done_and_not_those_skipped() {
+        let mut store = MockStore::empty();
+        store
+            .add_item(&idle_item("A", "/a"), &Action::example())
+            .unwrap();
+        let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
+        let action = planned(&mut catalog, "/a", &["a", "locked", "m", "n"]);
+        process_one(&mut catalog, "/a");
+        // This one can't be read, so it's skipped rather than done. Documents
+        // are processed in the order of their names.
+        process_one(&mut catalog, "/a");
+        catalog.interrupt_processing();
+        assert_eq!(
+            interruption(&catalog, action),
+            "Stopped by you after 1 of 4 documents"
+        );
+        assert_eq!(
+            catalog.trace(action).unwrap().events.len(),
+            // Started, Scanned, Registered, Skipped and Interrupted.
+            5
+        );
+    }
+
+    #[test]
+    fn each_item_interrupted_at_once_ends_the_trace_of_its_own_job() {
+        let mut store = MockStore::empty();
+        for (title, path) in [("A", "/a"), ("B", "/b")] {
+            store
+                .add_item(&idle_item(title, path), &Action::example())
+                .unwrap();
+        }
+        let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
+        let a = planned(&mut catalog, "/a", &["1", "2", "3"]);
+        let b = planned(&mut catalog, "/b", &["1", "2"]);
+        assert_ne!(a, b);
+        process_one(&mut catalog, "/a");
+        process_one(&mut catalog, "/a");
+        let mut paths = catalog.interrupt_processing();
+        paths.sort();
+        assert_eq!(paths, ["/a", "/b"]);
+        assert_eq!(
+            interruption(&catalog, a),
+            "Stopped by you after 2 of 3 documents"
+        );
+        assert_eq!(
+            interruption(&catalog, b),
+            "Stopped by you after 0 of 2 documents"
+        );
+        // Nothing of one job is in the trace of the other.
+        for action in [a, b] {
+            let trace = catalog.trace(action).unwrap();
+            assert!(trace.events.iter().all(|event| event.action == action));
+        }
+    }
+
+    #[test]
+    fn stopping_before_anything_is_planned_does_not_count_documents() {
+        let mut catalog = empty_catalog();
+        catalog.add_item(idle_item("A", "/a")).unwrap();
+        catalog.start_processing("/a").unwrap();
+        let action = catalog.actions()[0].id;
+        catalog.interrupt_processing();
+        assert_eq!(interruption(&catalog, action), "Stopped by you");
     }
 
     #[test]
@@ -2051,6 +2170,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Fails {
         Documents,
+        Removal,
         Status,
         Trace,
     }
@@ -2108,6 +2228,7 @@ mod tests {
             self.store.add_document(path, document, approach)
         }
         fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
+            self.fail_if(Fails::Removal)?;
             self.store.remove_document(path, name)
         }
         fn api_key(&mut self) -> io::Result<Option<String>> {
@@ -2226,7 +2347,39 @@ mod tests {
             assert_eq!(notification.action, Some(started.id));
             let stored = catalog.store.notifications(None, 10).unwrap();
             assert_eq!(stored, [(*saved).clone()]);
+            // The trace ends with it, as the message is the same.
+            let trace = catalog.trace(started.id).unwrap();
+            let last = trace.events.last().unwrap();
+            assert_eq!(last.kind, TraceKind::Failed(FailureReason::Store));
+            assert_eq!(without_duration(&last.message), error);
+            assert_eq!(catalog.trace_outcome(started.id), Some(Outcome::Failed));
         }
+    }
+
+    #[test]
+    fn a_document_that_cannot_be_removed_ends_the_trace_with_a_store_failure() {
+        use TraceKind::*;
+
+        let mut store = MockStore::empty();
+        store
+            .add_item(&idle_item("A", "/a"), &Action::example())
+            .unwrap();
+        let store = Failing {
+            store,
+            fails: Fails::Removal,
+        };
+        let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
+        process(&mut catalog, "/a", &["a", "z"]).unwrap();
+        catalog.apply_scan("/a", scan(&["a"])).unwrap();
+        let error = process(&mut catalog, "/a", &["a"]).unwrap_err();
+        assert!(error.contains("disk full"), "{error}");
+        // Nothing says it was removed, as it wasn't.
+        assert_eq!(
+            traced(&mut catalog),
+            [Started, Scanned, Failed(FailureReason::Store)]
+        );
+        let action = catalog.actions()[0].id;
+        assert_eq!(catalog.trace_outcome(action), Some(Outcome::Failed));
     }
 
     #[test]

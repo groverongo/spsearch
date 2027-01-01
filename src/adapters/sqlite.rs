@@ -2056,6 +2056,40 @@ mod tests {
     }
 
     #[test]
+    fn only_failed_steps_have_a_reason_and_only_known_names_are_kept() {
+        let mut connection = empty_database();
+        block_on(migrate(&mut connection, Direction::Up)).unwrap();
+        let action = "INSERT INTO actions (kind, name, path, created_at) \
+                      VALUES ('ask', 'cat', NULL, 0)";
+        execute(&mut connection, action).unwrap();
+        let step = |kind: &str, reason: &str| {
+            format!(
+                "INSERT INTO trace_events (action_id, kind, reason, message, created_at) \
+                 VALUES (1, {kind}, {reason}, 'Message', 0)"
+            )
+        };
+        for (kind, reason) in [("'failed'", "'store'"), ("'started'", "NULL")] {
+            execute(&mut connection, step(kind, reason)).unwrap();
+        }
+        for (kind, reason) in [
+            ("'failed'", "NULL"),
+            ("'started'", "'store'"),
+            ("'failed'", "'nonsense'"),
+            ("'nonsense'", "NULL"),
+        ] {
+            let result = execute(&mut connection, step(kind, reason));
+            assert!(result.is_err(), "{kind} with {reason} was kept");
+        }
+        // The same is checked when reading, in case the table was changed.
+        assert!(trace_kind(TraceName::Failed, None).is_err());
+        assert!(trace_kind(TraceName::Started, Some(ReasonName::Store)).is_err());
+        assert_eq!(
+            trace_kind(TraceName::Failed, Some(ReasonName::Embedder)).unwrap(),
+            TraceKind::Failed(FailureReason::Embedder)
+        );
+    }
+
+    #[test]
     fn undoing_the_color_check_keeps_data() {
         const VERSION_BEFORE: i64 = 1;
         let mut store = SqliteStore::in_memory();

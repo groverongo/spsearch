@@ -1,20 +1,19 @@
 //! The page with what the user did. Processing and searches open to show each of
 //! their steps.
 
-use std::rc::Rc;
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ListAlignment, ListState, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, list, prelude::FluentBuilder, px, rgb,
+    AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ListAlignment,
+    ListState, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, list, prelude::FluentBuilder, px, rgb,
 };
-use jiff::{Timestamp, tz::TimeZone};
 
 use super::{
     controls::{
         ICON_SIZE, Icon, LIST_OVERDRAW, ROWS_LEFT_TO_LOAD_MORE, TAB_INDEX, TIME_WIDTH,
-        action_button, alert, counted, local_time, preview, replace_rows, reveal_with_neighbors,
-        table_row, tooltip,
+        action_button, alert, counted, local_time, local_time_as, preview, replace_rows,
+        reveal_with_neighbors, table_row, tooltip,
     },
     theme,
 };
@@ -93,6 +92,11 @@ impl Row {
     }
 }
 
+/// Has the list measure the row at `index` again, as its height changed.
+fn measure_again(list: &ListState, index: usize, row: &Row) {
+    replace_rows(list, index..index + 1, [Some(row.focus.clone())]);
+}
+
 fn describe_kind(kind: ActionKind) -> &'static str {
     match kind {
         ActionKind::CreateItem => "Created item",
@@ -114,12 +118,6 @@ fn describe_outcome(outcome: Outcome) -> (&'static str, u32) {
         Outcome::Stopped => ("Stopped", theme::MUTED_TEXT),
         Outcome::Unfinished => ("Didn't finish", theme::STATUS_IDLE),
     }
-}
-
-/// The time of day in the user's time zone, to the second.
-fn step_time(time: Timestamp) -> String {
-    let time = time.to_zoned(TimeZone::system());
-    time.strftime(STEP_TIME_FORMAT).to_string()
 }
 
 impl Audit {
@@ -149,16 +147,14 @@ impl Audit {
             }
             Ok::<_, String>(catalog.actions().iter().any(|saved| saved.id == action))
         });
-        match found {
-            Ok(true) => {}
-            Ok(false) => {
-                self.load_error = Some(format!("Audit #{} isn't there anymore", action.0).into());
-                return cx.notify();
-            }
-            Err(error) => {
-                self.load_error = Some(error.into());
-                return cx.notify();
-            }
+        let error = match found {
+            Ok(true) => None,
+            Ok(false) => Some(format!("Audit #{} isn't there anymore", action.0)),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = error {
+            self.load_error = Some(error.into());
+            return cx.notify();
         }
         self.update_rows(cx);
         let Some(index) = self.rows.iter().position(|row| row.id == action) else {
@@ -202,26 +198,17 @@ impl Audit {
     /// since they were drawn.
     fn update_traces(&mut self, cx: &App) {
         let catalog = self.catalog.read(cx);
-        for index in 0..self.rows.len() {
-            let row = &self.rows[index];
-            if !row.expanded {
-                continue;
-            }
-            let trace = catalog.trace(row.id);
-            let outcome = catalog.trace_outcome(row.id);
-            let now = trace
-                .zip(outcome)
+        let open = self.rows.iter_mut().enumerate();
+        for (index, row) in open.filter(|(_, row)| row.expanded) {
+            let now = catalog
+                .trace(row.id)
+                .zip(catalog.trace_outcome(row.id))
                 .map(|(trace, outcome)| (trace.events.len(), outcome));
             if now != row.measured {
-                self.rows[index].measured = now;
-                self.measure_again(index);
+                row.measured = now;
+                measure_again(&self.list, index, row);
             }
         }
-    }
-
-    fn measure_again(&self, index: usize) {
-        let focus = self.rows[index].focus.clone();
-        replace_rows(&self.list, index..index + 1, [Some(focus)]);
     }
 
     /// Opens or closes the steps of the row at `index`, loading them first.
@@ -239,14 +226,14 @@ impl Audit {
             let loaded = self.catalog.update(cx, |catalog, _| catalog.load_trace(id));
             self.rows[index].trace_error = loaded.err().map(SharedString::from);
         }
-        self.measure_again(index);
+        measure_again(&self.list, index, &self.rows[index]);
         cx.notify();
     }
 
     fn show_all_steps(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(row) = self.rows.get_mut(index) {
             row.shows_all = true;
-            self.measure_again(index);
+            measure_again(&self.list, index, row);
             cx.notify();
         }
     }
@@ -326,13 +313,8 @@ impl Audit {
                     .aria_expanded(row.expanded)
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::HOVERED)))
+                    // Enter and Space on the focused row count as clicks too.
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.toggle(index, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
             })
             .child(chevron)
             .child(detail(ID_WIDTH).child(id))
@@ -410,23 +392,9 @@ impl Audit {
             .map(|error| div().text_color(rgb(theme::ERROR)).child(error.to_owned()));
 
         let events = &trace.events;
-        let hidden = if row.shows_all {
-            0
-        } else {
-            events.len().saturating_sub(2 * STEPS_AT_EACH_END)
-        };
-        let (first, last) = if hidden == 0 {
-            (&events[..], &events[..0])
-        } else {
-            let (first, rest) = events.split_at(STEPS_AT_EACH_END);
-            (first, &rest[hidden..])
-        };
-        let last_start = events.len() - last.len();
-        let first: Vec<_> = first.iter().enumerate().map(render_step).collect();
-        let last = last.iter().enumerate();
-        let last: Vec<_> = last
-            .map(|(offset, event)| render_step((last_start + offset, event)))
-            .collect();
+        let (first, last) = shown_steps(events.len(), row.shows_all);
+        let hidden = events.len() - first.len() - last.len();
+        let steps = |range: Range<usize>| range.map(|at| render_step(at, &events[at]));
         let show_all = (hidden > 0).then(|| {
             let label = format!("Show {} more", counted(hidden, "step"));
             action_button(("show-all-steps", index), SharedString::from(label))
@@ -436,21 +404,32 @@ impl Audit {
         panel
             .child(summary)
             .children(save_error)
-            .children(first)
+            .children(steps(first))
             .children(show_all.map(|button| div().py_1().child(button)))
-            .children(last)
+            .children(steps(last))
             .into_any_element()
     }
 }
 
+/// Which of the `len` steps of a trace are shown, at its start and at its end.
+/// All of them are, if `shows_all` or there aren't many more than are shown at
+/// each end.
+fn shown_steps(len: usize, shows_all: bool) -> (Range<usize>, Range<usize>) {
+    if shows_all || len <= 2 * STEPS_AT_EACH_END {
+        (0..len, len..len)
+    } else {
+        (0..STEPS_AT_EACH_END, len - STEPS_AT_EACH_END..len)
+    }
+}
+
 /// The step at `index` in its trace.
-fn render_step((index, event): (usize, &TraceEvent)) -> impl IntoElement + use<> {
+fn render_step(index: usize, event: &TraceEvent) -> impl IntoElement + use<> {
     let color = if event.kind.is_problem() {
         theme::ERROR
     } else {
         theme::TEXT
     };
-    let time = step_time(event.created_at);
+    let time = local_time_as(event.created_at, STEP_TIME_FORMAT);
     div()
         .id(("step", index))
         .role(Role::ListItem)
@@ -521,5 +500,25 @@ impl Render for Audit {
                         .child(rows.size_full()),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_traces_show_both_ends_until_all_are_asked_for() {
+        const ENDS: usize = 2 * STEPS_AT_EACH_END;
+        // Nothing is hidden when there is no more than fits at both ends.
+        assert_eq!(shown_steps(0, false), (0..0, 0..0));
+        assert_eq!(shown_steps(ENDS, false), (0..ENDS, ENDS..ENDS));
+        // One more, and the middle is left out.
+        let (first, last) = shown_steps(ENDS + 1, false);
+        assert_eq!(first, 0..STEPS_AT_EACH_END);
+        assert_eq!(last, STEPS_AT_EACH_END + 1..ENDS + 1);
+        assert_eq!(ENDS + 1 - first.len() - last.len(), 1);
+        // Asking for all of them shows all.
+        assert_eq!(shown_steps(500, true), (0..500, 500..500));
     }
 }

@@ -5,7 +5,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use super::{
     ActionId, FailureReason,
-    notification::{documents_text, quote},
+    notification::{counted, quote},
 };
 
 /// What a [`TraceEvent`] is about.
@@ -107,7 +107,8 @@ pub enum TraceStep<'a> {
         reason: FailureReason,
         message: &'a str,
     },
-    /// `done` of `total` documents were registered or removed.
+    /// `done` of `total` documents were registered or removed, not counting
+    /// those that were skipped. `total` is 0 if nothing was planned yet.
     Interrupted {
         done: usize,
         total: usize,
@@ -155,13 +156,13 @@ impl TraceEvent {
                 TraceKind::Scanned,
                 format!(
                     "Scanned: {} to register and {} to remove",
-                    documents_text(to_register),
-                    documents_text(to_remove)
+                    counted(to_register, "document"),
+                    counted(to_remove, "document")
                 ),
             ),
             TraceStep::Registered { name, chunks } => (
                 TraceKind::DocumentRegistered,
-                format!("Registered {name} with {}", chunks_text(chunks)),
+                format!("Registered {name} with {}", counted(chunks, "chunk")),
             ),
             TraceStep::Removed { name } => (TraceKind::DocumentRemoved, format!("Removed {name}")),
             TraceStep::Skipped { name, error } => (
@@ -170,14 +171,20 @@ impl TraceEvent {
             ),
             TraceStep::Finished { documents } => (
                 TraceKind::Finished,
-                format!("Finished. The item has {}", documents_text(documents)),
+                format!("Finished. The item has {}", counted(documents, "document")),
             ),
             TraceStep::Failed { reason, message } => {
                 (TraceKind::Failed(reason), message.to_owned())
             }
+            TraceStep::Interrupted { total: 0, .. } => {
+                (TraceKind::Interrupted, "Stopped by you".into())
+            }
             TraceStep::Interrupted { done, total } => (
                 TraceKind::Interrupted,
-                format!("Stopped by you after {done} of {}", documents_text(total)),
+                format!(
+                    "Stopped by you after {done} of {}",
+                    counted(total, "document")
+                ),
             ),
             TraceStep::QuerySent { text } => {
                 (TraceKind::QuerySent, format!("Sent “{}”", quote(text)))
@@ -186,7 +193,7 @@ impl TraceEvent {
             TraceStep::Compared => (TraceKind::Compared, "Compared it with all documents".into()),
             TraceStep::Selected { documents } => (
                 TraceKind::Selected,
-                format!("Found {}", documents_text(documents)),
+                format!("Found {}", counted(documents, "document")),
             ),
             TraceStep::SearchFailed { error } => {
                 (TraceKind::SearchFailed, format!("Failed: {error}"))
@@ -203,13 +210,6 @@ impl TraceEvent {
             message,
             created_at,
         }
-    }
-}
-
-fn chunks_text(count: usize) -> String {
-    match count {
-        1 => "1 chunk".to_owned(),
-        count => format!("{count} chunks"),
     }
 }
 
