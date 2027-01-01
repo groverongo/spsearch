@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  # No branch filter, as pull requests here are often stacked on other branches.
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch makes the run for the older one useless.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # What the build links to, as in BuildRequires of packaging/spsearch.spec.
+      # Tests open no window, so no display or graphics driver is needed.
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libfontconfig-dev
+
+      # Cargo.toml has a minimum Rust version, which the latest stable meets.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo fmt --check
+
+      # `mock` is a feature, so code behind it is only checked with it on.
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --all-targets --locked --features mock -- -D warnings
+
+      # This includes the test that keeps the layers of the architecture apart.
+      # The tests that send text to Gemini are ignored, so no key is needed.
+      - run: cargo test --locked
+      - run: cargo test --locked --features mock
