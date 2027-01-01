@@ -106,6 +106,8 @@ pub trait Store {
     ) -> io::Result<Vec<SavedNotification>>;
     /// Deletes a notification, if there is one with this id.
     fn remove_notification(&mut self, id: NotificationId) -> io::Result<()>;
+    /// How many notifications there are, loaded or not.
+    fn count_notifications(&mut self) -> io::Result<usize>;
     /// Keeps steps of jobs, all or none of them. Their actions must exist.
     fn add_trace_events(&mut self, events: &[TraceEvent]) -> io::Result<()>;
     /// The steps kept for the job that followed `action`, in the order they

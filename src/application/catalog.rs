@@ -66,6 +66,11 @@ pub struct Catalog {
     notifications: Vec<Rc<SavedNotification>>,
     /// Whether the store may have older ones.
     has_more_notifications: bool,
+    /// How many notifications the Inbox has, loaded or not, if that's known.
+    notification_count: Option<usize>,
+    /// Notifications added since [`Self::take_new_notifications`] was last
+    /// called, starting with the first one.
+    new_notifications: Vec<Rc<SavedNotification>>,
     /// Whether closing the window quits the app instead of keeping it running.
     quit_on_close: bool,
     /// The steps of processing and searches, by the action that started them.
@@ -188,6 +193,8 @@ impl Catalog {
         let query_batch_size = store.query_batch_size()?;
         let query_batch_size = query_batch_size.filter(|size| QUERY_BATCH_SIZES.contains(size));
         let quit_on_close = store.quit_on_close()?.unwrap_or(false);
+        // The Inbox works without it, so this isn't a reason not to start.
+        let notification_count = store.count_notifications().ok();
         Ok(Self {
             items: items.into_iter().map(Rc::new).collect(),
             tags,
@@ -207,6 +214,8 @@ impl Catalog {
             has_more_actions: true,
             notifications: Vec::new(),
             has_more_notifications: true,
+            notification_count,
+            new_notifications: Vec::new(),
             quit_on_close,
             tracer: Tracer::default(),
         })
@@ -535,7 +544,22 @@ impl Catalog {
             .map_err(|error| format!("Couldn't load your inbox: {error}"))?;
         self.has_more_notifications = older.len() == NOTIFICATION_BATCH_SIZE;
         self.notifications.extend(older.into_iter().map(Rc::new));
+        if !self.has_more_notifications {
+            // All are loaded, so they're all there are.
+            self.notification_count = Some(self.notifications.len());
+        }
         Ok(())
+    }
+
+    /// How many notifications the Inbox has, loaded or not, if that's known.
+    pub fn notification_count(&self) -> Option<usize> {
+        self.notification_count
+    }
+
+    /// The notifications added since the last call, starting with the first
+    /// one, to tell the desktop about them.
+    pub fn take_new_notifications(&mut self) -> Vec<Rc<SavedNotification>> {
+        std::mem::take(&mut self.new_notifications)
     }
 
     /// Removes the notification with this `id` from the Inbox for good.
@@ -543,7 +567,15 @@ impl Catalog {
         self.store
             .remove_notification(id)
             .map_err(|error| format!("Couldn't dismiss this notification: {error}"))?;
+        let loaded = self.notifications.len();
         self.notifications.retain(|saved| saved.id != id);
+        self.new_notifications.retain(|saved| saved.id != id);
+        // Only loaded notifications are known to have been there.
+        if self.notifications.len() < loaded
+            && let Some(count) = &mut self.notification_count
+        {
+            *count = count.saturating_sub(1);
+        }
         Ok(())
     }
 
@@ -555,8 +587,12 @@ impl Catalog {
             .store
             .add_notification(&notification)
             .map_err(|error| format!("Couldn't add this to your inbox: {error}"))?;
-        let saved = SavedNotification { id, notification };
-        self.notifications.insert(0, Rc::new(saved));
+        let saved = Rc::new(SavedNotification { id, notification });
+        self.notifications.insert(0, Rc::clone(&saved));
+        self.new_notifications.push(saved);
+        if let Some(count) = &mut self.notification_count {
+            *count += 1;
+        }
         Ok(())
     }
 
@@ -2173,6 +2209,7 @@ mod tests {
         Removal,
         Status,
         Trace,
+        Count,
     }
 
     impl Failing {
@@ -2301,6 +2338,10 @@ mod tests {
         }
         fn remove_notification(&mut self, id: NotificationId) -> io::Result<()> {
             self.store.remove_notification(id)
+        }
+        fn count_notifications(&mut self) -> io::Result<usize> {
+            self.fail_if(Fails::Count)?;
+            self.store.count_notifications()
         }
         fn add_trace_events(&mut self, events: &[TraceEvent]) -> io::Result<()> {
             self.fail_if(Fails::Trace)?;
@@ -2459,6 +2500,69 @@ mod tests {
             .map(|n| (**n).clone())
             .collect();
         assert_eq!(stored, shown);
+    }
+
+    #[test]
+    fn the_notification_count_includes_those_not_loaded() {
+        const SAVED: usize = NOTIFICATION_BATCH_SIZE + 1;
+        let mut store = MockStore::empty();
+        for _ in 0..SAVED {
+            store.add_notification(&Notification::example()).unwrap();
+        }
+        let mut catalog = catalog_from(store);
+        assert_eq!(catalog.notification_count(), Some(SAVED));
+
+        catalog
+            .record_search_failure("cat", None, "offline")
+            .unwrap();
+        assert_eq!(catalog.notification_count(), Some(SAVED + 1));
+        catalog.load_notifications().unwrap();
+        let newest = catalog.notifications()[0].id;
+        catalog.dismiss_notification(newest).unwrap();
+        assert_eq!(catalog.notification_count(), Some(SAVED));
+        // Dismissing one that's gone already changes nothing.
+        catalog.dismiss_notification(newest).unwrap();
+        assert_eq!(catalog.notification_count(), Some(SAVED));
+    }
+
+    #[test]
+    fn an_unknown_notification_count_is_known_once_all_are_loaded() {
+        let store = Failing {
+            store: MockStore::empty(),
+            fails: Fails::Count,
+        };
+        let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
+        assert_eq!(catalog.notification_count(), None);
+        let sent = Timestamp::UNIX_EPOCH;
+        catalog.record_query("cat", sent, &[], None).unwrap();
+        assert_eq!(catalog.notification_count(), None);
+        catalog.load_notifications().unwrap();
+        assert_eq!(catalog.notification_count(), Some(1));
+    }
+
+    #[test]
+    fn new_notifications_are_taken_once_unless_dismissed_first() {
+        let mut catalog = empty_catalog();
+        let sent = Timestamp::UNIX_EPOCH;
+        catalog.record_query("cat", sent, &[], None).unwrap();
+        catalog.record_query("dog", sent, &[], None).unwrap();
+        let messages = |taken: Vec<Rc<SavedNotification>>| -> Vec<String> {
+            let taken = taken.iter();
+            taken
+                .map(|saved| saved.notification.message.clone())
+                .collect()
+        };
+        let taken = messages(catalog.take_new_notifications());
+        assert_eq!(
+            taken,
+            ["Found 0 documents for “cat”", "Found 0 documents for “dog”"]
+        );
+        assert!(catalog.take_new_notifications().is_empty());
+
+        catalog.record_query("bird", sent, &[], None).unwrap();
+        let bird = catalog.notifications()[0].id;
+        catalog.dismiss_notification(bird).unwrap();
+        assert!(catalog.take_new_notifications().is_empty());
     }
 
     #[test]
@@ -2932,6 +3036,9 @@ mod tests {
             fn remove_notification(&mut self, _: NotificationId) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
+            fn count_notifications(&mut self) -> io::Result<usize> {
+                Err(io::Error::other("disk I/O error"))
+            }
             fn add_trace_events(&mut self, _: &[TraceEvent]) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
@@ -2989,6 +3096,7 @@ mod tests {
             assert!(!catalog.is_processing("/idle"));
         }
         assert!(catalog.notifications().is_empty());
+        assert_eq!(catalog.notification_count(), None);
         assert!(catalog.load_notifications().is_err());
         assert!(catalog.has_more_notifications());
         assert!(catalog.dismiss_notification(NotificationId(1)).is_err());
@@ -3130,6 +3238,9 @@ mod tests {
             }
             fn remove_notification(&mut self, _: NotificationId) -> io::Result<()> {
                 Ok(())
+            }
+            fn count_notifications(&mut self) -> io::Result<usize> {
+                Ok(0)
             }
             fn add_trace_events(&mut self, _: &[TraceEvent]) -> io::Result<()> {
                 Ok(())

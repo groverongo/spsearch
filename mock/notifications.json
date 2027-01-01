@@ -1,0 +1,18 @@
+[
+  {
+    "kind": "processed",
+    "message": "Finished processing Design notes. It has 3 documents",
+    "created_at": "2026-12-30T09:15:00Z"
+  },
+  {
+    "kind": "processing_failed",
+    "reason": "embedder",
+    "message": "Processing Quarterly reports stopped: the network is unreachable",
+    "created_at": "2026-12-31T16:40:00Z"
+  },
+  {
+    "kind": "searched",
+    "message": "Found 2 documents for “color palette”",
+    "created_at": "2027-01-01T08:05:00Z"
+  }
+]

@@ -99,6 +99,26 @@ impl Notification {
     }
 }
 
+impl NotificationKind {
+    /// A headline for notifications of this kind, such as on the desktop.
+    pub fn title(self) -> &'static str {
+        match self {
+            NotificationKind::Processed => "Processing finished",
+            NotificationKind::ProcessingFailed(_) => "Processing failed",
+            NotificationKind::Searched => "Search finished",
+            NotificationKind::SearchFailed => "Search failed",
+        }
+    }
+
+    /// Whether it tells about something that went wrong.
+    pub fn is_failure(self) -> bool {
+        matches!(
+            self,
+            NotificationKind::ProcessingFailed(_) | NotificationKind::SearchFailed
+        )
+    }
+}
+
 pub(super) fn counted(count: usize, noun: &str) -> String {
     let plural = if count == 1 { "" } else { "s" };
     format!("{count} {noun}{plural}")
