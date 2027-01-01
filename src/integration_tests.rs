@@ -13,7 +13,8 @@ use crate::{
         ports::{DocumentSource, Embedder, Store},
     },
     domain::{
-        Action, ActionId, Chunk, Color, Document, DocumentMatch, ItemRecord, QueryId, Status, Tag,
+        Action, ActionId, Chunk, Color, Document, DocumentMatch, ItemRecord, Notification,
+        NotificationId, QueryId, Status, Tag,
     },
 };
 
@@ -227,7 +228,7 @@ fn stores_behave_the_same() {
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 35] = [
+    let changes: [(bool, Change); 41] = [
         (
             true,
             Box::new(|store| store.add_tag(&tag("2"), &Action::example()).map(drop)),
@@ -343,6 +344,44 @@ fn stores_behave_the_same() {
             true,
             Box::new(|store| store.add_action(&Action::example()).map(drop)),
         ),
+        (
+            true,
+            Box::new(|store| {
+                let notification = Notification {
+                    action: Some(ActionId(1)),
+                    ..Notification::example()
+                };
+                store.add_notification(&notification).map(drop)
+            }),
+        ),
+        (
+            true,
+            Box::new(|store| store.add_notification(&Notification::example()).map(drop)),
+        ),
+        (
+            true,
+            Box::new(|store| store.remove_notification(NotificationId(2))),
+        ),
+        (
+            true,
+            Box::new(|store| store.remove_notification(NotificationId(99))),
+        ),
+        // Its action must exist.
+        (
+            false,
+            Box::new(|store| {
+                let notification = Notification {
+                    action: Some(ActionId(999)),
+                    ..Notification::example()
+                };
+                store.add_notification(&notification).map(drop)
+            }),
+        ),
+        // It takes the id of the one just removed, as SQLite does.
+        (
+            true,
+            Box::new(|store| store.add_notification(&Notification::example()).map(drop)),
+        ),
     ];
 
     // Chunks are read with another connection, so the database can't be in memory.
@@ -379,6 +418,16 @@ fn stores_behave_the_same() {
             for limit in [1, 10] {
                 let actions = (mock.actions(before, limit), sqlite.actions(before, limit));
                 assert_eq!(actions.0.unwrap(), actions.1.unwrap(), "change {index}");
+            }
+        }
+        for before in [None, Some(NotificationId(2)), Some(NotificationId(1))] {
+            for limit in [1, 10] {
+                let notifications = (
+                    mock.notifications(before, limit),
+                    sqlite.notifications(before, limit),
+                );
+                let (mock, sqlite) = (notifications.0.unwrap(), notifications.1.unwrap());
+                assert_eq!(mock, sqlite, "change {index}");
             }
         }
         for id in [1, 2, 3].map(QueryId) {

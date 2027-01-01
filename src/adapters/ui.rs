@@ -4,6 +4,7 @@ mod ask;
 mod audit;
 mod controls;
 mod history;
+mod inbox;
 mod manage;
 mod results;
 mod settings;
@@ -27,6 +28,7 @@ use crate::application::Catalog;
 use ask::Ask;
 use audit::Audit;
 use history::History;
+use inbox::Inbox;
 use manage::Manage;
 use settings::Settings;
 use sidebar::{Sidebar, SidebarItem, SidebarTrigger};
@@ -49,6 +51,7 @@ const HEADER_PADDING: Pixels = px(8.0);
 enum Page {
     Ask,
     History,
+    Inbox,
     Manage,
     Audit,
     Settings,
@@ -57,12 +60,13 @@ enum Page {
 impl Page {
     const MAIN: [Page; 3] = [Page::Ask, Page::History, Page::Manage];
     /// At the bottom of the sidebar.
-    const FOOTER: [Page; 2] = [Page::Audit, Page::Settings];
+    const FOOTER: [Page; 3] = [Page::Inbox, Page::Audit, Page::Settings];
 
     fn label(self) -> &'static str {
         match self {
             Page::Ask => "Ask",
             Page::History => "History",
+            Page::Inbox => "Inbox",
             Page::Manage => "Manage",
             Page::Audit => "Audit",
             Page::Settings => "Settings",
@@ -73,6 +77,7 @@ impl Page {
         match self {
             Page::Ask => include_bytes!("../../assets/icons/message-circle.svg"),
             Page::History => include_bytes!("../../assets/icons/rotate-ccw-clock.svg"),
+            Page::Inbox => include_bytes!("../../assets/icons/inbox.svg"),
             Page::Manage => include_bytes!("../../assets/icons/settings-2.svg"),
             Page::Audit => include_bytes!("../../assets/icons/scroll-text.svg"),
             Page::Settings => include_bytes!("../../assets/icons/settings.svg"),
@@ -210,6 +215,7 @@ struct Shell {
     sidebar: Entity<Sidebar<Page>>,
     ask: Entity<Ask>,
     history: Entity<History>,
+    inbox: Entity<Inbox>,
     manage: Entity<Manage>,
     audit: Entity<Audit>,
     settings: Entity<Settings>,
@@ -242,6 +248,7 @@ impl Shell {
             sidebar,
             ask: cx.new(|cx| Ask::new(catalog.clone(), cx)),
             history: cx.new(|cx| History::new(catalog.clone(), cx)),
+            inbox: cx.new(|cx| Inbox::new(catalog.clone(), cx)),
             manage: cx.new(|cx| Manage::new(catalog.clone(), processor, window, cx)),
             audit: cx.new(|cx| Audit::new(catalog.clone(), cx)),
             settings: cx.new(|cx| Settings::new(catalog, tray_visible, window, cx)),
@@ -255,6 +262,7 @@ impl Render for Shell {
         let content = match page {
             Page::Ask => self.ask.clone().into_any_element(),
             Page::History => self.history.clone().into_any_element(),
+            Page::Inbox => self.inbox.clone().into_any_element(),
             Page::Manage => self.manage.clone().into_any_element(),
             Page::Audit => self.audit.clone().into_any_element(),
             Page::Settings => self.settings.clone().into_any_element(),

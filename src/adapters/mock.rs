@@ -11,8 +11,8 @@ use serde::Deserialize;
 use crate::{
     application::ports::{ChunksJob, Embedder, SavedChunk, Store},
     domain::{
-        Action, ActionId, Color, Document, DocumentMatch, ItemRecord, QueryId, SavedAction,
-        SavedQuery, Status, Tag,
+        Action, ActionId, Color, Document, DocumentMatch, ItemRecord, Notification, NotificationId,
+        QueryId, SavedAction, SavedNotification, SavedQuery, Status, Tag,
     },
 };
 
@@ -37,6 +37,8 @@ pub struct MockStore {
     quit_on_close: Option<bool>,
     /// Starting with the first one.
     actions: Vec<SavedAction>,
+    /// Starting with the first one.
+    notifications: Vec<SavedNotification>,
 }
 
 /// Each document, by name, with the approach of its embeddings.
@@ -153,6 +155,7 @@ impl MockStore {
             query_batch_size: None,
             quit_on_close: None,
             actions: Vec::new(),
+            notifications: Vec::new(),
         }
     }
 
@@ -170,6 +173,7 @@ impl MockStore {
             query_batch_size: None,
             quit_on_close: None,
             actions: Vec::new(),
+            notifications: Vec::new(),
         }
     }
 
@@ -360,6 +364,40 @@ impl Store for MockStore {
         let actions = self.actions.iter().rev();
         let older = actions.filter(|saved| before.is_none_or(|before| saved.id < before));
         Ok(older.take(limit).cloned().collect())
+    }
+
+    /// Like SQLite, gives the next id after the last one. If the newest
+    /// notification was deleted, its id is given again.
+    fn add_notification(&mut self, notification: &Notification) -> io::Result<NotificationId> {
+        // SQLite has a foreign key for this.
+        let unknown = |action| !self.actions.iter().any(|saved| saved.id == action);
+        if notification.action.is_some_and(unknown) {
+            return Err(io::Error::other(
+                "the action of the notification doesn't exist",
+            ));
+        }
+        let last = self.notifications.last().map_or(0, |saved| saved.id.0);
+        let id = NotificationId(last + 1);
+        self.notifications.push(SavedNotification {
+            id,
+            notification: notification.clone(),
+        });
+        Ok(id)
+    }
+
+    fn notifications(
+        &mut self,
+        before: Option<NotificationId>,
+        limit: usize,
+    ) -> io::Result<Vec<SavedNotification>> {
+        let notifications = self.notifications.iter().rev();
+        let older = notifications.filter(|saved| before.is_none_or(|before| saved.id < before));
+        Ok(older.take(limit).cloned().collect())
+    }
+
+    fn remove_notification(&mut self, id: NotificationId) -> io::Result<()> {
+        self.notifications.retain(|saved| saved.id != id);
+        Ok(())
     }
 
     fn chunks_job(&self, approach: &str) -> ChunksJob {
