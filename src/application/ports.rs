@@ -6,12 +6,12 @@ use std::{collections::HashSet, io, path::Path};
 use jiff::Timestamp;
 
 use crate::domain::{
-    Action, ActionId, Contents, Document, DocumentMatch, ItemRecord, QueryId, ReadError,
-    SavedAction, SavedQuery, Scan, ScanError, Status, Tag,
+    Action, ActionId, Contents, Document, DocumentMatch, ItemRecord, Notification, NotificationId,
+    QueryId, ReadError, SavedAction, SavedNotification, SavedQuery, Scan, ScanError, Status, Tag,
 };
 
 /// Keeps items, their documents with chunks, tags, past queries, what the user
-/// did, and settings.
+/// did, notifications, and settings.
 ///
 /// Changes that take an [`Action`] keep it too. Either both are saved or neither
 /// is.
@@ -94,6 +94,17 @@ pub trait Store {
     /// Up to `limit` actions, starting with the last one added, or with the one
     /// added before `before`.
     fn actions(&mut self, before: Option<ActionId>, limit: usize) -> io::Result<Vec<SavedAction>>;
+    /// Keeps a notification. Its action, if it has one, must exist.
+    fn add_notification(&mut self, notification: &Notification) -> io::Result<NotificationId>;
+    /// Up to `limit` notifications, starting with the last one added, or with the
+    /// one added before `before`.
+    fn notifications(
+        &mut self,
+        before: Option<NotificationId>,
+        limit: usize,
+    ) -> io::Result<Vec<SavedNotification>>;
+    /// Deletes a notification, if there is one with this id.
+    fn remove_notification(&mut self, id: NotificationId) -> io::Result<()>;
     /// Prepares to read all chunks with embeddings made with `approach`, to run
     /// on another thread. The store can be used meanwhile, and it isn't certain
     /// whether changes made since then are included.

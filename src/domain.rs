@@ -10,6 +10,7 @@ mod documents;
 mod filter;
 mod history;
 mod item;
+mod notification;
 mod search;
 mod tag;
 
@@ -19,5 +20,9 @@ pub use documents::{Contents, Document, ReadError, Scan, ScanError, is_document}
 pub use filter::{CreatedRange, ItemFilter};
 pub use history::{DEFAULT_QUERY_BATCH_SIZE, QUERY_BATCH_SIZES, QueryId, SavedQuery};
 pub use item::{ItemRecord, MAX_TAGS, Status, check_details, simplified_path};
+pub use notification::{
+    Event, FailureReason, NOTIFICATION_BATCH_SIZE, Notification, NotificationId, NotificationKind,
+    SavedNotification,
+};
 pub use search::{DEFAULT_RESULT_LIMIT, DocumentMatch, RESULT_LIMITS, Ranking, check_query};
 pub use tag::{Color, Tag};

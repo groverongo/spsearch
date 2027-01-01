@@ -20,8 +20,9 @@ use crate::domain::Chunk;
 use crate::{
     application::ports::{ChunksJob, SavedChunk, Store},
     domain::{
-        Action, ActionId, ActionKind, Color, Document, DocumentMatch, ItemRecord, QueryId,
-        SavedAction, SavedQuery, Status, Tag,
+        Action, ActionId, ActionKind, Color, Document, DocumentMatch, FailureReason, ItemRecord,
+        Notification, NotificationId, NotificationKind, QueryId, SavedAction, SavedNotification,
+        SavedQuery, Status, Tag,
     },
 };
 
@@ -146,6 +147,85 @@ impl From<ActionName> for ActionKind {
             ActionName::Ask => Self::Ask,
         }
     }
+}
+
+/// How the kind of a [`NotificationKind`] is written in the database. Failures
+/// also have a [`ReasonName`].
+#[derive(sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+enum NotificationName {
+    Processed,
+    ProcessingFailed,
+    Searched,
+    SearchFailed,
+}
+
+/// How a [`FailureReason`] is written in the database.
+#[derive(sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+enum ReasonName {
+    Scan,
+    UnreadableDocuments,
+    MissingDirectory,
+    Embedder,
+    Store,
+}
+
+impl From<FailureReason> for ReasonName {
+    fn from(reason: FailureReason) -> Self {
+        match reason {
+            FailureReason::Scan => Self::Scan,
+            FailureReason::UnreadableDocuments => Self::UnreadableDocuments,
+            FailureReason::MissingDirectory => Self::MissingDirectory,
+            FailureReason::Embedder => Self::Embedder,
+            FailureReason::Store => Self::Store,
+        }
+    }
+}
+
+impl From<ReasonName> for FailureReason {
+    fn from(name: ReasonName) -> Self {
+        match name {
+            ReasonName::Scan => Self::Scan,
+            ReasonName::UnreadableDocuments => Self::UnreadableDocuments,
+            ReasonName::MissingDirectory => Self::MissingDirectory,
+            ReasonName::Embedder => Self::Embedder,
+            ReasonName::Store => Self::Store,
+        }
+    }
+}
+
+/// How a [`NotificationKind`] is written in the database.
+fn notification_names(kind: NotificationKind) -> (NotificationName, Option<ReasonName>) {
+    match kind {
+        NotificationKind::Processed => (NotificationName::Processed, None),
+        NotificationKind::ProcessingFailed(reason) => {
+            (NotificationName::ProcessingFailed, Some(reason.into()))
+        }
+        NotificationKind::Searched => (NotificationName::Searched, None),
+        NotificationKind::SearchFailed => (NotificationName::SearchFailed, None),
+    }
+}
+
+/// The reverse of [`notification_names`]. The table makes sure that only failures
+/// have a reason.
+fn notification_kind(
+    name: NotificationName,
+    reason: Option<ReasonName>,
+) -> sqlx::Result<NotificationKind> {
+    Ok(match (name, reason) {
+        (NotificationName::Processed, None) => NotificationKind::Processed,
+        (NotificationName::ProcessingFailed, Some(reason)) => {
+            NotificationKind::ProcessingFailed(reason.into())
+        }
+        (NotificationName::Searched, None) => NotificationKind::Searched,
+        (NotificationName::SearchFailed, None) => NotificationKind::SearchFailed,
+        _ => {
+            return Err(sqlx::Error::Decode(
+                "a notification has a reason only if processing failed".into(),
+            ));
+        }
+    })
 }
 
 impl SqliteStore {
@@ -347,6 +427,25 @@ impl Store for SqliteStore {
 
     fn actions(&mut self, before: Option<ActionId>, limit: usize) -> io::Result<Vec<SavedAction>> {
         block_on(load_actions(&mut self.connection, before, limit)).map_err(io_error)
+    }
+
+    fn add_notification(&mut self, notification: &Notification) -> io::Result<NotificationId> {
+        block_on(insert_notification(&mut self.connection, notification)).map_err(io_error)
+    }
+
+    fn notifications(
+        &mut self,
+        before: Option<NotificationId>,
+        limit: usize,
+    ) -> io::Result<Vec<SavedNotification>> {
+        block_on(load_notifications(&mut self.connection, before, limit)).map_err(io_error)
+    }
+
+    fn remove_notification(&mut self, id: NotificationId) -> io::Result<()> {
+        let removed = query("DELETE FROM notifications WHERE id = ?")
+            .bind(id.0)
+            .execute(&mut self.connection);
+        block_on(removed).map(drop).map_err(io_error)
     }
 
     /// Uses a connection of its own, so that the window doesn't have to wait.
@@ -850,6 +949,64 @@ async fn load_actions(
         .collect()
 }
 
+async fn insert_notification(
+    connection: &mut SqliteConnection,
+    notification: &Notification,
+) -> sqlx::Result<NotificationId> {
+    let (kind, reason) = notification_names(notification.kind);
+    let result = query(
+        "INSERT INTO notifications (kind, reason, message, action_id, created_at)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(kind)
+    .bind(reason)
+    .bind(notification.message.as_str())
+    .bind(notification.action.map(|action| action.0))
+    .bind(nanoseconds(notification.created_at)?)
+    .execute(connection)
+    .await?;
+    Ok(NotificationId(result.last_insert_rowid()))
+}
+
+async fn load_notifications(
+    connection: &mut SqliteConnection,
+    before: Option<NotificationId>,
+    limit: usize,
+) -> sqlx::Result<Vec<SavedNotification>> {
+    type Row = (
+        i64,
+        NotificationName,
+        Option<ReasonName>,
+        String,
+        Option<i64>,
+        i64,
+    );
+    let notifications: Vec<Row> = query_as(
+        "SELECT id, kind, reason, message, action_id, created_at FROM notifications
+         WHERE id < ?
+         ORDER BY id DESC
+         LIMIT ?",
+    )
+    .bind(before.map_or(i64::MAX, |before| before.0))
+    .bind(limit as i64)
+    .fetch_all(connection)
+    .await?;
+    let notifications = notifications.into_iter();
+    notifications
+        .map(|(id, kind, reason, message, action, created_at)| {
+            Ok(SavedNotification {
+                id: NotificationId(id),
+                notification: Notification {
+                    kind: notification_kind(kind, reason)?,
+                    message,
+                    action: action.map(ActionId),
+                    created_at: timestamp(created_at)?,
+                },
+            })
+        })
+        .collect()
+}
+
 fn count(value: i64) -> sqlx::Result<usize> {
     usize::try_from(value).map_err(|error| sqlx::Error::Decode(error.into()))
 }
@@ -1218,6 +1375,53 @@ mod tests {
         drop(store);
         saved.reverse();
         assert_eq!(open().actions(None, 10).unwrap(), saved);
+    }
+
+    #[test]
+    fn notifications_survive_reopening_until_they_are_removed() {
+        use crate::domain::FailureReason::*;
+
+        let directory = tempfile::tempdir().unwrap();
+        let open = || SqliteStore::open_at(directory.path());
+        let kinds = [
+            NotificationKind::Processed,
+            NotificationKind::ProcessingFailed(Scan),
+            NotificationKind::ProcessingFailed(UnreadableDocuments),
+            NotificationKind::ProcessingFailed(MissingDirectory),
+            NotificationKind::ProcessingFailed(Embedder),
+            NotificationKind::ProcessingFailed(Store),
+            NotificationKind::Searched,
+            NotificationKind::SearchFailed,
+        ];
+        let mut store = open();
+        let action = store.add_action(&Action::example()).unwrap();
+        let mut saved: Vec<_> = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                let notification = Notification {
+                    kind,
+                    // Both with and without an action.
+                    action: (index % 2 == 0).then_some(action),
+                    created_at: "2026-12-27T07:21:20.043971094Z".parse().unwrap(),
+                    ..Notification::example()
+                };
+                let id = store.add_notification(&notification).unwrap();
+                SavedNotification { id, notification }
+            })
+            .collect();
+        drop(store);
+        saved.reverse();
+        let mut store = open();
+        assert_eq!(store.notifications(None, 10).unwrap(), saved);
+
+        let removed = saved.remove(1);
+        store.remove_notification(removed.id).unwrap();
+        // Removing it again changes nothing.
+        store.remove_notification(removed.id).unwrap();
+        assert_eq!(store.notifications(None, 10).unwrap(), saved);
+        let older = store.notifications(Some(saved[1].id), 2).unwrap();
+        assert_eq!(older, saved[2..4]);
     }
 
     #[test]

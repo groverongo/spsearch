@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     application::{Catalog, QueryJob},
-    domain::DocumentMatch,
+    domain::{ActionId, DocumentMatch},
 };
 
 /// How much of the window's height the query can take up while it's written.
@@ -48,6 +48,8 @@ enum State {
     Searching {
         query: SharedString,
         sent_at: Timestamp,
+        /// How the audit lists it, if that could be saved.
+        action: Option<ActionId>,
         step: Step,
         /// Dropping it cancels the search.
         _task: Task<()>,
@@ -111,7 +113,13 @@ impl Ask {
             catalog.record_search(&query, sent_at)
         });
         // Searching is still useful if this fails.
-        self.error = recorded.err().map(SharedString::from);
+        let action = match recorded {
+            Ok(action) => Some(action),
+            Err(error) => {
+                self.error = Some(error.into());
+                None
+            }
+        };
         let task = cx.spawn_in(window, async move |this, cx| {
             let found = Self::find(&this, job, cx).await;
             this.update_in(cx, |this, window, cx| this.finish(found, window, cx))
@@ -121,6 +129,7 @@ impl Ask {
         self.state = State::Searching {
             query: query.into(),
             sent_at,
+            action,
             step: Step::Analyzing,
             _task: task,
         };
@@ -170,15 +179,21 @@ impl Ask {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let State::Searching { query, sent_at, .. } = &self.state else {
+        let State::Searching {
+            query,
+            sent_at,
+            action,
+            ..
+        } = &self.state
+        else {
             return;
         };
-        let (query, sent_at) = (query.clone(), *sent_at);
+        let (query, sent_at, action) = (query.clone(), *sent_at, *action);
         match found {
             Ok(found) => {
                 let saved = self.catalog.update(cx, |catalog, cx| {
                     cx.notify();
-                    catalog.record_query(&query, sent_at, &found)
+                    catalog.record_query(&query, sent_at, &found, action)
                 });
                 // The results are still useful if this fails. Otherwise, there
                 // may be an error from when the search started.
@@ -189,7 +204,14 @@ impl Ask {
                 self.state = State::Done { query, results };
             }
             Err(error) => {
-                self.error = Some(error.into());
+                let notified = self.catalog.update(cx, |catalog, cx| {
+                    cx.notify();
+                    catalog.record_search_failure(&query, action, &error)
+                });
+                self.error = Some(match notified {
+                    Ok(()) => error.into(),
+                    Err(notify_error) => format!("{error}. {notify_error}").into(),
+                });
                 self.state = State::Composing;
                 // Unless the user is doing something else by now.
                 if self.focus.contains_focused(window, cx) {

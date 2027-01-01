@@ -14,9 +14,10 @@ use super::ports::{DocumentSource, Embedder, Store};
 use crate::domain::{
     ACTION_BATCH_SIZE, Action, ActionId, ActionKind, Chunk, Color, Contents,
     DEFAULT_PARALLEL_EMBEDS, DEFAULT_QUERY_BATCH_SIZE, DEFAULT_RESULT_LIMIT, Document,
-    DocumentMatch, ItemRecord, PARALLEL_EMBEDS, QUERY_BATCH_SIZES, QueryId, RESULT_LIMITS, Ranking,
-    ReadError, SavedAction, SavedQuery, Scan, ScanError, Status, Tag, check_details, check_query,
-    simplified_path, split,
+    DocumentMatch, Event, FailureReason, ItemRecord, NOTIFICATION_BATCH_SIZE, Notification,
+    NotificationId, PARALLEL_EMBEDS, QUERY_BATCH_SIZES, QueryId, RESULT_LIMITS, Ranking, ReadError,
+    SavedAction, SavedNotification, SavedQuery, Scan, ScanError, Status, Tag, check_details,
+    check_query, simplified_path, split,
 };
 
 /// All items, and all tags they can have.
@@ -57,6 +58,11 @@ pub struct Catalog {
     actions: Vec<Rc<SavedAction>>,
     /// Whether the store may have older ones.
     has_more_actions: bool,
+    /// The notifications in the Inbox, as far as they're loaded, starting with
+    /// the last one.
+    notifications: Vec<Rc<SavedNotification>>,
+    /// Whether the store may have older ones.
+    has_more_notifications: bool,
     /// Whether closing the window quits the app instead of keeping it running.
     quit_on_close: bool,
 }
@@ -99,6 +105,8 @@ struct Processing {
     total: usize,
     /// Why some documents couldn't be read. They're left for the next time.
     skipped: Vec<String>,
+    /// The action of the user who started it, which notifications refer to.
+    action: Option<ActionId>,
 }
 
 impl Processing {
@@ -184,6 +192,8 @@ impl Catalog {
             query_batch_size: query_batch_size.unwrap_or(DEFAULT_QUERY_BATCH_SIZE),
             actions: Vec::new(),
             has_more_actions: true,
+            notifications: Vec::new(),
+            has_more_notifications: true,
             quit_on_close,
         })
     }
@@ -329,25 +339,42 @@ impl Catalog {
         Ok(())
     }
 
-    /// Saves a finished search in the history. The query was sent at `created_at`.
+    /// Saves a finished search in the history, and tells about it in the Inbox.
+    /// The query was sent at `created_at`, as `action` in the audit.
     pub fn record_query(
         &mut self,
         text: &str,
         created_at: Timestamp,
         found: &[DocumentMatch],
+        action: Option<ActionId>,
     ) -> Result<(), String> {
-        let id = self
+        let saved = self
             .store
             .add_query(text, created_at, found)
-            .map_err(|error| format!("Couldn't save your request in the history: {error}"))?;
-        let query = SavedQuery {
-            id,
-            text: text.to_owned(),
-            created_at,
-            document_count: found.len(),
-        };
-        self.history.insert(0, Rc::new(query));
-        Ok(())
+            .map_err(|error| format!("Couldn't save your request in the history: {error}"));
+        if let Ok(id) = saved {
+            let query = SavedQuery {
+                id,
+                text: text.to_owned(),
+                created_at,
+                document_count: found.len(),
+            };
+            self.history.insert(0, Rc::new(query));
+        }
+        let found = found.len();
+        let notified = self.notify(Event::Searched { text, found }, action);
+        both(saved.map(drop), notified)
+    }
+
+    /// Tells in the Inbox that the search for `text`, sent as `action`, failed
+    /// with `error`. Cancelled searches aren't failures.
+    pub fn record_search_failure(
+        &mut self,
+        text: &str,
+        action: Option<ActionId>,
+        error: &str,
+    ) -> Result<(), String> {
+        self.notify(Event::SearchFailed { text, error }, action)
     }
 
     /// The documents that a past query found, as they were then.
@@ -398,8 +425,9 @@ impl Catalog {
     }
 
     /// Keeps that the user sent a query at `created_at`, even if the search fails
-    /// or is cancelled later. [`Self::record_query`] saves what it finds.
-    pub fn record_search(&mut self, text: &str, created_at: Timestamp) -> Result<(), String> {
+    /// or is cancelled later. [`Self::record_query`] saves what it finds, and
+    /// refers to the returned action.
+    pub fn record_search(&mut self, text: &str, created_at: Timestamp) -> Result<ActionId, String> {
         self.record_action(Action {
             kind: ActionKind::Ask,
             name: text.to_owned(),
@@ -410,10 +438,74 @@ impl Catalog {
     }
 
     /// Saves an action that changes nothing else in the store.
-    fn record_action(&mut self, action: Action) -> io::Result<()> {
+    fn record_action(&mut self, action: Action) -> io::Result<ActionId> {
         let id = self.store.add_action(&action)?;
         self.show_action(id, action);
+        Ok(id)
+    }
+
+    /// The notifications in the Inbox, as far as they're loaded, starting with the
+    /// last one. New ones are added at the start, and
+    /// [`Self::load_notifications`] adds older ones at the end.
+    pub fn notifications(&self) -> &[Rc<SavedNotification>] {
+        &self.notifications
+    }
+
+    /// Whether [`Self::load_notifications`] may find older notifications.
+    pub fn has_more_notifications(&self) -> bool {
+        self.has_more_notifications
+    }
+
+    /// Loads the next few notifications.
+    pub fn load_notifications(&mut self) -> Result<(), String> {
+        let last = self.notifications.last().map(|saved| saved.id);
+        let older = self
+            .store
+            .notifications(last, NOTIFICATION_BATCH_SIZE)
+            .map_err(|error| format!("Couldn't load your inbox: {error}"))?;
+        self.has_more_notifications = older.len() == NOTIFICATION_BATCH_SIZE;
+        self.notifications.extend(older.into_iter().map(Rc::new));
         Ok(())
+    }
+
+    /// Removes the notification with this `id` from the Inbox for good.
+    pub fn dismiss_notification(&mut self, id: NotificationId) -> Result<(), String> {
+        self.store
+            .remove_notification(id)
+            .map_err(|error| format!("Couldn't dismiss this notification: {error}"))?;
+        self.notifications.retain(|saved| saved.id != id);
+        Ok(())
+    }
+
+    /// Saves a notification about `event`, which followed `action`, and adds it
+    /// to those loaded.
+    fn notify(&mut self, event: Event, action: Option<ActionId>) -> Result<(), String> {
+        let notification = Notification::from_event(event, action, Timestamp::now());
+        let id = self
+            .store
+            .add_notification(&notification)
+            .map_err(|error| format!("Couldn't add this to your inbox: {error}"))?;
+        let saved = SavedNotification { id, notification };
+        self.notifications.insert(0, Rc::new(saved));
+        Ok(())
+    }
+
+    /// Tells in the Inbox that processing failed with the message `error`, and
+    /// returns that message, with why the notification failed, if it did.
+    fn notify_failure(
+        &mut self,
+        action: Option<ActionId>,
+        reason: FailureReason,
+        error: String,
+    ) -> String {
+        let event = Event::ProcessingFailed {
+            reason,
+            message: &error,
+        };
+        match self.notify(event, action) {
+            Ok(()) => error,
+            Err(notify_error) => format!("{error}. {notify_error}"),
+        }
     }
 
     /// Adds an action that was just saved to those loaded.
@@ -703,7 +795,8 @@ impl Catalog {
         let processing = Processing {
             total: remaining.len(),
             remaining,
-            skipped: Vec::new(),
+            // Processing it keeps the action it started with.
+            ..Processing::default()
         };
         // Another instance may have changed them.
         if item.document_count != registered.len() {
@@ -723,10 +816,14 @@ impl Catalog {
         let action = item_action(ActionKind::StartProcessing, item);
         let couldnt_start = format!("Couldn't start processing {}", item.title);
         // This comes first, so that the item isn't locked if it fails.
-        self.record_action(action)
+        let action = self
+            .record_action(action)
             .map_err(|error| format!("{couldnt_start}: {error}"))?;
-        self.processing
-            .insert(path.to_owned(), Processing::default());
+        let processing = Processing {
+            action: Some(action),
+            ..Processing::default()
+        };
+        self.processing.insert(path.to_owned(), processing);
         Ok(())
     }
 
@@ -737,18 +834,32 @@ impl Catalog {
         path: &str,
         scan: Result<Scan, ScanError>,
     ) -> Result<(), String> {
-        let planned = self.compare(path, scan).and_then(|compared| {
-            let title = &find_item(&mut self.items, path)?.title;
-            compared.map_err(|error| format!("Couldn't process {title}: {error}"))
-        });
+        let action = self.processing.get(path).and_then(|started| started.action);
+        let store_failed = |error| (FailureReason::Store, error);
+        let planned = self
+            .compare(path, scan)
+            .map_err(store_failed)
+            .and_then(|compared| {
+                let title = &find_item(&mut self.items, path)
+                    .map_err(store_failed)?
+                    .title;
+                compared.map_err(|error| {
+                    let error = format!("Couldn't process {title}: {error}");
+                    (FailureReason::Scan, error)
+                })
+            });
         match planned {
             Ok(processing) => {
+                let processing = Processing {
+                    action,
+                    ..processing
+                };
                 self.processing.insert(path.to_owned(), processing);
                 Ok(())
             }
-            Err(error) => {
+            Err((reason, error)) => {
                 self.end_processing(path);
-                Err(error)
+                Err(self.notify_failure(action, reason, error))
             }
         }
     }
@@ -800,11 +911,11 @@ impl Catalog {
                 Ok(())
             }
             Err(EmbedError::Read(ReadError::Directory(error))) => {
-                Err(self.stop_processing(path, error))
+                Err(self.stop_processing(path, FailureReason::MissingDirectory, error))
             }
             Err(EmbedError::Embedder(error)) => {
                 let error = format!("Couldn't embed {name}: {error}");
-                Err(self.stop_processing(path, error))
+                Err(self.stop_processing(path, FailureReason::Embedder, error))
             }
         }
     }
@@ -813,7 +924,7 @@ impl Catalog {
     /// if it was `saved`.
     fn finish_change(&mut self, path: &str, saved: io::Result<()>) -> Result<(), String> {
         if let Err(error) = saved {
-            return Err(self.stop_processing(path, error));
+            return Err(self.stop_processing(path, FailureReason::Store, error));
         }
         let item = find_item(&mut self.items, path)?;
         let processing = self.processing.get_mut(path);
@@ -840,18 +951,31 @@ impl Catalog {
     }
 
     /// Unlocks the item at `path`, and enables it if no documents were skipped.
+    /// Either way, tells about it in the Inbox.
     fn finish_processing(&mut self, path: &str) -> Result<(), String> {
         let processing = self.end_processing(path);
-        let title = &find_item(&mut self.items, path)?.title;
-        match processing.describe_skipped(title) {
-            Some(message) => Err(message),
-            None => self.set_status(path, Status::Enabled, None),
+        let action = processing.action;
+        let title = find_item(&mut self.items, path)?.title.clone();
+        if let Some(message) = processing.describe_skipped(&title) {
+            let reason = FailureReason::UnreadableDocuments;
+            return Err(self.notify_failure(action, reason, message));
         }
+        if let Err(error) = self.set_status(path, Status::Enabled, None) {
+            return Err(self.notify_failure(action, FailureReason::Store, error));
+        }
+        let documents = self.item(path).map_or(0, |item| item.document_count);
+        let title = &title;
+        self.notify(Event::Processed { title, documents }, action)
     }
 
     /// Unlocks the item at `path`, which stays idle, and returns a message about
-    /// the `error` and the documents skipped before.
-    fn stop_processing(&mut self, path: &str, error: impl Display) -> String {
+    /// the `error` and the documents skipped before. It's also in the Inbox.
+    fn stop_processing(
+        &mut self,
+        path: &str,
+        reason: FailureReason,
+        error: impl Display,
+    ) -> String {
         let processing = self.end_processing(path);
         let title = self.item(path).map_or(path, |item| &item.title);
         let total = processing.total;
@@ -860,10 +984,11 @@ impl Catalog {
             "Processing {title} stopped after {done} of {total} documents: {error}. \
              Process it again to continue"
         );
-        match processing.describe_skipped(title) {
+        let message = match processing.describe_skipped(title) {
             Some(skipped) => format!("{stopped}. {skipped}"),
             None => stopped,
-        }
+        };
+        self.notify_failure(processing.action, reason, message)
     }
 
     fn check_unlocked(&self, path: &str) -> Result<(), String> {
@@ -968,6 +1093,15 @@ impl Catalog {
 }
 
 /// What the user is doing to `item` now.
+/// Fails if either failed, with the messages of both.
+fn both(first: Result<(), String>, second: Result<(), String>) -> Result<(), String> {
+    match (first, second) {
+        (Err(first), Err(second)) => Err(format!("{first}. {second}")),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
 fn item_action(kind: ActionKind, item: &ItemRecord) -> Action {
     Action {
         kind,
@@ -1551,6 +1685,144 @@ mod tests {
     }
 
     #[test]
+    fn processing_tells_the_inbox_how_it_ended_and_which_action_started_it() {
+        use crate::domain::NotificationKind::{self, ProcessingFailed};
+
+        let notified = |names: &[&'static str]| {
+            let mut store = MockStore::empty();
+            store
+                .add_item(&idle_item("A", "/a"), &Action::example())
+                .unwrap();
+            let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
+            let result = process(&mut catalog, "/a", names);
+            let started = catalog.actions()[0].clone();
+            assert_eq!(started.action.kind, ActionKind::StartProcessing);
+            let [saved] = catalog.notifications() else {
+                panic!("there should be exactly one notification");
+            };
+            let saved = Rc::clone(saved);
+            let notification = &saved.notification;
+            assert_eq!(notification.action, Some(started.id));
+            if let Err(error) = result {
+                assert_eq!(notification.message, error);
+            }
+            let stored = catalog.store.notifications(None, 10).unwrap();
+            assert_eq!(stored, [(*saved).clone()]);
+            (notification.kind, notification.message.clone())
+        };
+        let processed = (
+            NotificationKind::Processed,
+            "Finished processing A. It has 2 documents".to_owned(),
+        );
+        assert_eq!(notified(&["a", "z"]), processed);
+        let reason = |names| notified(names).0;
+        use FailureReason::*;
+        assert_eq!(
+            reason(&["a", "locked"]),
+            ProcessingFailed(UnreadableDocuments)
+        );
+        assert_eq!(reason(&["a", "refused"]), ProcessingFailed(Embedder));
+        assert_eq!(
+            reason(&["a", "unmounted"]),
+            ProcessingFailed(MissingDirectory)
+        );
+
+        let mut catalog = empty_catalog();
+        catalog.add_item(idle_item("A", "/a")).unwrap();
+        catalog.start_processing("/a").unwrap();
+        let unmounted = Err(ScanError::NotMounted("/mnt".into()));
+        let error = catalog.plan_processing("/a", unmounted).unwrap_err();
+        let notification = &catalog.notifications()[0].notification;
+        assert_eq!(notification.kind, ProcessingFailed(Scan));
+        assert_eq!(notification.message, error);
+        assert_eq!(notification.action, Some(catalog.actions()[0].id));
+
+        // Stopping isn't a failure, as the user did it.
+        catalog.start_processing("/a").unwrap();
+        catalog.interrupt_processing();
+        assert_eq!(catalog.notifications().len(), 1);
+    }
+
+    #[test]
+    fn searches_tell_the_inbox_what_they_found_or_why_they_failed() {
+        use crate::domain::NotificationKind;
+
+        let mut catalog = empty_catalog();
+        let sent = Timestamp::UNIX_EPOCH;
+        let cat = catalog.record_search("cat", sent).unwrap();
+        catalog.record_query("cat", sent, &[], Some(cat)).unwrap();
+        let dog = catalog.record_search("dog", sent).unwrap();
+        catalog
+            .record_search_failure("dog", Some(dog), "offline")
+            .unwrap();
+        let notifications: Vec<_> = catalog
+            .notifications()
+            .iter()
+            .map(|saved| {
+                let notification = &saved.notification;
+                (
+                    notification.kind,
+                    notification.message.as_str(),
+                    notification.action,
+                )
+            })
+            .collect();
+        let expected = [
+            (
+                NotificationKind::SearchFailed,
+                "The search for “dog” failed: offline",
+                Some(dog),
+            ),
+            (
+                NotificationKind::Searched,
+                "Found 0 documents for “cat”",
+                Some(cat),
+            ),
+        ];
+        assert_eq!(notifications, expected);
+    }
+
+    #[test]
+    fn dismissed_notifications_are_gone_for_good() {
+        const SAVED: usize = 2 * NOTIFICATION_BATCH_SIZE;
+        let mut store = MockStore::empty();
+        for _ in 0..SAVED {
+            store.add_notification(&Notification::example()).unwrap();
+        }
+        let mut catalog = catalog_from(store);
+        // Notifications can come before anything is loaded, and in between.
+        let sent = Timestamp::UNIX_EPOCH;
+        catalog
+            .record_search_failure("cat", None, "offline")
+            .unwrap();
+        catalog.load_notifications().unwrap();
+        catalog.record_query("dog", sent, &[], None).unwrap();
+        assert_eq!(catalog.notifications().len(), NOTIFICATION_BATCH_SIZE + 2);
+        while catalog.has_more_notifications() {
+            catalog.load_notifications().unwrap();
+        }
+        let ids = catalog.notifications().iter().map(|saved| saved.id.0);
+        let expected = (1..=SAVED as i64 + 2).rev();
+        assert_eq!(ids.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+
+        let dismissed = NotificationId(SAVED as i64);
+        catalog.dismiss_notification(dismissed).unwrap();
+        assert!(
+            catalog
+                .notifications()
+                .iter()
+                .all(|saved| saved.id != dismissed)
+        );
+        let stored = catalog.store.notifications(None, SAVED + 2).unwrap();
+        let shown: Vec<_> = catalog
+            .notifications()
+            .iter()
+            .map(|n| (**n).clone())
+            .collect();
+        assert_eq!(stored, shown);
+    }
+
+    #[test]
     fn chunks_are_embedded_with_the_name_of_their_document() {
         /// Embeds each text as its length.
         struct Titled(String);
@@ -1804,10 +2076,10 @@ mod tests {
         assert!(catalog.history().is_empty());
 
         // Queries can be added before anything is loaded, and in between.
-        catalog.record_query("20", sent, &[]).unwrap();
+        catalog.record_query("20", sent, &[], None).unwrap();
         assert_eq!(texts(&catalog), [20]);
         catalog.load_history().unwrap();
-        catalog.record_query("21", sent, &[]).unwrap();
+        catalog.record_query("21", sent, &[], None).unwrap();
         assert_eq!(texts(&catalog), (10..=21).rev().collect::<Vec<_>>());
         assert!(catalog.has_more_history());
         while catalog.has_more_history() {
@@ -1826,7 +2098,7 @@ mod tests {
         let found = ranking.select(catalog.result_limit());
         assert_eq!(found.len(), 2);
         let sent = Timestamp::UNIX_EPOCH;
-        catalog.record_query("cat", sent, &found).unwrap();
+        catalog.record_query("cat", sent, &found, None).unwrap();
         catalog.toggle_disabled("/a").unwrap();
 
         let query = Rc::clone(&catalog.history()[0]);
@@ -1856,7 +2128,7 @@ mod tests {
         catalog.toggle_disabled("/a").unwrap();
         catalog.toggle_disabled("/a").unwrap();
         catalog.record_search("cat", sent).unwrap();
-        catalog.record_query("cat", sent, &[]).unwrap();
+        catalog.record_query("cat", sent, &[], None).unwrap();
 
         // None of these change anything.
         assert!(catalog.add_tag(tag("rust")).is_err());
@@ -2008,6 +2280,19 @@ mod tests {
             fn actions(&mut self, _: Option<ActionId>, _: usize) -> io::Result<Vec<SavedAction>> {
                 Err(io::Error::other("disk I/O error"))
             }
+            fn add_notification(&mut self, _: &Notification) -> io::Result<NotificationId> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn notifications(
+                &mut self,
+                _: Option<NotificationId>,
+                _: usize,
+            ) -> io::Result<Vec<SavedNotification>> {
+                Err(io::Error::other("disk I/O error"))
+            }
+            fn remove_notification(&mut self, _: NotificationId) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
             fn chunks_job(&self, _: &str) -> ChunksJob {
                 Box::new(|_| Err(io::Error::other("disk I/O error")))
             }
@@ -2033,7 +2318,7 @@ mod tests {
         assert!(catalog.set_quit_on_close(true).is_err());
         assert!(!catalog.quit_on_close());
         let sent = Timestamp::UNIX_EPOCH;
-        assert!(catalog.record_query("cat", sent, &[]).is_err());
+        assert!(catalog.record_query("cat", sent, &[], None).is_err());
         assert!(catalog.load_history().is_err());
         assert!(catalog.history().is_empty());
         // So it can be tried again.
@@ -2051,9 +2336,17 @@ mod tests {
         let unchanged = catalog.edit_item("/saved", "Saved".into(), Vec::new());
         assert!(unchanged.is_ok());
         for names in [&[][..], &["1", "2"]] {
-            assert!(process(&mut catalog, "/idle", names).is_err());
+            let error = process(&mut catalog, "/idle", names).unwrap_err();
+            assert!(
+                error.ends_with("Couldn't add this to your inbox: no storage space"),
+                "{error}"
+            );
             assert!(!catalog.is_processing("/idle"));
         }
+        assert!(catalog.notifications().is_empty());
+        assert!(catalog.load_notifications().is_err());
+        assert!(catalog.has_more_notifications());
+        assert!(catalog.dismiss_notification(NotificationId(1)).is_err());
         // What is left to do is still known.
         let pending = catalog.check("/idle").unwrap().clone().unwrap();
         assert_eq!(pending.new, 2);
@@ -2179,6 +2472,19 @@ mod tests {
             }
             fn actions(&mut self, _: Option<ActionId>, _: usize) -> io::Result<Vec<SavedAction>> {
                 Err(io::Error::other("disk I/O error"))
+            }
+            fn add_notification(&mut self, _: &Notification) -> io::Result<NotificationId> {
+                Ok(NotificationId(1))
+            }
+            fn notifications(
+                &mut self,
+                _: Option<NotificationId>,
+                _: usize,
+            ) -> io::Result<Vec<SavedNotification>> {
+                Ok(Vec::new())
+            }
+            fn remove_notification(&mut self, _: NotificationId) -> io::Result<()> {
+                Ok(())
             }
             fn chunks_job(&self, _: &str) -> ChunksJob {
                 Box::new(|_| Err(io::Error::other("disk I/O error")))
