@@ -4,7 +4,7 @@ use jiff::Timestamp;
 pub const ACTION_BATCH_SIZE: usize = 50;
 
 /// Identifies a [`SavedAction`]. Later actions have higher ones.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ActionId(pub i64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
