@@ -4,9 +4,9 @@
 use std::{collections::HashSet, iter, rc::Rc};
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ListAlignment,
-    ListState, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, list, prelude::FluentBuilder, px, rgb,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
+    ListAlignment, ListState, ParentElement, Render, Role, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, list, prelude::FluentBuilder, px, rgb,
 };
 
 use super::{
@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     application::Catalog,
-    domain::{NotificationId, NotificationKind, SavedNotification},
+    domain::{ActionId, NotificationId, NotificationKind, SavedNotification},
 };
 
 const PROCESSED_ICON: &[u8] = include_bytes!("../../../assets/icons/folder-check.svg");
@@ -42,12 +42,17 @@ pub struct Inbox {
     last_focus: Option<FocusHandle>,
 }
 
+/// Asks for the Audit page to show the steps of this action.
+pub struct OpenAudit(pub ActionId);
+
+impl EventEmitter<OpenAudit> for Inbox {}
+
 struct Row {
     id: NotificationId,
     kind: NotificationKind,
     message: SharedString,
-    /// Where the audit lists what led to it, if it knows.
-    audit: Option<SharedString>,
+    /// The action that led to it, if it knows, which the audit lists.
+    action: Option<ActionId>,
     time: SharedString,
     /// Lets the keyboard go through the list, and reach the dismiss button.
     focus: FocusHandle,
@@ -60,9 +65,7 @@ impl Row {
             id: saved.id,
             kind: notification.kind,
             message: notification.message.clone().into(),
-            audit: notification
-                .action
-                .map(|action| format!("Audit #{}", action.0).into()),
+            action: notification.action,
             time: local_time(notification.created_at).into(),
             focus: cx.focus_handle().tab_index(TAB_INDEX).tab_stop(true),
         }
@@ -202,11 +205,24 @@ impl Inbox {
             return div().into_any_element();
         };
         let (kind, icon, color) = describe_kind(row.kind);
-        let audit = row.audit.clone().unwrap_or_default();
-        let description = match &row.audit {
+        let audit = row.action.map(|action| format!("Audit #{}", action.0));
+        let description = match &audit {
             Some(audit) => format!("{audit}. {}", row.time),
             None => row.time.to_string(),
         };
+        let audit_link = row.action.zip(audit).map(|(action, audit)| {
+            div()
+                .id(("open-audit", index))
+                .role(Role::Link)
+                .aria_label(format!("Open {audit} with its steps"))
+                .tab_index(TAB_INDEX)
+                .cursor_pointer()
+                .text_color(rgb(theme::ACCENT))
+                .hover(|style| style.underline())
+                .focus_visible(|style| style.underline())
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenAudit(action))))
+                .child(audit)
+        });
         let id = row.id;
         let dismiss_label = SharedString::from("Dismiss");
         let dismiss = icon_button(("dismiss", index), DISMISS_ICON, dismiss_label.clone())
@@ -220,7 +236,7 @@ impl Inbox {
             .child(Icon::new(icon, color))
             .child(row_text(
                 div().child(row.message.clone()),
-                audit,
+                div().children(audit_link),
                 row.time.clone(),
             ))
             .child(dismiss)
