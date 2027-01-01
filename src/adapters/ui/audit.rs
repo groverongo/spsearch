@@ -1,29 +1,43 @@
-//! The page with what the user did.
+//! The page with what the user did. Processing and searches open to show each of
+//! their steps.
 
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ListAlignment,
-    ListState, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, list, prelude::FluentBuilder, px, rgb,
+    AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ListAlignment, ListState, ParentElement, Render, Role, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, list, prelude::FluentBuilder, px, rgb,
 };
+use jiff::{Timestamp, tz::TimeZone};
 
 use super::{
     controls::{
-        LIST_OVERDRAW, ROWS_LEFT_TO_LOAD_MORE, TAB_INDEX, TIME_WIDTH, action_button, alert,
-        local_time, preview, replace_rows, reveal_with_neighbors, table_row, tooltip,
+        ICON_SIZE, Icon, LIST_OVERDRAW, ROWS_LEFT_TO_LOAD_MORE, TAB_INDEX, TIME_WIDTH,
+        action_button, alert, counted, local_time, preview, replace_rows, reveal_with_neighbors,
+        table_row, tooltip,
     },
     theme,
 };
 use crate::{
     application::Catalog,
-    domain::{ActionId, ActionKind, SavedAction},
+    domain::{ActionId, ActionKind, Outcome, SavedAction, TraceEvent, describe_duration},
 };
 
 /// Both are fixed, so that they line up in all rows. This fits "#99999".
 const ID_WIDTH: f32 = 56.0;
 /// Fits "Started processing".
 const KIND_WIDTH: f32 = 136.0;
+/// Lines the steps up with the kind of the action, past the chevron and the id.
+const TRACE_INDENT: f32 = ICON_SIZE + ID_WIDTH;
+/// Fits "23:59:59".
+const STEP_TIME_WIDTH: f32 = 72.0;
+const STEP_TIME_FORMAT: &str = "%H:%M:%S";
+/// How many steps are shown at each end of a long trace until the user asks
+/// for all of them, as the list draws each row in one piece.
+const STEPS_AT_EACH_END: usize = 20;
+const COLLAPSED_ICON: &[u8] = include_bytes!("../../../assets/icons/chevron-right.svg");
+const EXPANDED_ICON: &[u8] = include_bytes!("../../../assets/icons/chevron-down.svg");
+const RUNNING_ICON: &[u8] = include_bytes!("../../../assets/icons/loader-circle.svg");
 
 pub struct Audit {
     catalog: Entity<Catalog>,
@@ -46,8 +60,18 @@ struct Row {
     name: SharedString,
     path: Option<SharedString>,
     time: SharedString,
-    /// Lets the keyboard scroll the list. There is nothing to open.
+    /// Lets the keyboard scroll the list, and open the steps of the job.
     focus: FocusHandle,
+    /// Whether the action started a job with steps to show.
+    traced: bool,
+    expanded: bool,
+    /// Whether all steps are shown, rather than those at both ends.
+    shows_all: bool,
+    /// How many steps there were, and how it went, when the row was last
+    /// measured. The list has to measure it again when they change.
+    measured: Option<(usize, Outcome)>,
+    /// Why its steps couldn't be loaded.
+    trace_error: Option<SharedString>,
 }
 
 impl Row {
@@ -60,6 +84,11 @@ impl Row {
             path: action.path.as_ref().map(SharedString::from),
             time: local_time(action.created_at).into(),
             focus: cx.focus_handle().tab_index(TAB_INDEX).tab_stop(true),
+            traced: matches!(action.kind, ActionKind::StartProcessing | ActionKind::Ask),
+            expanded: false,
+            shows_all: false,
+            measured: None,
+            trace_error: None,
         }
     }
 }
@@ -76,6 +105,23 @@ fn describe_kind(kind: ActionKind) -> &'static str {
     }
 }
 
+/// How the outcome of a job is told, and its color.
+fn describe_outcome(outcome: Outcome) -> (&'static str, u32) {
+    match outcome {
+        Outcome::Running => ("Running", theme::STATUS_IDLE),
+        Outcome::Succeeded => ("Succeeded", theme::STATUS_ENABLED),
+        Outcome::Failed => ("Failed", theme::ERROR),
+        Outcome::Stopped => ("Stopped", theme::MUTED_TEXT),
+        Outcome::Unfinished => ("Didn't finish", theme::STATUS_IDLE),
+    }
+}
+
+/// The time of day in the user's time zone, to the second.
+fn step_time(time: Timestamp) -> String {
+    let time = time.to_zoned(TimeZone::system());
+    time.strftime(STEP_TIME_FORMAT).to_string()
+}
+
 impl Audit {
     pub fn new(catalog: Entity<Catalog>, cx: &mut Context<Self>) -> Self {
         cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
@@ -87,6 +133,43 @@ impl Audit {
             is_loading: false,
             last_focus: None,
         }
+    }
+
+    /// Opens the steps of `action`, loading older actions until it's found,
+    /// and moves the focus to it.
+    pub fn reveal(&mut self, action: ActionId, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.catalog.update(cx, |catalog, cx| {
+            cx.notify();
+            // Actions come with the last one first, so none is left to find
+            // once one before it is loaded.
+            while catalog.actions().last().is_none_or(|last| last.id > action)
+                && catalog.has_more_actions()
+            {
+                catalog.load_actions()?;
+            }
+            Ok::<_, String>(catalog.actions().iter().any(|saved| saved.id == action))
+        });
+        match found {
+            Ok(true) => {}
+            Ok(false) => {
+                self.load_error = Some(format!("Audit #{} isn't there anymore", action.0).into());
+                return cx.notify();
+            }
+            Err(error) => {
+                self.load_error = Some(error.into());
+                return cx.notify();
+            }
+        }
+        self.update_rows(cx);
+        let Some(index) = self.rows.iter().position(|row| row.id == action) else {
+            return;
+        };
+        if !self.rows[index].expanded {
+            self.toggle(index, cx);
+        }
+        self.list.scroll_to_reveal_item(index);
+        window.focus(&self.rows[index].focus, cx);
+        cx.notify();
     }
 
     /// Adds rows for actions that the catalog has loaded or saved since the last
@@ -113,6 +196,59 @@ impl Audit {
         let focus = rows.iter().map(|row| Some(row.focus.clone()));
         replace_rows(&self.list, at..at, focus);
         self.rows.splice(at..at, rows);
+    }
+
+    /// Has the list measure open rows again whose jobs had more steps or ended
+    /// since they were drawn.
+    fn update_traces(&mut self, cx: &App) {
+        let catalog = self.catalog.read(cx);
+        for index in 0..self.rows.len() {
+            let row = &self.rows[index];
+            if !row.expanded {
+                continue;
+            }
+            let trace = catalog.trace(row.id);
+            let outcome = catalog.trace_outcome(row.id);
+            let now = trace
+                .zip(outcome)
+                .map(|(trace, outcome)| (trace.events.len(), outcome));
+            if now != row.measured {
+                self.rows[index].measured = now;
+                self.measure_again(index);
+            }
+        }
+    }
+
+    fn measure_again(&self, index: usize) {
+        let focus = self.rows[index].focus.clone();
+        replace_rows(&self.list, index..index + 1, [Some(focus)]);
+    }
+
+    /// Opens or closes the steps of the row at `index`, loading them first.
+    fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get_mut(index) else {
+            return;
+        };
+        if !row.traced {
+            return;
+        }
+        row.expanded = !row.expanded;
+        row.measured = None;
+        if row.expanded {
+            let id = row.id;
+            let loaded = self.catalog.update(cx, |catalog, _| catalog.load_trace(id));
+            self.rows[index].trace_error = loaded.err().map(SharedString::from);
+        }
+        self.measure_again(index);
+        cx.notify();
+    }
+
+    fn show_all_steps(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.rows.get_mut(index) {
+            row.shows_all = true;
+            self.measure_again(index);
+            cx.notify();
+        }
     }
 
     /// Loads older actions once the current frame is drawn, if there are any.
@@ -173,24 +309,174 @@ impl Audit {
                 .text_sm()
                 .text_color(rgb(theme::MUTED_TEXT))
         };
-        table_row(("action", index), format!("{}: {}", row.kind, row.name))
+        let chevron = match (row.traced, row.expanded) {
+            (false, _) => div().w(px(ICON_SIZE)).flex_shrink_0().into_any_element(),
+            (true, false) => Icon::new(COLLAPSED_ICON, theme::MUTED_TEXT).into_any_element(),
+            (true, true) => Icon::new(EXPANDED_ICON, theme::MUTED_TEXT).into_any_element(),
+        };
+        let header = table_row(("action", index), format!("{}: {}", row.kind, row.name))
             .aria_description(description)
             .track_focus(&row.focus)
             .focus_visible(|style| style.bg(rgb(theme::SELECTED)))
             .when_some(row.path.clone(), |element, path| {
                 element.tooltip(tooltip(path))
             })
+            .when(row.traced, |element| {
+                element
+                    .aria_expanded(row.expanded)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::HOVERED)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.toggle(index, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+            })
+            .child(chevron)
             .child(detail(ID_WIDTH).child(id))
             .child(detail(KIND_WIDTH).child(row.kind))
             .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
-            .child(detail(TIME_WIDTH).text_right().child(row.time.clone()))
+            .child(detail(TIME_WIDTH).text_right().child(row.time.clone()));
+        if !row.expanded {
+            return header.into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(header)
+            .child(self.render_trace(index, cx))
             .into_any_element()
     }
+
+    /// The steps of the job of the open row at `index`.
+    fn render_trace(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let row = &self.rows[index];
+        let panel = div()
+            .id(("trace", index))
+            .role(Role::List)
+            .aria_label(format!("Steps of {}", row.kind))
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap_1()
+            .py_2()
+            .pr_4()
+            .pl(px(TRACE_INDENT))
+            .bg(rgb(theme::SIDEBAR_BACKGROUND))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .text_sm();
+        if let Some(error) = row.trace_error.clone() {
+            return panel
+                .child(div().text_color(rgb(theme::ERROR)).child(error))
+                .into_any_element();
+        }
+        let catalog = self.catalog.read(cx);
+        let (Some(trace), Some(outcome)) = (catalog.trace(row.id), catalog.trace_outcome(row.id))
+        else {
+            return panel.into_any_element();
+        };
+        if trace.events.is_empty() {
+            return panel
+                .child(
+                    div()
+                        .text_color(rgb(theme::MUTED_TEXT))
+                        .child("No steps were kept for this"),
+                )
+                .into_any_element();
+        }
+
+        let (label, color) = describe_outcome(outcome);
+        let steps = counted(trace.events.len(), "step");
+        let elapsed = trace.elapsed().map(describe_duration).unwrap_or_default();
+        let summary = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(outcome == Outcome::Running, |summary| {
+                summary.child(Icon::new(RUNNING_ICON, color).spinning())
+            })
+            .child(div().text_color(rgb(color)).child(label))
+            .child(
+                div()
+                    .text_color(rgb(theme::MUTED_TEXT))
+                    .child(format!("{steps} in {elapsed}")),
+            );
+        let save_error = catalog
+            .trace_save_error()
+            .map(|error| div().text_color(rgb(theme::ERROR)).child(error.to_owned()));
+
+        let events = &trace.events;
+        let hidden = if row.shows_all {
+            0
+        } else {
+            events.len().saturating_sub(2 * STEPS_AT_EACH_END)
+        };
+        let (first, last) = if hidden == 0 {
+            (&events[..], &events[..0])
+        } else {
+            let (first, rest) = events.split_at(STEPS_AT_EACH_END);
+            (first, &rest[hidden..])
+        };
+        let last_start = events.len() - last.len();
+        let first: Vec<_> = first.iter().enumerate().map(render_step).collect();
+        let last = last.iter().enumerate();
+        let last: Vec<_> = last
+            .map(|(offset, event)| render_step((last_start + offset, event)))
+            .collect();
+        let show_all = (hidden > 0).then(|| {
+            let label = format!("Show {} more", counted(hidden, "step"));
+            action_button(("show-all-steps", index), SharedString::from(label))
+                .text_sm()
+                .on_click(cx.listener(move |this, _, _, cx| this.show_all_steps(index, cx)))
+        });
+        panel
+            .child(summary)
+            .children(save_error)
+            .children(first)
+            .children(show_all.map(|button| div().py_1().child(button)))
+            .children(last)
+            .into_any_element()
+    }
+}
+
+/// The step at `index` in its trace.
+fn render_step((index, event): (usize, &TraceEvent)) -> impl IntoElement + use<> {
+    let color = if event.kind.is_problem() {
+        theme::ERROR
+    } else {
+        theme::TEXT
+    };
+    let time = step_time(event.created_at);
+    div()
+        .id(("step", index))
+        .role(Role::ListItem)
+        .aria_label(format!("{time}: {}", event.message))
+        .flex()
+        .gap_2()
+        .child(
+            div()
+                .w(px(STEP_TIME_WIDTH))
+                .flex_shrink_0()
+                .text_color(rgb(theme::MUTED_TEXT))
+                .child(time),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(rgb(color))
+                .child(event.message.clone()),
+        )
 }
 
 impl Render for Audit {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_rows(cx);
+        self.update_traces(cx);
         self.follow_focus(window, cx);
         let is_empty = self.rows.is_empty();
         if is_empty {
