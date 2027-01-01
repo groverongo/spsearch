@@ -58,9 +58,9 @@ enum Page {
 }
 
 impl Page {
-    const MAIN: [Page; 4] = [Page::Ask, Page::History, Page::Inbox, Page::Manage];
+    const MAIN: [Page; 3] = [Page::Ask, Page::History, Page::Manage];
     /// At the bottom of the sidebar.
-    const FOOTER: [Page; 2] = [Page::Audit, Page::Settings];
+    const FOOTER: [Page; 3] = [Page::Inbox, Page::Audit, Page::Settings];
 
     fn label(self) -> &'static str {
         match self {
