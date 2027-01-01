@@ -2006,7 +2006,7 @@ mod tests {
             Timestamp::UNIX_EPOCH,
             None,
         );
-        store.add_trace_events(&[sent.clone()]).unwrap();
+        store.add_trace_events(std::slice::from_ref(&sent)).unwrap();
         let mut catalog = catalog_from(store);
         assert_eq!(catalog.trace(action), None);
         catalog.load_trace(action).unwrap();
