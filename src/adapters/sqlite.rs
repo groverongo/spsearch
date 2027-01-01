@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
+    str::FromStr,
     time::{Duration, Instant},
 };
 
@@ -33,6 +34,7 @@ const API_KEY_SETTING: &str = "gemini_api_key";
 const PARALLEL_EMBEDS_SETTING: &str = "parallel_embeds";
 const RESULT_LIMIT_SETTING: &str = "result_limit";
 const QUERY_BATCH_SIZE_SETTING: &str = "query_batch_size";
+const QUIT_ON_CLOSE_SETTING: &str = "quit_on_close";
 
 /// How long to wait while another program is writing to the database. Saving
 /// blocks the window, so this is much shorter than the default of 5 seconds.
@@ -166,14 +168,14 @@ impl SqliteStore {
         })
     }
 
-    fn number_setting(&mut self, name: &str) -> io::Result<Option<usize>> {
+    fn setting<T: FromStr>(&mut self, name: &str) -> io::Result<Option<T>> {
         let value = block_on(load_setting(&mut self.connection, name))
             .map_err(|error| describe("read", &self.path, io_error(error)))?;
-        // Anything but a number is no reason not to start.
+        // A value that can't be read is no reason not to start.
         Ok(value.and_then(|value| value.parse().ok()))
     }
 
-    fn set_number_setting(&mut self, name: &str, value: usize) -> io::Result<()> {
+    fn set_setting(&mut self, name: &str, value: impl ToString) -> io::Result<()> {
         let value = value.to_string();
         block_on(save_setting(&mut self.connection, name, Some(&value))).map_err(io_error)
     }
@@ -290,19 +292,19 @@ impl Store for SqliteStore {
     }
 
     fn parallel_embeds(&mut self) -> io::Result<Option<usize>> {
-        self.number_setting(PARALLEL_EMBEDS_SETTING)
+        self.setting(PARALLEL_EMBEDS_SETTING)
     }
 
     fn set_parallel_embeds(&mut self, limit: usize) -> io::Result<()> {
-        self.set_number_setting(PARALLEL_EMBEDS_SETTING, limit)
+        self.set_setting(PARALLEL_EMBEDS_SETTING, limit)
     }
 
     fn result_limit(&mut self) -> io::Result<Option<usize>> {
-        self.number_setting(RESULT_LIMIT_SETTING)
+        self.setting(RESULT_LIMIT_SETTING)
     }
 
     fn set_result_limit(&mut self, limit: usize) -> io::Result<()> {
-        self.set_number_setting(RESULT_LIMIT_SETTING, limit)
+        self.set_setting(RESULT_LIMIT_SETTING, limit)
     }
 
     fn add_query(
@@ -324,11 +326,19 @@ impl Store for SqliteStore {
     }
 
     fn query_batch_size(&mut self) -> io::Result<Option<usize>> {
-        self.number_setting(QUERY_BATCH_SIZE_SETTING)
+        self.setting(QUERY_BATCH_SIZE_SETTING)
     }
 
     fn set_query_batch_size(&mut self, size: usize) -> io::Result<()> {
-        self.set_number_setting(QUERY_BATCH_SIZE_SETTING, size)
+        self.set_setting(QUERY_BATCH_SIZE_SETTING, size)
+    }
+
+    fn quit_on_close(&mut self) -> io::Result<Option<bool>> {
+        self.setting(QUIT_ON_CLOSE_SETTING)
+    }
+
+    fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()> {
+        self.set_setting(QUIT_ON_CLOSE_SETTING, quit)
     }
 
     fn add_action(&mut self, action: &Action) -> io::Result<ActionId> {
@@ -853,6 +863,14 @@ fn timestamp(nanoseconds: i64) -> sqlx::Result<Timestamp> {
 /// The unit in which the database keeps times.
 fn nanoseconds(timestamp: Timestamp) -> sqlx::Result<i64> {
     i64::try_from(timestamp.as_nanosecond()).map_err(|error| sqlx::Error::Encode(error.into()))
+}
+
+pub fn default_data_dir() -> io::Result<PathBuf> {
+    default_path().map(|path| {
+        path.parent()
+            .expect("database path has a parent")
+            .to_owned()
+    })
 }
 
 fn default_path() -> io::Result<PathBuf> {

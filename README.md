@@ -8,7 +8,7 @@ The app is at an early stage. It has five pages:
 
 - **Manage** lists your directories. You can add directories and tags, edit a directory's title and tags, process idle directories, disable directories and enable them again, and filter the list by status, tag and creation date.
 - **Ask** finds the documents that fit a request best. See [Searching](#searching).
-- **Settings** has your Gemini API key, how many documents a search returns, and how many past queries History loads at a time, under **Semantic**.
+- **Settings** has your Gemini API key, how many documents a search returns, and how many past queries History loads at a time, under **Semantic**. Under **Application**, it has what closing the window does. See [Running in the background](#running-in-the-background).
 - **History** lists what you searched for, with how many documents each search found and when. Click one to see its results as they were then, without searching again. Searches are saved on your computer, unencrypted, and can't be deleted in the app yet.
 - **Audit** lists what you did and when: adding, editing, processing, disabling and enabling directories, adding tags, and sending queries, including searches that failed or that you cancelled. Point at an entry about a directory to see its path. The list is kept like the history, unencrypted, and can't be deleted in the app yet. It starts with what you do after updating the app.
 
@@ -34,6 +34,8 @@ Next to its path, each row shows how many of the documents in the directory are 
 
 Each document is saved on its own, so if the app closes or embedding fails halfway, press **Process** again to continue with the rest. A document that can't be read is skipped, and its directory stays idle.
 
+**Stop processing**, above the list or in the tray icon's menu, stops all directories being processed. What was saved until then is kept. A document that is being embedded at that moment is still sent to Google, but its result is dropped.
+
 > [!IMPORTANT]
 > Processing sends the names and text of your documents to Google. On the free tier of the Gemini API, Google may use them to improve its products. See the [pricing page](https://ai.google.dev/gemini-api/docs/pricing) for details and costs.
 
@@ -44,6 +46,14 @@ The app checks directories when it starts, when you add or re-enable one, after 
 If a directory's drive isn't mounted, its row says so. The directory keeps its status and documents, and can't be processed until you mount the drive again. This works on Linux and macOS.
 
 **Process** is greyed out while a directory can't be read, such as when its folder is missing or its drive isn't mounted. Once that's solved, return to the app's window to check the directory again.
+
+## Running in the background
+
+Only one copy of the app runs at a time. Starting it again shows the window of the one that's running.
+
+Closing the window keeps the app running, with an icon in the desktop's tray, so that processing goes on. The icon's menu shows how far processing is, and whether it stopped with an error. It can also open the window, stop processing or quit the app. Errors that happen while the window is closed are shown on **Manage** when you open it again.
+
+To quit the app when you close the window instead, choose **Quit** under **Close window** in **Settings**. The app also quits when you close the window if the desktop can't show its tray icon, such as GNOME without an extension for it.
 
 ## Searching
 
@@ -69,6 +79,8 @@ cargo run     # uses your own database, which starts empty
 cargo mock    # uses sample data; nothing is saved or sent
 ```
 
+If the app is already running for the same data folder, such as a copy you installed, `cargo run` only shows that one's window and exits. Quit it from its tray icon first, or use a separate data folder, as in [Where data is kept](#where-data-is-kept). `cargo mock` always starts a new copy.
+
 To process directories with `cargo run`, you need a [Gemini API key](https://aistudio.google.com/apikey). Enter it in the app under **Settings**. It's used from the next document on, without a restart.
 
 For development, you can keep the key in `.env` instead, which Git ignores. Copy the template and enter your key there:
@@ -90,11 +102,19 @@ Desktops take the app's name and icon from its `.desktop` file, so they only sho
 cargo install --path .
 install -Dm644 assets/app/spsearch.desktop -t ~/.local/share/applications
 install -Dm644 assets/app/spsearch.png -t ~/.local/share/icons/hicolor/512x512/apps
+install -Dm644 assets/app/spsearch.svg -t ~/.local/share/icons/hicolor/scalable/apps
+install -Dm644 assets/app/spsearch-symbolic.svg -t ~/.local/share/icons/hicolor/symbolic/apps
 ```
 
 Cargo's `bin` folder, usually `~/.cargo/bin`, has to be in your desktop session's `PATH`.
 
-To change the icon, replace `assets/app/spsearch.png` with another PNG of 512 × 512 pixels, and run the last command again.
+The tray uses `spsearch-symbolic.svg`, which desktops recolor to match the panel. Until it's installed, the tray may show the icon in color, as a solid white or black shape, or not at all.
+
+To change the app's icon, replace `assets/app/spsearch.svg`, create the PNG from it, and run the commands above again:
+
+```sh
+rsvg-convert -w 512 -h 512 assets/app/spsearch.svg -o assets/app/spsearch.png
+```
 
 ### As a Fedora package
 
@@ -108,9 +128,9 @@ Then, from the project's folder:
 
 ```sh
 mkdir -p target/rpm/SOURCES
-git archive --prefix=spsearch-0.1.0/ -o target/rpm/SOURCES/spsearch-0.1.0.tar.gz HEAD
+git archive --prefix=spsearch-0.3.0/ -o target/rpm/SOURCES/spsearch-0.3.0.tar.gz HEAD
 CARGO_BUILD_JOBS=4 rpmbuild -bb --define "_topdir $PWD/target/rpm" packaging/spsearch.spec
-sudo dnf install ./target/rpm/RPMS/x86_64/spsearch-0.1.0-1.*.x86_64.rpm
+sudo dnf install ./target/rpm/RPMS/x86_64/spsearch-0.3.0-1.*.x86_64.rpm
 ```
 
 - The package only has what's committed, as `git archive` packs `HEAD`.
@@ -120,7 +140,7 @@ sudo dnf install ./target/rpm/RPMS/x86_64/spsearch-0.1.0-1.*.x86_64.rpm
 
   ```sh
   cargo uninstall spsearch
-  rm ~/.local/share/applications/spsearch.desktop ~/.local/share/icons/hicolor/512x512/apps/spsearch.png
+  rm ~/.local/share/applications/spsearch.desktop ~/.local/share/icons/hicolor/*/apps/spsearch{,-symbolic}.*
   ```
 
 ## Where data is kept
@@ -130,7 +150,7 @@ The app reads and saves its data through the `Store` trait in `src/application/p
 | Provider | Used by | Keeps data in |
 |---|---|---|
 | `SqliteStore` | `cargo run` | `indexer/indexer.sqlite3` in your data folder, after the app's previous name |
-| `MockStore` | `cargo mock` | Memory, until you close the app. It starts with the sample data in `mock/`. |
+| `MockStore` | `cargo mock` | Memory, until the app quits. It starts with the sample data in `mock/`. |
 
 On Linux, the data folder is `$XDG_DATA_HOME`, or `~/.local/share` if that isn't set. To try the app with a separate database, set it to another folder:
 
@@ -158,7 +178,7 @@ The app updates the database when it starts, using the SQL files in `migrations/
 
 The app uses [sqlx](https://github.com/launchbadge/sqlx) for this. Never edit a migration that's already committed, not even its comments, because the app refuses to open databases that ran the previous version of it.
 
-You can also migrate the database without opening the app. Close the app first.
+You can also migrate the database without opening the app. Quit the app first, from its tray icon, as closing the window keeps it running. The command refuses to run while the app does, and the app shows an error instead of starting during a migration.
 
 ```sh
 cargo migrate up      # applies all missing migrations
@@ -168,7 +188,7 @@ cargo migrate down    # undoes the last migration
 Starting the app applies all migrations again, so `cargo migrate down` is for going back to an older version of the app. Run it before you switch, because the older version doesn't know how to undo newer migrations.
 
 > [!WARNING]
-> Undoing a migration deletes the data it made room for. Undoing the first one deletes all directories and tags. Close the app and copy the database first if you want to keep them. Include the files ending in `-wal` and `-shm` next to it, if there are any, as they can hold the latest changes.
+> Undoing a migration deletes the data it made room for. Undoing the first one deletes all directories and tags. Quit the app and copy the database first if you want to keep them. Include the files ending in `-wal` and `-shm` next to it, if there are any, as they can hold the latest changes.
 
 ## Development
 
@@ -185,12 +205,14 @@ To check that Gemini still works as expected, set up your key and run `cargo tes
 |---|---|
 | `src/domain/` | Items, tags, documents, chunks, filters and search results, and their rules |
 | `src/application/` | What the app can do, and the traits for what it needs from outside |
-| `assets/app/` | The app's icon and `.desktop` file |
+| `assets/app/` | The app's icons and `.desktop` file |
 | `packaging/` | The spec file for the Fedora package |
 | `src/adapters/ui.rs`, `src/adapters/ui/` | The window, the pages and shared interface components |
 | `src/adapters/sqlite.rs`, `src/adapters/mock.rs` | The providers that keep data |
 | `src/adapters/disk.rs` | Finding and reading documents on disk |
 | `src/adapters/gemini.rs` | Embedding documents and requests with Gemini |
+| `src/adapters/instance.rs` | Making sure only one copy of the app runs |
+| `src/adapters/tray.rs` | The tray icon and its menu |
 | `src/main.rs` | Choosing the adapters, and the `migrate` command |
 | `migrations/` | The database schema |
 | `mock/` | Sample data |

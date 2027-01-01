@@ -227,7 +227,7 @@ fn stores_behave_the_same() {
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 33] = [
+    let changes: [(bool, Change); 35] = [
         (
             true,
             Box::new(|store| store.add_tag(&tag("2"), &Action::example()).map(drop)),
@@ -333,6 +333,8 @@ fn stores_behave_the_same() {
         (true, Box::new(|store| store.set_result_limit(20))),
         (true, Box::new(|store| store.set_query_batch_size(10))),
         (true, Box::new(|store| store.set_query_batch_size(20))),
+        (true, Box::new(|store| store.set_quit_on_close(true))),
+        (true, Box::new(|store| store.set_quit_on_close(false))),
         (
             true,
             Box::new(move |store| store.add_query("first", sent, &[]).map(drop)),
@@ -365,6 +367,8 @@ fn stores_behave_the_same() {
         assert_eq!(limits.0, limits.1, "change {index}");
         let sizes = (mock.query_batch_size(), sqlite.query_batch_size());
         assert_eq!(sizes.0.unwrap(), sizes.1.unwrap(), "change {index}");
+        let quits = (mock.quit_on_close(), sqlite.quit_on_close());
+        assert_eq!(quits.0.unwrap(), quits.1.unwrap(), "change {index}");
         for before in [None, Some(QueryId(2)), Some(QueryId(1))] {
             for limit in [1, 10] {
                 let queries = (mock.queries(before, limit), sqlite.queries(before, limit));

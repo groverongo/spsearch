@@ -34,6 +34,7 @@ pub struct MockStore {
     /// Starting with the first one, with the documents that each one found.
     queries: Vec<(SavedQuery, Vec<DocumentMatch>)>,
     query_batch_size: Option<usize>,
+    quit_on_close: Option<bool>,
     /// Starting with the first one.
     actions: Vec<SavedAction>,
 }
@@ -150,6 +151,7 @@ impl MockStore {
             result_limit: None,
             queries: Vec::new(),
             query_batch_size: None,
+            quit_on_close: None,
             actions: Vec::new(),
         }
     }
@@ -166,6 +168,7 @@ impl MockStore {
             result_limit: None,
             queries: Vec::new(),
             query_batch_size: None,
+            quit_on_close: None,
             actions: Vec::new(),
         }
     }
@@ -331,6 +334,15 @@ impl Store for MockStore {
 
     fn set_query_batch_size(&mut self, size: usize) -> io::Result<()> {
         self.query_batch_size = Some(size);
+        Ok(())
+    }
+
+    fn quit_on_close(&mut self) -> io::Result<Option<bool>> {
+        Ok(self.quit_on_close)
+    }
+
+    fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()> {
+        self.quit_on_close = Some(quit);
         Ok(())
     }
 

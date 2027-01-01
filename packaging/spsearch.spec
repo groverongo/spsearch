@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           spsearch
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Find documents by what they're about
 License:        MIT
@@ -33,6 +33,8 @@ cargo build --release --locked
 install -Dpm755 target/release/spsearch -t %{buildroot}%{_bindir}
 install -Dpm644 assets/app/spsearch.desktop -t %{buildroot}%{_datadir}/applications
 install -Dpm644 assets/app/spsearch.png -t %{buildroot}%{_datadir}/icons/hicolor/512x512/apps
+install -Dpm644 assets/app/spsearch.svg -t %{buildroot}%{_datadir}/icons/hicolor/scalable/apps
+install -Dpm644 assets/app/spsearch-symbolic.svg -t %{buildroot}%{_datadir}/icons/hicolor/symbolic/apps
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/spsearch.desktop
@@ -42,7 +44,14 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/spsearch.desktop
 %{_bindir}/spsearch
 %{_datadir}/applications/spsearch.desktop
 %{_datadir}/icons/hicolor/512x512/apps/spsearch.png
+%{_datadir}/icons/hicolor/scalable/apps/spsearch.svg
+%{_datadir}/icons/hicolor/symbolic/apps/spsearch-symbolic.svg
 
 %changelog
+* Fri Jan 01 2027 groverongo <ugartegrover@gmail.com> - 0.3.0-1
+- Allow only one running instance, and show its window when launched again
+- Add a tray icon
+- New app icon
+
 * Sun Dec 27 2026 groverongo <ugartegrover@gmail.com> - 0.2.0-1
 - Release 0.2.0

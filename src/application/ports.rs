@@ -85,6 +85,10 @@ pub trait Store {
     fn query_batch_size(&mut self) -> io::Result<Option<usize>>;
     /// Changes how many queries to load at a time.
     fn set_query_batch_size(&mut self, size: usize) -> io::Result<()>;
+    /// Whether closing the window quits the app, if the user chose that.
+    fn quit_on_close(&mut self) -> io::Result<Option<bool>>;
+    /// Changes whether closing the window quits the app.
+    fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()>;
     /// Keeps an action that changes nothing else in the store.
     fn add_action(&mut self, action: &Action) -> io::Result<ActionId>;
     /// Up to `limit` actions, starting with the last one added, or with the one

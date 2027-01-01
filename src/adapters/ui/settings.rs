@@ -1,5 +1,7 @@
 //! The page for changing how the app works.
 
+use std::rc::Rc;
+
 use gpui::{
     App, AppContext, Context, Div, Entity, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, Role, SharedString, Stateful, StatefulInteractiveElement, Styled,
@@ -7,7 +9,7 @@ use gpui::{
 };
 
 use super::{
-    controls::{action_button, error_message, field, primary_button},
+    controls::{action_button, error_message, field, primary_button, toggle_button},
     text_input::{Confirm, TextInput},
     theme,
 };
@@ -27,6 +29,10 @@ pub struct Settings {
     parallel_embeds: NumberField,
     result_limit: NumberField,
     query_batch_size: NumberField,
+    /// Why the window close setting couldn't be saved.
+    window_error: Option<SharedString>,
+    /// Whether a tray icon is shown. Without one, closing the window quits.
+    tray_visible: Rc<dyn Fn() -> bool>,
 }
 
 /// A setting that is a number.
@@ -65,7 +71,12 @@ impl NumberField {
 }
 
 impl Settings {
-    pub fn new(catalog: Entity<Catalog>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        catalog: Entity<Catalog>,
+        tray_visible: Rc<dyn Fn() -> bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
         let parallel = catalog.read(cx).parallel_embeds();
         let limit = catalog.read(cx).result_limit();
@@ -77,6 +88,8 @@ impl Settings {
             parallel_embeds: NumberField::new(Number::ParallelEmbeds, parallel, window, cx),
             result_limit: NumberField::new(Number::ResultLimit, limit, window, cx),
             query_batch_size: NumberField::new(Number::QueryBatchSize, size, window, cx),
+            window_error: None,
+            tray_visible,
         }
     }
 
@@ -157,6 +170,40 @@ impl Settings {
         let group = group("history", "History");
         let save_id = "save-query-batch-size";
         self.render_number(group, Number::QueryBatchSize, save_id, status, cx)
+    }
+
+    fn set_quit_on_close(&mut self, quit: bool, cx: &mut Context<Self>) {
+        let saved = self.catalog.update(cx, |catalog, cx| {
+            cx.notify();
+            catalog.set_quit_on_close(quit)
+        });
+        self.window_error = saved.err().map(SharedString::from);
+        cx.notify();
+    }
+
+    fn render_window(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let quit_on_close = self.catalog.read(cx).quit_on_close();
+        let keep_running = toggle_button("keep-running-on-close", "Keep running", !quit_on_close)
+            .rounded_r_none()
+            .on_click(cx.listener(|this, _, _, cx| this.set_quit_on_close(false, cx)));
+        let quit = toggle_button("quit-on-close", "Quit", quit_on_close)
+            .rounded_l_none()
+            .border_l_0()
+            .on_click(cx.listener(|this, _, _, cx| this.set_quit_on_close(true, cx)));
+        let status = if quit_on_close {
+            "Closing the window quits SPSearch and stops any processing in progress."
+        } else if !(self.tray_visible)() {
+            "This desktop shows no tray icon, from which SPSearch could be opened again or \
+             quit, so closing the window quits it and stops any processing in progress."
+        } else {
+            "Closing the window keeps SPSearch running in the background and processing active \
+             jobs. To quit, use Quit in its tray icon."
+        };
+
+        group("window", "Close window")
+            .child(div().flex().child(keep_running).child(quit))
+            .child(div().text_color(rgb(theme::MUTED_TEXT)).child(status))
+            .children(self.window_error.clone().map(error_message))
     }
 
     /// Fills `group` with the field for a number.
@@ -268,12 +315,18 @@ impl Render for Settings {
             .p_4()
             .text_sm()
             .child(
-                div().max_w(px(CONTENT_MAX_WIDTH)).child(
-                    section("Semantic")
-                        .child(self.render_gemini(cx))
-                        .child(self.render_search(cx))
-                        .child(self.render_history(cx)),
-                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_6()
+                    .max_w(px(CONTENT_MAX_WIDTH))
+                    .child(
+                        section("Semantic")
+                            .child(self.render_gemini(cx))
+                            .child(self.render_search(cx))
+                            .child(self.render_history(cx)),
+                    )
+                    .child(section("Application").child(self.render_window(cx))),
             )
     }
 }
