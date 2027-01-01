@@ -33,6 +33,8 @@ cargo build --release --locked
 install -Dpm755 target/release/spsearch -t %{buildroot}%{_bindir}
 install -Dpm644 assets/app/spsearch.desktop -t %{buildroot}%{_datadir}/applications
 install -Dpm644 assets/app/spsearch.png -t %{buildroot}%{_datadir}/icons/hicolor/512x512/apps
+install -Dpm644 assets/app/spsearch.svg -t %{buildroot}%{_datadir}/icons/hicolor/scalable/apps
+install -Dpm644 assets/app/spsearch-symbolic.svg -t %{buildroot}%{_datadir}/icons/hicolor/symbolic/apps
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/spsearch.desktop
@@ -42,6 +44,8 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/spsearch.desktop
 %{_bindir}/spsearch
 %{_datadir}/applications/spsearch.desktop
 %{_datadir}/icons/hicolor/512x512/apps/spsearch.png
+%{_datadir}/icons/hicolor/scalable/apps/spsearch.svg
+%{_datadir}/icons/hicolor/symbolic/apps/spsearch-symbolic.svg
 
 %changelog
 * Sun Dec 27 2026 groverongo <ugartegrover@gmail.com> - 0.2.0-1

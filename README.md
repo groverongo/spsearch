@@ -90,11 +90,19 @@ Desktops take the app's name and icon from its `.desktop` file, so they only sho
 cargo install --path .
 install -Dm644 assets/app/spsearch.desktop -t ~/.local/share/applications
 install -Dm644 assets/app/spsearch.png -t ~/.local/share/icons/hicolor/512x512/apps
+install -Dm644 assets/app/spsearch.svg -t ~/.local/share/icons/hicolor/scalable/apps
+install -Dm644 assets/app/spsearch-symbolic.svg -t ~/.local/share/icons/hicolor/symbolic/apps
 ```
 
 Cargo's `bin` folder, usually `~/.cargo/bin`, has to be in your desktop session's `PATH`.
 
-To change the icon, replace `assets/app/spsearch.png` with another PNG of 512 × 512 pixels, and run the last command again.
+The tray uses `spsearch-symbolic.svg`, which desktops recolor to match the panel. Until it's installed, the tray may show the icon in color, as a solid white or black shape, or not at all.
+
+To change the app's icon, replace `assets/app/spsearch.svg`, create the PNG from it, and run the commands above again:
+
+```sh
+rsvg-convert -w 512 -h 512 assets/app/spsearch.svg -o assets/app/spsearch.png
+```
 
 ### As a Fedora package
 
@@ -120,7 +128,7 @@ sudo dnf install ./target/rpm/RPMS/x86_64/spsearch-0.1.0-1.*.x86_64.rpm
 
   ```sh
   cargo uninstall spsearch
-  rm ~/.local/share/applications/spsearch.desktop ~/.local/share/icons/hicolor/512x512/apps/spsearch.png
+  rm ~/.local/share/applications/spsearch.desktop ~/.local/share/icons/hicolor/*/apps/spsearch{,-symbolic}.*
   ```
 
 ## Where data is kept
@@ -185,7 +193,7 @@ To check that Gemini still works as expected, set up your key and run `cargo tes
 |---|---|
 | `src/domain/` | Items, tags, documents, chunks, filters and search results, and their rules |
 | `src/application/` | What the app can do, and the traits for what it needs from outside |
-| `assets/app/` | The app's icon and `.desktop` file |
+| `assets/app/` | The app's icons and `.desktop` file |
 | `packaging/` | The spec file for the Fedora package |
 | `src/adapters/ui.rs`, `src/adapters/ui/` | The window, the pages and shared interface components |
 | `src/adapters/sqlite.rs`, `src/adapters/mock.rs` | The providers that keep data |

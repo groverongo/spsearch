@@ -8,7 +8,11 @@ use ksni::{
 
 const TRAY_ID: &str = "spsearch";
 const APP_NAME: &str = "SPSearch";
-const ICON_NAME: &str = "spsearch";
+/// The installed black and white icon. Desktops recolor icons whose name ends
+/// in `-symbolic`, so it's visible on both light and dark panels.
+const ICON_NAME: &str = "spsearch-symbolic";
+/// The app's icon in color, for when the one above isn't installed. Desktops
+/// don't recolor pixmaps, so a black one would be invisible on dark panels.
 const ICON_PNG: &[u8] = include_bytes!("../../assets/app/spsearch.png");
 const TRAY_ICON_SIZE: usize = 48;
 const BYTES_PER_PIXEL: usize = 4;
