@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           spsearch
-Version:        0.3.0
+Version:        0.3.1
 Release:        1%{?dist}
 Summary:        Find documents by what they're about
 License:        MIT
@@ -48,6 +48,12 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/spsearch.desktop
 %{_datadir}/icons/hicolor/symbolic/apps/spsearch-symbolic.svg
 
 %changelog
+* Fri Jan 01 2027 groverongo <ugartegrover@gmail.com> - 0.3.1-1
+- Show on the Inbox's entry in the sidebar how many notifications are waiting
+  to be dismissed
+- Show notifications on the desktop while the window is closed or inactive,
+  and open the Inbox when one is clicked
+
 * Fri Jan 01 2027 groverongo <ugartegrover@gmail.com> - 0.3.0-1
 - Allow only one running instance, and show its window when launched again
 - Add a tray icon

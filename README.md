@@ -53,6 +53,8 @@ Only one copy of the app runs at a time. Starting it again shows the window of t
 
 Closing the window keeps the app running, with an icon in the desktop's tray, so that processing goes on. The icon's menu shows how far processing is, and whether it stopped with an error. It can also open the window, stop processing or quit the app. Errors that happen while the window is closed are shown on **Manage** when you open it again.
 
+When processing or a search ends, the app adds a notification to **Inbox**, whose entry in the sidebar shows how many are waiting to be dismissed. If the window is closed or you're in another one, the notification is also shown on the desktop. Click it to open **Inbox**.
+
 To quit the app when you close the window instead, choose **Quit** under **Close window** in **Settings**. The app also quits when you close the window if the desktop can't show its tray icon, such as GNOME without an extension for it.
 
 ## Searching
@@ -128,9 +130,9 @@ Then, from the project's folder:
 
 ```sh
 mkdir -p target/rpm/SOURCES
-git archive --prefix=spsearch-0.3.0/ -o target/rpm/SOURCES/spsearch-0.3.0.tar.gz HEAD
+git archive --prefix=spsearch-0.3.1/ -o target/rpm/SOURCES/spsearch-0.3.1.tar.gz HEAD
 CARGO_BUILD_JOBS=4 rpmbuild -bb --define "_topdir $PWD/target/rpm" packaging/spsearch.spec
-sudo dnf install ./target/rpm/RPMS/x86_64/spsearch-0.3.0-1.*.x86_64.rpm
+sudo dnf install ./target/rpm/RPMS/x86_64/spsearch-0.3.1-1.*.x86_64.rpm
 ```
 
 - The package only has what's committed, as `git archive` packs `HEAD`.
@@ -199,7 +201,9 @@ cargo clippy --features mock
 cargo test
 ```
 
-To check that Gemini still works as expected, set up your key and run `cargo test live -- --ignored`. This sends a few short sentences to it.
+To check that Gemini still works as expected, set up your key and run `cargo test live -- --ignored`. This sends a few short sentences to it, and shows a notification on the desktop. To check only the notification, run `cargo test live_desktop -- --ignored`.
+
+`cargo mock` starts with the notifications in `mock/notifications.json`, so the Inbox's badge shows. To see one on the desktop, process a directory and switch to another window before it finishes.
 
 | Path | Contents |
 |---|---|
@@ -213,6 +217,7 @@ To check that Gemini still works as expected, set up your key and run `cargo tes
 | `src/adapters/gemini.rs` | Embedding documents and requests with Gemini |
 | `src/adapters/instance.rs` | Making sure only one copy of the app runs |
 | `src/adapters/tray.rs` | The tray icon and its menu |
+| `src/adapters/desktop.rs` | Notifications on the desktop |
 | `src/main.rs` | Choosing the adapters, and the `migrate` command |
 | `migrations/` | The database schema |
 | `mock/` | Sample data |
