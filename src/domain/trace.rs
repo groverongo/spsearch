@@ -1,6 +1,8 @@
 //! What happened, step by step, during a job that the user started, for the Audit
 //! page: processing an item, or a search.
 
+use std::time::Duration;
+
 use jiff::{SignedDuration, Timestamp};
 
 use super::{
@@ -138,7 +140,8 @@ pub struct TraceEvent {
 
 impl TraceEvent {
     /// The event about `step`, which ended at `created_at` and `took` as long,
-    /// if that's known.
+    /// if that's known. It isn't told if `took` is negative, as the clock of the
+    /// computer went back between the two steps.
     pub fn from_step(
         step: TraceStep,
         action: ActionId,
@@ -200,6 +203,7 @@ impl TraceEvent {
             }
             TraceStep::Cancelled => (TraceKind::Cancelled, "Cancelled by you".into()),
         };
+        let took = took.and_then(|took| Duration::try_from(took).ok());
         let message = match took {
             Some(took) => format!("{message} ({})", describe_duration(took)),
             None => message,
@@ -213,12 +217,11 @@ impl TraceEvent {
     }
 }
 
-const MILLIS_PER_SECOND: i128 = 1_000;
-const SECONDS_PER_MINUTE: i64 = 60;
+const MILLIS_PER_SECOND: u128 = 1_000;
+const SECONDS_PER_MINUTE: u64 = 60;
 
 /// Such as "250 ms", "4.2 s" or "3 min 5 s".
-pub fn describe_duration(duration: SignedDuration) -> String {
-    let duration = duration.abs();
+pub fn describe_duration(duration: Duration) -> String {
     let millis = duration.as_millis();
     if millis < MILLIS_PER_SECOND {
         return format!("{millis} ms");
@@ -248,11 +251,13 @@ impl Trace {
         }
     }
 
-    /// How long it took from the first known step to the last one.
-    pub fn elapsed(&self) -> Option<SignedDuration> {
+    /// How long it took from the first known step to the last one. It isn't
+    /// known if the clock of the computer went back in between, as the times of
+    /// the steps can't be trusted then.
+    pub fn elapsed(&self) -> Option<Duration> {
         let first = self.events.first()?;
         let last = self.events.last()?;
-        Some(last.created_at.duration_since(first.created_at))
+        Duration::try_from(last.created_at.duration_since(first.created_at)).ok()
     }
 }
 
@@ -329,8 +334,35 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_that_went_back_gives_no_durations() {
+        let step = |took| {
+            let at = Timestamp::UNIX_EPOCH;
+            TraceEvent::from_step(TraceStep::Compared, ACTION, at, Some(took))
+        };
+        let back = SignedDuration::from_millis(-4_200);
+        assert_eq!(step(back).message, "Compared it with all documents");
+        // The same step going forward tells how long it took.
+        let forward = SignedDuration::from_millis(4_200);
+        assert_eq!(
+            step(forward).message,
+            "Compared it with all documents (4.2 s)"
+        );
+        // A step that took no time is not a step that went back.
+        let none = SignedDuration::ZERO;
+        assert_eq!(step(none).message, "Compared it with all documents (0 ms)");
+
+        let trace = Trace {
+            events: vec![
+                event(TraceStep::Started { title: "Notes" }, 10),
+                event(TraceStep::Cancelled, 4),
+            ],
+        };
+        assert_eq!(trace.elapsed(), None);
+    }
+
+    #[test]
     fn durations_are_short() {
-        let describe = |millis| describe_duration(SignedDuration::from_millis(millis));
+        let describe = |millis| describe_duration(Duration::from_millis(millis));
         assert_eq!(describe(250), "250 ms");
         assert_eq!(describe(4_249), "4.2 s");
         assert_eq!(describe(185_000), "3 min 5 s");
@@ -367,7 +399,7 @@ mod tests {
                 events: vec![started.clone(), event(step, 5)],
             };
             assert_eq!(trace.outcome(true), outcome);
-            assert_eq!(trace.elapsed(), Some(SignedDuration::from_secs(5)));
+            assert_eq!(trace.elapsed(), Some(Duration::from_secs(5)));
         }
     }
 

@@ -373,7 +373,11 @@ impl Audit {
 
         let (label, color) = describe_outcome(outcome);
         let steps = counted(trace.events.len(), "step");
-        let elapsed = trace.elapsed().map(describe_duration).unwrap_or_default();
+        // Without how long it took, if the clock of the computer went back.
+        let summary_text = match trace.elapsed() {
+            Some(elapsed) => format!("{steps} in {}", describe_duration(elapsed)),
+            None => steps,
+        };
         let summary = div()
             .flex()
             .items_center()
@@ -382,11 +386,7 @@ impl Audit {
                 summary.child(Icon::new(RUNNING_ICON, color).spinning())
             })
             .child(div().text_color(rgb(color)).child(label))
-            .child(
-                div()
-                    .text_color(rgb(theme::MUTED_TEXT))
-                    .child(format!("{steps} in {elapsed}")),
-            );
+            .child(div().text_color(rgb(theme::MUTED_TEXT)).child(summary_text));
         let save_error = catalog
             .trace_save_error()
             .map(|error| div().text_color(rgb(theme::ERROR)).child(error.to_owned()));
