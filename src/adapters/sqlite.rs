@@ -22,7 +22,7 @@ use crate::{
     domain::{
         Action, ActionId, ActionKind, Color, Document, DocumentMatch, FailureReason, ItemRecord,
         Notification, NotificationId, NotificationKind, QueryId, SavedAction, SavedNotification,
-        SavedQuery, Status, Tag,
+        SavedQuery, Status, Tag, TraceEvent, TraceKind,
     },
 };
 
@@ -193,6 +193,74 @@ impl From<ReasonName> for FailureReason {
             ReasonName::Store => Self::Store,
         }
     }
+}
+
+/// How a [`TraceKind`] is written in the database. Failures also have a
+/// [`ReasonName`].
+#[derive(sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
+enum TraceName {
+    Started,
+    Scanned,
+    DocumentRegistered,
+    DocumentRemoved,
+    DocumentSkipped,
+    Finished,
+    Failed,
+    Interrupted,
+    QuerySent,
+    QueryAnalyzed,
+    Compared,
+    Selected,
+    SearchFailed,
+    Cancelled,
+}
+
+/// How a [`TraceKind`] is written in the database.
+fn trace_names(kind: TraceKind) -> (TraceName, Option<ReasonName>) {
+    let name = match kind {
+        TraceKind::Started => TraceName::Started,
+        TraceKind::Scanned => TraceName::Scanned,
+        TraceKind::DocumentRegistered => TraceName::DocumentRegistered,
+        TraceKind::DocumentRemoved => TraceName::DocumentRemoved,
+        TraceKind::DocumentSkipped => TraceName::DocumentSkipped,
+        TraceKind::Finished => TraceName::Finished,
+        TraceKind::Failed(reason) => return (TraceName::Failed, Some(reason.into())),
+        TraceKind::Interrupted => TraceName::Interrupted,
+        TraceKind::QuerySent => TraceName::QuerySent,
+        TraceKind::QueryAnalyzed => TraceName::QueryAnalyzed,
+        TraceKind::Compared => TraceName::Compared,
+        TraceKind::Selected => TraceName::Selected,
+        TraceKind::SearchFailed => TraceName::SearchFailed,
+        TraceKind::Cancelled => TraceName::Cancelled,
+    };
+    (name, None)
+}
+
+/// The reverse of [`trace_names`]. The table makes sure that only failures have
+/// a reason.
+fn trace_kind(name: TraceName, reason: Option<ReasonName>) -> sqlx::Result<TraceKind> {
+    Ok(match (name, reason) {
+        (TraceName::Failed, Some(reason)) => TraceKind::Failed(reason.into()),
+        (TraceName::Failed, None) | (_, Some(_)) => {
+            return Err(sqlx::Error::Decode(
+                "a step has a reason only if processing failed".into(),
+            ));
+        }
+        (TraceName::Started, None) => TraceKind::Started,
+        (TraceName::Scanned, None) => TraceKind::Scanned,
+        (TraceName::DocumentRegistered, None) => TraceKind::DocumentRegistered,
+        (TraceName::DocumentRemoved, None) => TraceKind::DocumentRemoved,
+        (TraceName::DocumentSkipped, None) => TraceKind::DocumentSkipped,
+        (TraceName::Finished, None) => TraceKind::Finished,
+        (TraceName::Interrupted, None) => TraceKind::Interrupted,
+        (TraceName::QuerySent, None) => TraceKind::QuerySent,
+        (TraceName::QueryAnalyzed, None) => TraceKind::QueryAnalyzed,
+        (TraceName::Compared, None) => TraceKind::Compared,
+        (TraceName::Selected, None) => TraceKind::Selected,
+        (TraceName::SearchFailed, None) => TraceKind::SearchFailed,
+        (TraceName::Cancelled, None) => TraceKind::Cancelled,
+    })
 }
 
 /// How a [`NotificationKind`] is written in the database.
@@ -446,6 +514,14 @@ impl Store for SqliteStore {
             .bind(id.0)
             .execute(&mut self.connection);
         block_on(removed).map(drop).map_err(io_error)
+    }
+
+    fn add_trace_events(&mut self, events: &[TraceEvent]) -> io::Result<()> {
+        block_on(insert_trace_events(&mut self.connection, events)).map_err(io_error)
+    }
+
+    fn trace_events(&mut self, action: ActionId) -> io::Result<Vec<TraceEvent>> {
+        block_on(load_trace_events(&mut self.connection, action)).map_err(io_error)
     }
 
     /// Uses a connection of its own, so that the window doesn't have to wait.
@@ -1002,6 +1078,53 @@ async fn load_notifications(
                     action: action.map(ActionId),
                     created_at: timestamp(created_at)?,
                 },
+            })
+        })
+        .collect()
+}
+
+async fn insert_trace_events(
+    connection: &mut SqliteConnection,
+    events: &[TraceEvent],
+) -> sqlx::Result<()> {
+    let mut transaction = connection.begin().await?;
+    for event in events {
+        let (kind, reason) = trace_names(event.kind);
+        query(
+            "INSERT INTO trace_events (action_id, kind, reason, message, created_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(event.action.0)
+        .bind(kind)
+        .bind(reason)
+        .bind(event.message.as_str())
+        .bind(nanoseconds(event.created_at)?)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    transaction.commit().await
+}
+
+async fn load_trace_events(
+    connection: &mut SqliteConnection,
+    action: ActionId,
+) -> sqlx::Result<Vec<TraceEvent>> {
+    let events: Vec<(TraceName, Option<ReasonName>, String, i64)> = query_as(
+        "SELECT kind, reason, message, created_at FROM trace_events
+         WHERE action_id = ?
+         ORDER BY id",
+    )
+    .bind(action.0)
+    .fetch_all(connection)
+    .await?;
+    let events = events.into_iter();
+    events
+        .map(|(kind, reason, message, created_at)| {
+            Ok(TraceEvent {
+                action,
+                kind: trace_kind(kind, reason)?,
+                message,
+                created_at: timestamp(created_at)?,
             })
         })
         .collect()
@@ -1929,6 +2052,40 @@ mod tests {
         assert_eq!(
             block_on(migrate(&mut undone, Direction::Up)).unwrap(),
             latest
+        );
+    }
+
+    #[test]
+    fn only_failed_steps_have_a_reason_and_only_known_names_are_kept() {
+        let mut connection = empty_database();
+        block_on(migrate(&mut connection, Direction::Up)).unwrap();
+        let action = "INSERT INTO actions (kind, name, path, created_at) \
+                      VALUES ('ask', 'cat', NULL, 0)";
+        execute(&mut connection, action).unwrap();
+        let step = |kind: &str, reason: &str| {
+            format!(
+                "INSERT INTO trace_events (action_id, kind, reason, message, created_at) \
+                 VALUES (1, {kind}, {reason}, 'Message', 0)"
+            )
+        };
+        for (kind, reason) in [("'failed'", "'store'"), ("'started'", "NULL")] {
+            execute(&mut connection, step(kind, reason)).unwrap();
+        }
+        for (kind, reason) in [
+            ("'failed'", "NULL"),
+            ("'started'", "'store'"),
+            ("'failed'", "'nonsense'"),
+            ("'nonsense'", "NULL"),
+        ] {
+            let result = execute(&mut connection, step(kind, reason));
+            assert!(result.is_err(), "{kind} with {reason} was kept");
+        }
+        // The same is checked when reading, in case the table was changed.
+        assert!(trace_kind(TraceName::Failed, None).is_err());
+        assert!(trace_kind(TraceName::Started, Some(ReasonName::Store)).is_err());
+        assert_eq!(
+            trace_kind(TraceName::Failed, Some(ReasonName::Embedder)).unwrap(),
+            TraceKind::Failed(FailureReason::Embedder)
         );
     }
 

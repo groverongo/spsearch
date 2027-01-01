@@ -2,6 +2,8 @@
 
 use std::{fs, ops::Range, path::Path};
 
+use jiff::Timestamp;
+
 use crate::{
     adapters::{
         disk::Disk,
@@ -13,8 +15,8 @@ use crate::{
         ports::{DocumentSource, Embedder, Store},
     },
     domain::{
-        Action, ActionId, Chunk, Color, Document, DocumentMatch, ItemRecord, Notification,
-        NotificationId, QueryId, Status, Tag,
+        Action, ActionId, Chunk, Color, Document, DocumentMatch, FailureReason, ItemRecord,
+        Notification, NotificationId, QueryId, Status, Tag, TraceEvent, TraceKind,
     },
 };
 
@@ -228,7 +230,7 @@ fn stores_behave_the_same() {
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 41] = [
+    let changes: [(bool, Change); 44] = [
         (
             true,
             Box::new(|store| store.add_tag(&tag("2"), &Action::example()).map(drop)),
@@ -382,6 +384,25 @@ fn stores_behave_the_same() {
             true,
             Box::new(|store| store.add_notification(&Notification::example()).map(drop)),
         ),
+        (
+            true,
+            Box::new(|store| {
+                let failed = TraceEvent {
+                    kind: TraceKind::Failed(FailureReason::Embedder),
+                    ..TraceEvent::example(ActionId(1))
+                };
+                store.add_trace_events(&[TraceEvent::example(ActionId(1)), failed])
+            }),
+        ),
+        (true, Box::new(|store| store.add_trace_events(&[]))),
+        // None are kept if the action of one doesn't exist.
+        (
+            false,
+            Box::new(|store| {
+                let events = [ActionId(1), ActionId(999)].map(TraceEvent::example);
+                store.add_trace_events(&events)
+            }),
+        ),
     ];
 
     // Chunks are read with another connection, so the database can't be in memory.
@@ -429,6 +450,10 @@ fn stores_behave_the_same() {
                 let (mock, sqlite) = (notifications.0.unwrap(), notifications.1.unwrap());
                 assert_eq!(mock, sqlite, "change {index}");
             }
+        }
+        for action in [1, 2, 999].map(ActionId) {
+            let events = (mock.trace_events(action), sqlite.trace_events(action));
+            assert_eq!(events.0.unwrap(), events.1.unwrap(), "change {index}");
         }
         for id in [1, 2, 3].map(QueryId) {
             let found = (mock.query_documents(id), sqlite.query_documents(id));
@@ -511,6 +536,107 @@ fn inner_layers_do_not_depend_on_outer_ones() {
                 })
                 .collect();
             assert!(forbidden.is_empty(), "{}: {forbidden:?}", file.display());
+        }
+    }
+}
+
+/// Every kind of step, with each of the reasons that a job failed. `number`
+/// doesn't compile when a kind or a reason is added, and then the test that
+/// uses this fails until it's listed here.
+fn all_trace_kinds() -> Vec<TraceKind> {
+    use FailureReason::*;
+    use TraceKind::*;
+    vec![
+        Started,
+        Scanned,
+        DocumentRegistered,
+        DocumentRemoved,
+        DocumentSkipped,
+        Finished,
+        Failed(Scan),
+        Failed(UnreadableDocuments),
+        Failed(MissingDirectory),
+        Failed(Embedder),
+        Failed(Store),
+        Interrupted,
+        QuerySent,
+        QueryAnalyzed,
+        Compared,
+        Selected,
+        SearchFailed,
+        Cancelled,
+    ]
+}
+
+/// The position of `kind` in [`all_trace_kinds`].
+fn number(kind: TraceKind) -> usize {
+    use FailureReason::*;
+    use TraceKind::*;
+    match kind {
+        Started => 0,
+        Scanned => 1,
+        DocumentRegistered => 2,
+        DocumentRemoved => 3,
+        DocumentSkipped => 4,
+        Finished => 5,
+        Failed(Scan) => 6,
+        Failed(UnreadableDocuments) => 7,
+        Failed(MissingDirectory) => 8,
+        Failed(Embedder) => 9,
+        Failed(Store) => 10,
+        Interrupted => 11,
+        QuerySent => 12,
+        QueryAnalyzed => 13,
+        Compared => 14,
+        Selected => 15,
+        SearchFailed => 16,
+        Cancelled => 17,
+    }
+}
+
+#[test]
+fn every_kind_of_step_is_kept_as_it_was_and_in_order_for_each_job() {
+    let kinds = all_trace_kinds();
+    let numbers: Vec<_> = kinds.iter().map(|kind| number(*kind)).collect();
+    assert_eq!(numbers, (0..kinds.len()).collect::<Vec<_>>());
+
+    // Two jobs whose steps arrive mixed together, in several batches, at times
+    // with nanoseconds.
+    let start = Timestamp::from_nanosecond(1_767_225_600_123_456_789).unwrap();
+    let steps: Vec<(ActionId, TraceEvent)> = kinds
+        .iter()
+        .enumerate()
+        .map(|(at, kind)| {
+            let action = ActionId(1 + (at % 2) as i64);
+            let event = TraceEvent {
+                action,
+                kind: *kind,
+                message: format!("Step {at}, “with” an é"),
+                created_at: start + std::time::Duration::from_nanos(at as u64 * 1_000_003),
+            };
+            (action, event)
+        })
+        .collect();
+
+    let data = tempfile::tempdir().unwrap();
+    let mut mock = MockStore::empty();
+    let mut sqlite = SqliteStore::open_at(data.path());
+    let stores: [&mut dyn Store; 2] = [&mut mock, &mut sqlite];
+    for store in stores {
+        for _ in 0..2 {
+            store.add_action(&Action::example()).unwrap();
+        }
+        for batch in steps.chunks(5) {
+            let events: Vec<_> = batch.iter().map(|(_, event)| event.clone()).collect();
+            store.add_trace_events(&events).unwrap();
+        }
+        for action in [ActionId(1), ActionId(2)] {
+            let expected: Vec<_> = steps
+                .iter()
+                .filter(|(of, _)| *of == action)
+                .map(|(_, event)| event.clone())
+                .collect();
+            assert_eq!(store.trace_events(action).unwrap(), expected);
         }
     }
 }

@@ -28,7 +28,7 @@ use crate::application::Catalog;
 use ask::Ask;
 use audit::Audit;
 use history::History;
-use inbox::Inbox;
+use inbox::{Inbox, OpenAudit};
 use manage::Manage;
 use settings::Settings;
 use sidebar::{Sidebar, SidebarItem, SidebarTrigger};
@@ -244,11 +244,25 @@ impl Shell {
         })
         .detach();
 
+        let inbox = cx.new(|cx| Inbox::new(catalog.clone(), cx));
+        // A notification leads to the steps of the action it's about.
+        cx.subscribe_in(
+            &inbox,
+            window,
+            |this: &mut Self, _, event: &OpenAudit, window, cx| {
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.select(Page::Audit, cx));
+                this.audit
+                    .update(cx, |audit, cx| audit.reveal(event.0, window, cx));
+            },
+        )
+        .detach();
+
         Self {
             sidebar,
             ask: cx.new(|cx| Ask::new(catalog.clone(), cx)),
             history: cx.new(|cx| History::new(catalog.clone(), cx)),
-            inbox: cx.new(|cx| Inbox::new(catalog.clone(), cx)),
+            inbox,
             manage: cx.new(|cx| Manage::new(catalog.clone(), processor, window, cx)),
             audit: cx.new(|cx| Audit::new(catalog.clone(), cx)),
             settings: cx.new(|cx| Settings::new(catalog, tray_visible, window, cx)),

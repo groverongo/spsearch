@@ -52,6 +52,10 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/spsearch.desktop
 - Allow only one running instance, and show its window when launched again
 - Add a tray icon
 - New app icon
+- Tell in a new Inbox page how processing and searches ended, even while the
+  window was closed
+- Show the steps of processing and searches, and how long each took, in the
+  Audit page
 
 * Sun Dec 27 2026 groverongo <ugartegrover@gmail.com> - 0.2.0-1
 - Release 0.2.0

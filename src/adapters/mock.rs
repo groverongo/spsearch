@@ -12,7 +12,7 @@ use crate::{
     application::ports::{ChunksJob, Embedder, SavedChunk, Store},
     domain::{
         Action, ActionId, Color, Document, DocumentMatch, ItemRecord, Notification, NotificationId,
-        QueryId, SavedAction, SavedNotification, SavedQuery, Status, Tag,
+        QueryId, SavedAction, SavedNotification, SavedQuery, Status, Tag, TraceEvent,
     },
 };
 
@@ -39,6 +39,8 @@ pub struct MockStore {
     actions: Vec<SavedAction>,
     /// Starting with the first one.
     notifications: Vec<SavedNotification>,
+    /// Starting with the first one.
+    trace_events: Vec<TraceEvent>,
 }
 
 /// Each document, by name, with the approach of its embeddings.
@@ -156,6 +158,7 @@ impl MockStore {
             quit_on_close: None,
             actions: Vec::new(),
             notifications: Vec::new(),
+            trace_events: Vec::new(),
         }
     }
 
@@ -174,6 +177,7 @@ impl MockStore {
             quit_on_close: None,
             actions: Vec::new(),
             notifications: Vec::new(),
+            trace_events: Vec::new(),
         }
     }
 
@@ -398,6 +402,22 @@ impl Store for MockStore {
     fn remove_notification(&mut self, id: NotificationId) -> io::Result<()> {
         self.notifications.retain(|saved| saved.id != id);
         Ok(())
+    }
+
+    fn add_trace_events(&mut self, events: &[TraceEvent]) -> io::Result<()> {
+        // SQLite has a foreign key for this, and adds none if one fails.
+        let known = |event: &TraceEvent| self.actions.iter().any(|saved| saved.id == event.action);
+        if !events.iter().all(known) {
+            return Err(io::Error::other("the action of a step doesn't exist"));
+        }
+        self.trace_events.extend_from_slice(events);
+        Ok(())
+    }
+
+    fn trace_events(&mut self, action: ActionId) -> io::Result<Vec<TraceEvent>> {
+        let events = self.trace_events.iter();
+        let of_action = events.filter(|event| event.action == action);
+        Ok(of_action.cloned().collect())
     }
 
     fn chunks_job(&self, approach: &str) -> ChunksJob {

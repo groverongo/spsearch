@@ -416,8 +416,13 @@ pub fn reveal_with_neighbors(list: &ListState, index: usize) {
 
 /// The date and time in the user's time zone.
 pub fn local_time(time: Timestamp) -> String {
+    local_time_as(time, DATE_TIME_FORMAT)
+}
+
+/// The time in the user's time zone, written as `format`.
+pub fn local_time_as(time: Timestamp, format: &str) -> String {
     let time = time.to_zoned(TimeZone::system());
-    time.strftime(DATE_TIME_FORMAT).to_string()
+    time.strftime(format).to_string()
 }
 
 #[cfg(test)]

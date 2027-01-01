@@ -74,7 +74,7 @@ impl Notification {
                 NotificationKind::Processed,
                 format!(
                     "Finished processing {title}. It has {}",
-                    documents_text(documents)
+                    counted(documents, "document")
                 ),
             ),
             Event::ProcessingFailed { reason, message } => (
@@ -83,7 +83,7 @@ impl Notification {
             ),
             Event::Searched { text, found } => (
                 NotificationKind::Searched,
-                format!("Found {} for “{}”", documents_text(found), quote(text)),
+                format!("Found {} for “{}”", counted(found, "document"), quote(text)),
             ),
             Event::SearchFailed { text, error } => (
                 NotificationKind::SearchFailed,
@@ -99,15 +99,13 @@ impl Notification {
     }
 }
 
-fn documents_text(count: usize) -> String {
-    match count {
-        1 => "1 document".to_owned(),
-        count => format!("{count} documents"),
-    }
+pub(super) fn counted(count: usize, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{plural}")
 }
 
 /// The start of the query `text`, on one line.
-fn quote(text: &str) -> String {
+pub(super) fn quote(text: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(QUOTED_QUERY_LENGTH) {
         Some((end, _)) => format!("{}…", &line[..end]),

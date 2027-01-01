@@ -13,6 +13,7 @@ mod item;
 mod notification;
 mod search;
 mod tag;
+mod trace;
 
 pub use audit::{ACTION_BATCH_SIZE, Action, ActionId, ActionKind, SavedAction};
 pub use chunks::{Chunk, DEFAULT_PARALLEL_EMBEDS, PARALLEL_EMBEDS, split};
@@ -26,3 +27,4 @@ pub use notification::{
 };
 pub use search::{DEFAULT_RESULT_LIMIT, DocumentMatch, RESULT_LIMITS, Ranking, check_query};
 pub use tag::{Color, Tag};
+pub use trace::{Outcome, Trace, TraceEvent, TraceKind, TraceStep, describe_duration};

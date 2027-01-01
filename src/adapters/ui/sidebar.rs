@@ -89,7 +89,8 @@ impl<T: Copy + PartialEq + 'static> Sidebar<T> {
         self.selected
     }
 
-    fn select(&mut self, id: T, cx: &mut Context<Self>) {
+    /// Selects the item with this `id`, as if it was clicked.
+    pub fn select(&mut self, id: T, cx: &mut Context<Self>) {
         self.selected = id;
         cx.notify();
     }

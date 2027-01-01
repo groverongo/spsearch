@@ -1,9 +1,9 @@
 //! The page for finding documents by what they're about.
 
 use gpui::{
-    AppContext, AsyncApp, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
-    Task, WeakEntity, Window, div, px, rgb, svg,
+    App, AppContext, AsyncApp, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Render, Role, SharedString,
+    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, px, rgb, svg,
 };
 use jiff::{Timestamp, Zoned};
 
@@ -87,6 +87,9 @@ impl Ask {
                 .multiline(INPUT_MAX_HEIGHT)
                 .frameless()
         });
+        // Closing the window drops the search, which then never ends otherwise.
+        cx.on_release(|this: &mut Self, cx| this.cancel_search(cx))
+            .detach();
         Self {
             catalog,
             input,
@@ -164,10 +167,33 @@ impl Ask {
         Ok(select.spawn(async move { ranking.select(limit) }).await)
     }
 
+    /// Moves on to the `next` step, after keeping in the audit that the one
+    /// before it ended.
     fn start_step(&mut self, next: Step, cx: &mut Context<Self>) {
-        if let State::Searching { step, .. } = &mut self.state {
+        if let State::Searching { step, action, .. } = &mut self.state {
+            let action = *action;
             *step = next;
+            self.catalog.update(cx, |catalog, cx| {
+                cx.notify();
+                match next {
+                    Step::Analyzing => {}
+                    Step::Comparing => catalog.search_analyzed(action),
+                    Step::Selecting => catalog.search_compared(action),
+                }
+            });
             cx.notify();
+        }
+    }
+
+    /// Keeps in the audit that the search going on, if there is one, was
+    /// cancelled. Its task still has to be dropped.
+    fn cancel_search(&self, cx: &mut App) {
+        if let State::Searching { action, .. } = &self.state {
+            let action = *action;
+            self.catalog.update(cx, |catalog, cx| {
+                cx.notify();
+                catalog.cancel_search(action);
+            });
         }
     }
 
@@ -224,6 +250,7 @@ impl Ask {
 
     /// Makes room for another query. Cancels the search if there is one.
     fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_search(cx);
         self.state = State::Composing;
         self.error = None;
         self.input

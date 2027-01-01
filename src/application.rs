@@ -7,6 +7,7 @@
 mod catalog;
 pub mod ports;
 mod scan_queue;
+mod trace;
 
 pub use catalog::{Catalog, Check, CheckError, NewItem, QueryJob, Step};
 #[cfg(test)]
