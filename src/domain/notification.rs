@@ -99,7 +99,7 @@ impl Notification {
     }
 }
 
-fn documents_text(count: usize) -> String {
+pub(super) fn documents_text(count: usize) -> String {
     match count {
         1 => "1 document".to_owned(),
         count => format!("{count} documents"),
@@ -107,7 +107,7 @@ fn documents_text(count: usize) -> String {
 }
 
 /// The start of the query `text`, on one line.
-fn quote(text: &str) -> String {
+pub(super) fn quote(text: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(QUOTED_QUERY_LENGTH) {
         Some((end, _)) => format!("{}…", &line[..end]),
