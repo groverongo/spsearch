@@ -7,7 +7,8 @@ use super::ActionId;
 /// How many notifications are loaded at a time.
 pub const NOTIFICATION_BATCH_SIZE: usize = 50;
 
-/// Identifies a [`SavedNotification`]. Later notifications have higher ones.
+/// Identifies a [`SavedNotification`]. A later notification has a higher one,
+/// unless the newest was dismissed, as its id is then given again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NotificationId(pub i64);
 

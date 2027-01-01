@@ -228,7 +228,7 @@ fn stores_behave_the_same() {
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 40] = [
+    let changes: [(bool, Change); 41] = [
         (
             true,
             Box::new(|store| store.add_tag(&tag("2"), &Action::example()).map(drop)),
@@ -365,6 +365,17 @@ fn stores_behave_the_same() {
         (
             true,
             Box::new(|store| store.remove_notification(NotificationId(99))),
+        ),
+        // Its action must exist.
+        (
+            false,
+            Box::new(|store| {
+                let notification = Notification {
+                    action: Some(ActionId(999)),
+                    ..Notification::example()
+                };
+                store.add_notification(&notification).map(drop)
+            }),
         ),
         // It takes the id of the one just removed, as SQLite does.
         (

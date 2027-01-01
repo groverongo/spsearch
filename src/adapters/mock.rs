@@ -366,9 +366,16 @@ impl Store for MockStore {
         Ok(older.take(limit).cloned().collect())
     }
 
-    /// Like SQLite, gives the next id after the last one, even if that was used
-    /// by a notification deleted since.
+    /// Like SQLite, gives the next id after the last one. If the newest
+    /// notification was deleted, its id is given again.
     fn add_notification(&mut self, notification: &Notification) -> io::Result<NotificationId> {
+        // SQLite has a foreign key for this.
+        let unknown = |action| !self.actions.iter().any(|saved| saved.id == action);
+        if notification.action.is_some_and(unknown) {
+            return Err(io::Error::other(
+                "the action of the notification doesn't exist",
+            ));
+        }
         let last = self.notifications.last().map_or(0, |saved| saved.id.0);
         let id = NotificationId(last + 1);
         self.notifications.push(SavedNotification {

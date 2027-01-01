@@ -795,7 +795,8 @@ impl Catalog {
         let processing = Processing {
             total: remaining.len(),
             remaining,
-            // Processing it keeps the action it started with.
+            // Left empty: `plan_processing` takes the action from the entry
+            // that locked the item.
             ..Processing::default()
         };
         // Another instance may have changed them.
@@ -1092,7 +1093,6 @@ impl Catalog {
     }
 }
 
-/// What the user is doing to `item` now.
 /// Fails if either failed, with the messages of both.
 fn both(first: Result<(), String>, second: Result<(), String>) -> Result<(), String> {
     match (first, second) {
@@ -1102,6 +1102,7 @@ fn both(first: Result<(), String>, second: Result<(), String>) -> Result<(), Str
     }
 }
 
+/// What the user is doing to `item` now.
 fn item_action(kind: ActionKind, item: &ItemRecord) -> Action {
     Action {
         kind,
@@ -1741,6 +1742,185 @@ mod tests {
         catalog.start_processing("/a").unwrap();
         catalog.interrupt_processing();
         assert_eq!(catalog.notifications().len(), 1);
+    }
+
+    /// Saves everything in a [`MockStore`], except for what `fails`.
+    struct Failing {
+        store: MockStore,
+        fails: Fails,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fails {
+        Documents,
+        Status,
+    }
+
+    impl Failing {
+        fn fail_if(&self, fails: Fails) -> io::Result<()> {
+            if self.fails == fails {
+                return Err(io::Error::other("disk full"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Store for Failing {
+        fn load(&mut self) -> io::Result<(Vec<ItemRecord>, Vec<Tag>)> {
+            self.store.load()
+        }
+        fn add_item(&mut self, item: &ItemRecord, action: &Action) -> io::Result<ActionId> {
+            self.store.add_item(item, action)
+        }
+        fn add_tag(&mut self, tag: &Tag, action: &Action) -> io::Result<ActionId> {
+            self.store.add_tag(tag, action)
+        }
+        fn edit_item(
+            &mut self,
+            path: &str,
+            title: &str,
+            tags: &[String],
+            action: &Action,
+        ) -> io::Result<ActionId> {
+            self.store.edit_item(path, title, tags, action)
+        }
+        fn set_status(
+            &mut self,
+            path: &str,
+            status: Status,
+            action: Option<&Action>,
+        ) -> io::Result<Option<ActionId>> {
+            self.fail_if(Fails::Status)?;
+            self.store.set_status(path, status, action)
+        }
+        fn set_mount_point(&mut self, path: &str, mount_point: Option<&str>) -> io::Result<()> {
+            self.store.set_mount_point(path, mount_point)
+        }
+        fn documents(&mut self, path: &str) -> io::Result<HashSet<String>> {
+            self.store.documents(path)
+        }
+        fn add_document(
+            &mut self,
+            path: &str,
+            document: &Document,
+            approach: &str,
+        ) -> io::Result<()> {
+            self.fail_if(Fails::Documents)?;
+            self.store.add_document(path, document, approach)
+        }
+        fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
+            self.store.remove_document(path, name)
+        }
+        fn api_key(&mut self) -> io::Result<Option<String>> {
+            self.store.api_key()
+        }
+        fn set_api_key(&mut self, key: Option<&str>) -> io::Result<()> {
+            self.store.set_api_key(key)
+        }
+        fn parallel_embeds(&mut self) -> io::Result<Option<usize>> {
+            self.store.parallel_embeds()
+        }
+        fn set_parallel_embeds(&mut self, limit: usize) -> io::Result<()> {
+            self.store.set_parallel_embeds(limit)
+        }
+        fn result_limit(&mut self) -> io::Result<Option<usize>> {
+            self.store.result_limit()
+        }
+        fn set_result_limit(&mut self, limit: usize) -> io::Result<()> {
+            self.store.set_result_limit(limit)
+        }
+        fn add_query(
+            &mut self,
+            text: &str,
+            created_at: Timestamp,
+            found: &[DocumentMatch],
+        ) -> io::Result<QueryId> {
+            self.store.add_query(text, created_at, found)
+        }
+        fn queries(
+            &mut self,
+            before: Option<QueryId>,
+            limit: usize,
+        ) -> io::Result<Vec<SavedQuery>> {
+            self.store.queries(before, limit)
+        }
+        fn query_documents(&mut self, id: QueryId) -> io::Result<Vec<DocumentMatch>> {
+            self.store.query_documents(id)
+        }
+        fn query_batch_size(&mut self) -> io::Result<Option<usize>> {
+            self.store.query_batch_size()
+        }
+        fn set_query_batch_size(&mut self, size: usize) -> io::Result<()> {
+            self.store.set_query_batch_size(size)
+        }
+        fn quit_on_close(&mut self) -> io::Result<Option<bool>> {
+            self.store.quit_on_close()
+        }
+        fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()> {
+            self.store.set_quit_on_close(quit)
+        }
+        fn add_action(&mut self, action: &Action) -> io::Result<ActionId> {
+            self.store.add_action(action)
+        }
+        fn actions(
+            &mut self,
+            before: Option<ActionId>,
+            limit: usize,
+        ) -> io::Result<Vec<SavedAction>> {
+            self.store.actions(before, limit)
+        }
+        fn add_notification(&mut self, notification: &Notification) -> io::Result<NotificationId> {
+            self.store.add_notification(notification)
+        }
+        fn notifications(
+            &mut self,
+            before: Option<NotificationId>,
+            limit: usize,
+        ) -> io::Result<Vec<SavedNotification>> {
+            self.store.notifications(before, limit)
+        }
+        fn remove_notification(&mut self, id: NotificationId) -> io::Result<()> {
+            self.store.remove_notification(id)
+        }
+        fn chunks_job(&self, approach: &str) -> ChunksJob {
+            self.store.chunks_job(approach)
+        }
+    }
+
+    #[test]
+    fn store_failures_are_told_in_the_inbox_when_it_can_be_saved() {
+        use crate::domain::NotificationKind::ProcessingFailed;
+
+        for fails in [Fails::Documents, Fails::Status] {
+            let mut store = MockStore::empty();
+            store
+                .add_item(&idle_item("A", "/a"), &Action::example())
+                .unwrap();
+            let store = Failing { store, fails };
+            let mut catalog = Catalog::load(store, Unreliable, Unreliable).unwrap();
+            let names: &[&'static str] = if fails == Fails::Documents {
+                &["a"]
+            } else {
+                &[]
+            };
+            let error = process(&mut catalog, "/a", names).unwrap_err();
+            assert!(error.contains("disk full"), "{error}");
+            // Saving the notification worked, so its error isn't added.
+            assert!(!error.contains("inbox"), "{error}");
+            assert!(!catalog.is_processing("/a"));
+            let started = catalog.actions()[0].clone();
+            assert_eq!(started.action.kind, ActionKind::StartProcessing);
+            let [saved] = catalog.notifications() else {
+                panic!("there should be exactly one notification");
+            };
+            let saved = Rc::clone(saved);
+            let notification = &saved.notification;
+            assert_eq!(notification.kind, ProcessingFailed(FailureReason::Store));
+            assert_eq!(notification.message, error);
+            assert_eq!(notification.action, Some(started.id));
+            let stored = catalog.store.notifications(None, 10).unwrap();
+            assert_eq!(stored, [(*saved).clone()]);
+        }
     }
 
     #[test]
