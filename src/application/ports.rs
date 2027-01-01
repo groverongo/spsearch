@@ -8,10 +8,11 @@ use jiff::Timestamp;
 use crate::domain::{
     Action, ActionId, Contents, Document, DocumentMatch, ItemRecord, Notification, NotificationId,
     QueryId, ReadError, SavedAction, SavedNotification, SavedQuery, Scan, ScanError, Status, Tag,
+    TraceEvent,
 };
 
 /// Keeps items, their documents with chunks, tags, past queries, what the user
-/// did, notifications, and settings.
+/// did, notifications, the steps of jobs, and settings.
 ///
 /// Changes that take an [`Action`] keep it too. Either both are saved or neither
 /// is.
@@ -105,6 +106,11 @@ pub trait Store {
     ) -> io::Result<Vec<SavedNotification>>;
     /// Deletes a notification, if there is one with this id.
     fn remove_notification(&mut self, id: NotificationId) -> io::Result<()>;
+    /// Keeps steps of jobs, all or none of them. Their actions must exist.
+    fn add_trace_events(&mut self, events: &[TraceEvent]) -> io::Result<()>;
+    /// The steps kept for the job that followed `action`, in the order they
+    /// were added.
+    fn trace_events(&mut self, action: ActionId) -> io::Result<Vec<TraceEvent>>;
     /// Prepares to read all chunks with embeddings made with `approach`, to run
     /// on another thread. The store can be used meanwhile, and it isn't certain
     /// whether changes made since then are included.

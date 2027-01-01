@@ -1141,7 +1141,7 @@ mod tests {
     use crate::{
         adapters::mock::{MockEmbedder, MockStore},
         application::ports::ChunksJob,
-        domain::MAX_TAGS,
+        domain::{MAX_TAGS, TraceEvent},
     };
 
     fn contents(text: &str) -> Contents {
@@ -1754,6 +1754,7 @@ mod tests {
     enum Fails {
         Documents,
         Status,
+        Trace,
     }
 
     impl Failing {
@@ -1881,6 +1882,13 @@ mod tests {
         }
         fn remove_notification(&mut self, id: NotificationId) -> io::Result<()> {
             self.store.remove_notification(id)
+        }
+        fn add_trace_events(&mut self, events: &[TraceEvent]) -> io::Result<()> {
+            self.fail_if(Fails::Trace)?;
+            self.store.add_trace_events(events)
+        }
+        fn trace_events(&mut self, action: ActionId) -> io::Result<Vec<TraceEvent>> {
+            self.store.trace_events(action)
         }
         fn chunks_job(&self, approach: &str) -> ChunksJob {
             self.store.chunks_job(approach)
@@ -2473,6 +2481,12 @@ mod tests {
             fn remove_notification(&mut self, _: NotificationId) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
+            fn add_trace_events(&mut self, _: &[TraceEvent]) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn trace_events(&mut self, _: ActionId) -> io::Result<Vec<TraceEvent>> {
+                Err(io::Error::other("disk I/O error"))
+            }
             fn chunks_job(&self, _: &str) -> ChunksJob {
                 Box::new(|_| Err(io::Error::other("disk I/O error")))
             }
@@ -2665,6 +2679,12 @@ mod tests {
             }
             fn remove_notification(&mut self, _: NotificationId) -> io::Result<()> {
                 Ok(())
+            }
+            fn add_trace_events(&mut self, _: &[TraceEvent]) -> io::Result<()> {
+                Ok(())
+            }
+            fn trace_events(&mut self, _: ActionId) -> io::Result<Vec<TraceEvent>> {
+                Ok(Vec::new())
             }
             fn chunks_job(&self, _: &str) -> ChunksJob {
                 Box::new(|_| Err(io::Error::other("disk I/O error")))

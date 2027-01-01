@@ -13,8 +13,8 @@ use crate::{
         ports::{DocumentSource, Embedder, Store},
     },
     domain::{
-        Action, ActionId, Chunk, Color, Document, DocumentMatch, ItemRecord, Notification,
-        NotificationId, QueryId, Status, Tag,
+        Action, ActionId, Chunk, Color, Document, DocumentMatch, FailureReason, ItemRecord,
+        Notification, NotificationId, QueryId, Status, Tag, TraceEvent, TraceKind,
     },
 };
 
@@ -228,7 +228,7 @@ fn stores_behave_the_same() {
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 41] = [
+    let changes: [(bool, Change); 44] = [
         (
             true,
             Box::new(|store| store.add_tag(&tag("2"), &Action::example()).map(drop)),
@@ -382,6 +382,25 @@ fn stores_behave_the_same() {
             true,
             Box::new(|store| store.add_notification(&Notification::example()).map(drop)),
         ),
+        (
+            true,
+            Box::new(|store| {
+                let failed = TraceEvent {
+                    kind: TraceKind::Failed(FailureReason::Embedder),
+                    ..TraceEvent::example(ActionId(1))
+                };
+                store.add_trace_events(&[TraceEvent::example(ActionId(1)), failed])
+            }),
+        ),
+        (true, Box::new(|store| store.add_trace_events(&[]))),
+        // None are kept if the action of one doesn't exist.
+        (
+            false,
+            Box::new(|store| {
+                let events = [ActionId(1), ActionId(999)].map(TraceEvent::example);
+                store.add_trace_events(&events)
+            }),
+        ),
     ];
 
     // Chunks are read with another connection, so the database can't be in memory.
@@ -429,6 +448,10 @@ fn stores_behave_the_same() {
                 let (mock, sqlite) = (notifications.0.unwrap(), notifications.1.unwrap());
                 assert_eq!(mock, sqlite, "change {index}");
             }
+        }
+        for action in [1, 2, 999].map(ActionId) {
+            let events = (mock.trace_events(action), sqlite.trace_events(action));
+            assert_eq!(events.0.unwrap(), events.1.unwrap(), "change {index}");
         }
         for id in [1, 2, 3].map(QueryId) {
             let found = (mock.query_documents(id), sqlite.query_documents(id));
