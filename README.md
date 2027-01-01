@@ -116,9 +116,9 @@ Then, from the project's folder:
 
 ```sh
 mkdir -p target/rpm/SOURCES
-git archive --prefix=spsearch-0.1.0/ -o target/rpm/SOURCES/spsearch-0.1.0.tar.gz HEAD
+git archive --prefix=spsearch-0.3.0/ -o target/rpm/SOURCES/spsearch-0.3.0.tar.gz HEAD
 CARGO_BUILD_JOBS=4 rpmbuild -bb --define "_topdir $PWD/target/rpm" packaging/spsearch.spec
-sudo dnf install ./target/rpm/RPMS/x86_64/spsearch-0.1.0-1.*.x86_64.rpm
+sudo dnf install ./target/rpm/RPMS/x86_64/spsearch-0.3.0-1.*.x86_64.rpm
 ```
 
 - The package only has what's committed, as `git archive` packs `HEAD`.

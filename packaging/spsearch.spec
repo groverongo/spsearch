@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           spsearch
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Find documents by what they're about
 License:        MIT
@@ -48,5 +48,10 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/spsearch.desktop
 %{_datadir}/icons/hicolor/symbolic/apps/spsearch-symbolic.svg
 
 %changelog
+* Fri Jan 01 2027 groverongo <ugartegrover@gmail.com> - 0.3.0-1
+- Allow only one running instance, and show its window when launched again
+- Add a tray icon
+- New app icon
+
 * Sun Dec 27 2026 groverongo <ugartegrover@gmail.com> - 0.2.0-1
 - Release 0.2.0
