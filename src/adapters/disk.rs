@@ -1,6 +1,10 @@
 mod extract;
 
-use std::{fs, io, path::Path};
+use std::{
+    fs,
+    io::{self, Read},
+    path::Path,
+};
 
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
@@ -10,6 +14,9 @@ use crate::{
     application::ports::DocumentSource,
     domain::{Contents, FileStamp, FileState, Format, ReadError, Scan, ScanError, is_document},
 };
+
+/// How much of a file is read at a time to hash it.
+const HASH_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Finds documents in directories on disk.
 pub struct Disk;
@@ -28,6 +35,31 @@ impl DocumentSource for Disk {
         scan_with(directory, mount_point, is_mount_point)
     }
 
+    fn hash_file(
+        &self,
+        directory: &Path,
+        mount_point: Option<&str>,
+        name: &str,
+    ) -> Result<Vec<u8>, ReadError> {
+        // Read in parts, as only documents being processed need to be whole.
+        let hash = fs::File::open(directory.join(name)).and_then(|mut file| {
+            let mut hasher = Sha256::new();
+            let mut buffer = vec![0; HASH_BUFFER_BYTES];
+            loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => return Ok(hasher.finalize().to_vec()),
+                    Ok(read) => hasher.update(&buffer[..read]),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        });
+        // An unmounted drive looks as if the document had been deleted.
+        self.check_directory(directory, mount_point)
+            .map_err(ReadError::Directory)?;
+        hash.map_err(|error| ReadError::Document(error.to_string()))
+    }
+
     fn read_document(
         &self,
         directory: &Path,
@@ -37,7 +69,7 @@ impl DocumentSource for Disk {
         let seen_at = Timestamp::now();
         let file = directory.join(name);
         // Taken before reading, so that a change while it's read shows next time.
-        let stamp = fs::metadata(&file).and_then(|metadata| stamp(&metadata));
+        let stamp = fs::metadata(&file).and_then(|metadata| stamp_of(&metadata));
         let bytes = fs::read(&file);
         // An unmounted drive looks as if the document had been deleted.
         self.check_directory(directory, mount_point)
@@ -68,7 +100,7 @@ impl DocumentSource for Disk {
 }
 
 /// What `metadata` tells about its file.
-fn stamp(metadata: &fs::Metadata) -> io::Result<FileStamp> {
+fn stamp_of(metadata: &fs::Metadata) -> io::Result<FileStamp> {
     let modified = Timestamp::try_from(metadata.modified()?).map_err(io::Error::other)?;
     Ok(FileStamp {
         size: metadata.len(),
@@ -105,9 +137,11 @@ fn scan_with(
     mount_point: Option<&str>,
     is_mount_point: impl Fn(&Path) -> bool,
 ) -> Result<Scan, ScanError> {
+    let started_at = Timestamp::now();
     check_directory_with(directory, mount_point, &is_mount_point)?;
     let mut scan = Scan {
         mount_point: find_mount_point(directory, &is_mount_point)?,
+        started_at,
         ..Scan::default()
     };
     // What can't be read is spelled the same way as names, or the documents in
@@ -123,10 +157,12 @@ fn scan_with(
                 let name = relative(entry.path());
                 // Names have to be UTF-8. Other files couldn't be found again
                 // by their names to read them.
-                if entry.path().to_str().is_some() {
-                    scan.names.insert(name);
-                } else {
-                    scan.unreadable.push(name.into());
+                let stamp = entry.metadata().map_err(io::Error::from);
+                match stamp.and_then(|metadata| stamp_of(&metadata)) {
+                    Ok(stamp) if entry.path().to_str().is_some() => {
+                        scan.names.insert(name, stamp);
+                    }
+                    _ => scan.unreadable.push(name.into()),
                 }
             }
             Ok(_) => {}
@@ -188,9 +224,10 @@ fn is_mount_point(_: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     use super::*;
+    use crate::domain::Registered;
 
     fn scan(directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError> {
         Disk.scan(directory, mount_point)
@@ -198,6 +235,10 @@ mod tests {
 
     fn names(names: &[&'static str]) -> HashSet<String> {
         names.iter().map(|name| (*name).into()).collect()
+    }
+
+    fn names_of(scan: &Scan) -> HashSet<String> {
+        scan.names.keys().cloned().collect()
     }
 
     fn directory_with(files: &[&str]) -> tempfile::TempDir {
@@ -230,15 +271,48 @@ mod tests {
 
         let scan = scan(directory.path(), None).unwrap();
         let expected = names(&["a.txt", "B.MD", "sub/a.txt", "sub/deeper/c.md", "d.json"]);
-        assert_eq!(scan.names, expected);
+        assert_eq!(names_of(&scan), expected);
         assert!(scan.unreadable.is_empty());
+    }
+
+    #[test]
+    fn scans_tell_what_files_are_like_without_reading_them() {
+        let directory = directory_with(&[]);
+        fs::write(directory.path().join("a.md"), "abc").unwrap();
+        let before = Timestamp::now();
+        let scan = scan(directory.path(), None).unwrap();
+        let contents = Disk.read_document(directory.path(), None, "a.md").unwrap();
+        assert_eq!(scan.names["a.md"], contents.file.stamp);
+        assert_eq!(scan.names["a.md"].size, 3);
+        assert!(scan.started_at >= before && scan.started_at <= contents.file.seen_at);
+        assert!(scan.hashes.is_empty());
+    }
+
+    #[test]
+    fn files_are_hashed_as_they_are_read() {
+        let directory = directory_with(&[]);
+        // Longer than what is read at a time.
+        let bytes: Vec<u8> = (0..HASH_BUFFER_BYTES * 2 + 1).map(|i| i as u8).collect();
+        fs::write(directory.path().join("a.md"), &bytes).unwrap();
+        let hash = Disk.hash_file(directory.path(), None, "a.md");
+        assert_eq!(hash, Ok(Sha256::digest(&bytes).to_vec()));
+        let read = Disk.read_document(directory.path(), None, "a.md").unwrap();
+        assert_eq!(hash.unwrap(), read.file.hash);
+
+        let missing = Disk.hash_file(directory.path(), None, "missing.md");
+        assert!(matches!(missing, Err(ReadError::Document(_))));
+        let gone = directory.path().join("gone");
+        assert_eq!(
+            Disk.hash_file(&gone, None, "a.md"),
+            Err(ReadError::Directory(ScanError::NotFound))
+        );
     }
 
     #[test]
     fn hidden_directories_can_be_scanned_themselves() {
         let directory = directory_with(&[".notes/a.md"]);
         let scan = scan(&directory.path().join(".notes"), None).unwrap();
-        assert_eq!(scan.names, names(&["a.md"]));
+        assert_eq!(names_of(&scan), names(&["a.md"]));
     }
 
     #[test]
@@ -414,7 +488,7 @@ mod tests {
         let link = directory.path().join("link");
         symlink(&real, &link).unwrap();
         // The directory itself can be a link.
-        assert_eq!(scan(&link, None).unwrap().names, names(&["a.md"]));
+        assert_eq!(names_of(&scan(&link, None).unwrap()), names(&["a.md"]));
     }
 
     #[cfg(unix)]
@@ -456,7 +530,12 @@ mod tests {
         const UNLOCKED: u32 = 0o700;
         let directory = directory_with(&["a.md", "sub/b.md"]);
         let folder = directory.path().join("sub");
-        let registered = scan(directory.path(), None).unwrap().names;
+        let registered: HashMap<_, _> = scan(directory.path(), None)
+            .unwrap()
+            .names
+            .into_keys()
+            .map(|name| (name, Registered::default()))
+            .collect();
         assert_eq!(registered.len(), 2);
 
         fs::set_permissions(&folder, fs::Permissions::from_mode(LOCKED)).unwrap();
@@ -486,7 +565,7 @@ mod tests {
         fs::write(invalid(b"\xE9t\xE9/b.md"), "").unwrap();
 
         let mut scan = scan(directory.path(), None).unwrap();
-        assert_eq!(scan.names, names(&["a.md"]));
+        assert_eq!(names_of(&scan), names(&["a.md"]));
         scan.unreadable.sort_unstable();
         let expected = ["caf\u{FFFD}.md", "\u{FFFD}t\u{FFFD}/b.md"];
         assert_eq!(

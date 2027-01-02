@@ -11,9 +11,9 @@ use serde::Deserialize;
 use crate::{
     application::ports::{ChunksJob, Embedder, SavedChunk, Store},
     domain::{
-        Action, ActionId, Color, Document, DocumentMatch, FailureReason, Formats, ItemRecord,
-        Notification, NotificationId, NotificationKind, QueryId, SavedAction, SavedNotification,
-        SavedQuery, Status, Tag, TraceEvent,
+        Action, ActionId, Color, Document, DocumentMatch, FailureReason, FileState, Formats,
+        ItemRecord, Notification, NotificationId, NotificationKind, QueryId, Registered,
+        SavedAction, SavedNotification, SavedQuery, Status, Tag, TraceEvent,
     },
 };
 
@@ -322,11 +322,16 @@ impl Store for MockStore {
         Ok(())
     }
 
-    fn documents(&mut self, path: &str) -> io::Result<HashSet<String>> {
-        let documents = self.documents.get(path);
-        Ok(documents
-            .map(|documents| documents.keys().cloned().collect())
-            .unwrap_or_default())
+    fn documents(&mut self, path: &str) -> io::Result<HashMap<String, Registered>> {
+        let documents = self.documents.get(path).into_iter().flatten();
+        let registered = documents.map(|(name, (document, _))| {
+            let registered = Registered {
+                hash: document.hash.clone(),
+                file: document.file.clone(),
+            };
+            (name.clone(), registered)
+        });
+        Ok(registered.collect())
     }
 
     fn add_document(&mut self, path: &str, document: &Document, approach: &str) -> io::Result<()> {
@@ -336,6 +341,52 @@ impl Store for MockStore {
             .entry(document.name.clone())
             .or_insert_with(|| (document.clone(), approach.to_owned()));
         self.item_mut(&path)?.document_count = documents.len();
+        Ok(())
+    }
+
+    fn replace_document(
+        &mut self,
+        path: &str,
+        document: &Document,
+        approach: &str,
+    ) -> io::Result<()> {
+        self.item_mut(path)?;
+        self.remove_document(path, &document.name)?;
+        self.add_document(path, document, approach)
+    }
+
+    fn rename_document(
+        &mut self,
+        path: &str,
+        from: &str,
+        to: &str,
+        file: &FileState,
+    ) -> io::Result<()> {
+        let Some(documents) = self.documents.get_mut(path) else {
+            return Ok(());
+        };
+        if !documents.contains_key(from) {
+            return Ok(());
+        }
+        if documents.contains_key(to) {
+            return Err(io::Error::other("UNIQUE constraint failed: documents.name"));
+        }
+        let (mut document, approach) = documents.remove(from).expect("it was just found");
+        document.name = to.to_owned();
+        document.file = Some(file.clone());
+        documents.insert(to.to_owned(), (document, approach));
+        Ok(())
+    }
+
+    fn confirm_files(&mut self, path: &str, files: &[(String, FileState)]) -> io::Result<()> {
+        let Some(documents) = self.documents.get_mut(path) else {
+            return Ok(());
+        };
+        for (name, file) in files {
+            if let Some((document, _)) = documents.get_mut(name) {
+                document.file = Some(file.clone());
+            }
+        }
         Ok(())
     }
 
@@ -590,7 +641,8 @@ mod tests {
                 .add_document("/unknown", &document("1.md"), "")
                 .is_err()
         );
-        assert_eq!(store.documents("/new").unwrap(), ["2.md".into()].into());
+        let names = store.documents("/new").unwrap().into_keys();
+        assert_eq!(names.collect::<Vec<_>>(), ["2.md"]);
         store.set_status("/new", Status::Disabled, None).unwrap();
         assert!(store.documents("/new").unwrap().is_empty());
         assert!(store.set_status("/unknown", Status::Idle, None).is_err());

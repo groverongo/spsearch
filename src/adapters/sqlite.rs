@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt, fs, io,
     path::{Path, PathBuf},
     str::FromStr,
@@ -20,9 +20,10 @@ use crate::domain::Chunk;
 use crate::{
     application::ports::{ChunksJob, SavedChunk, Store},
     domain::{
-        Action, ActionId, ActionKind, Color, Document, DocumentMatch, FailureReason, FileState,
-        Format, Formats, ItemRecord, Notification, NotificationId, NotificationKind, QueryId,
-        SavedAction, SavedNotification, SavedQuery, Status, Tag, TraceEvent, TraceKind,
+        Action, ActionId, ActionKind, Color, Document, DocumentMatch, FailureReason, FileStamp,
+        FileState, Format, Formats, ItemRecord, Notification, NotificationId, NotificationKind,
+        QueryId, Registered, SavedAction, SavedNotification, SavedQuery, Status, Tag, TraceEvent,
+        TraceKind,
     },
 };
 
@@ -241,6 +242,8 @@ enum TraceName {
     Started,
     Scanned,
     DocumentRegistered,
+    DocumentUpdated,
+    DocumentRenamed,
     DocumentRemoved,
     DocumentSkipped,
     Finished,
@@ -260,6 +263,8 @@ fn trace_names(kind: TraceKind) -> (TraceName, Option<ReasonName>) {
         TraceKind::Started => TraceName::Started,
         TraceKind::Scanned => TraceName::Scanned,
         TraceKind::DocumentRegistered => TraceName::DocumentRegistered,
+        TraceKind::DocumentUpdated => TraceName::DocumentUpdated,
+        TraceKind::DocumentRenamed => TraceName::DocumentRenamed,
         TraceKind::DocumentRemoved => TraceName::DocumentRemoved,
         TraceKind::DocumentSkipped => TraceName::DocumentSkipped,
         TraceKind::Finished => TraceName::Finished,
@@ -288,6 +293,8 @@ fn trace_kind(name: TraceName, reason: Option<ReasonName>) -> sqlx::Result<Trace
         (TraceName::Started, None) => TraceKind::Started,
         (TraceName::Scanned, None) => TraceKind::Scanned,
         (TraceName::DocumentRegistered, None) => TraceKind::DocumentRegistered,
+        (TraceName::DocumentUpdated, None) => TraceKind::DocumentUpdated,
+        (TraceName::DocumentRenamed, None) => TraceKind::DocumentRenamed,
         (TraceName::DocumentRemoved, None) => TraceKind::DocumentRemoved,
         (TraceName::DocumentSkipped, None) => TraceKind::DocumentSkipped,
         (TraceName::Finished, None) => TraceKind::Finished,
@@ -465,13 +472,38 @@ impl Store for SqliteStore {
         block_on(update_mount_point(&mut self.connection, path, mount_point)).map_err(io_error)
     }
 
-    fn documents(&mut self, path: &str) -> io::Result<HashSet<String>> {
+    fn documents(&mut self, path: &str) -> io::Result<HashMap<String, Registered>> {
         block_on(load_documents(&mut self.connection, path)).map_err(io_error)
     }
 
     fn add_document(&mut self, path: &str, document: &Document, approach: &str) -> io::Result<()> {
         let connection = &mut self.connection;
         block_on(insert_document(connection, path, document, approach)).map_err(io_error)
+    }
+
+    fn replace_document(
+        &mut self,
+        path: &str,
+        document: &Document,
+        approach: &str,
+    ) -> io::Result<()> {
+        let connection = &mut self.connection;
+        block_on(replace_document(connection, path, document, approach)).map_err(io_error)
+    }
+
+    fn rename_document(
+        &mut self,
+        path: &str,
+        from: &str,
+        to: &str,
+        file: &FileState,
+    ) -> io::Result<()> {
+        let connection = &mut self.connection;
+        block_on(rename_document(connection, path, from, to, file)).map_err(io_error)
+    }
+
+    fn confirm_files(&mut self, path: &str, files: &[(String, FileState)]) -> io::Result<()> {
+        block_on(update_files(&mut self.connection, path, files)).map_err(io_error)
     }
 
     fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
@@ -860,15 +892,34 @@ async fn update_mount_point(
 async fn load_documents(
     connection: &mut SqliteConnection,
     path: &str,
-) -> sqlx::Result<HashSet<String>> {
-    let names: Vec<String> = query_scalar(
-        "SELECT name FROM documents
+) -> sqlx::Result<HashMap<String, Registered>> {
+    type Row = (
+        String,
+        Vec<u8>,
+        Option<i64>,
+        Option<i64>,
+        Option<Vec<u8>>,
+        Option<i64>,
+    );
+    let rows: Vec<Row> = query_as(
+        "SELECT name, hash, size, modified, file_hash, seen_at FROM documents
          WHERE directory_id = (SELECT id FROM directories WHERE path = ?)",
     )
     .bind(path)
     .fetch_all(connection)
     .await?;
-    Ok(names.into_iter().collect())
+    rows.into_iter()
+        .map(|(name, hash, size, modified, file_hash, seen_at)| {
+            let file = FileColumns {
+                size,
+                modified,
+                hash: file_hash,
+                seen_at,
+            };
+            let file = file.state()?;
+            Ok((name, Registered { hash, file }))
+        })
+        .collect()
 }
 
 async fn insert_document(
@@ -879,6 +930,32 @@ async fn insert_document(
 ) -> sqlx::Result<()> {
     // Rolled back when dropped without a commit.
     let mut transaction = connection.begin().await?;
+    if insert_document_with(&mut transaction, path, document, approach).await? {
+        transaction.commit().await?;
+    }
+    Ok(())
+}
+
+async fn replace_document(
+    connection: &mut SqliteConnection,
+    path: &str,
+    document: &Document,
+    approach: &str,
+) -> sqlx::Result<()> {
+    let mut transaction = connection.begin().await?;
+    delete_document(&mut transaction, path, &document.name).await?;
+    insert_document_with(&mut transaction, path, document, approach).await?;
+    transaction.commit().await
+}
+
+/// Returns whether the document was inserted, which it isn't if there is already
+/// one with its name.
+async fn insert_document_with(
+    transaction: &mut SqliteConnection,
+    path: &str,
+    document: &Document,
+    approach: &str,
+) -> sqlx::Result<bool> {
     // Without such a directory, its id is null and the insertion fails.
     let file = FileColumns::of(document.file.as_ref())?;
     let id: Option<i64> = query_scalar(
@@ -899,7 +976,7 @@ async fn insert_document(
     .await?;
     let Some(id) = id else {
         // Another instance has registered the document already.
-        return Ok(());
+        return Ok(false);
     };
     for (position, chunk) in document.chunks.iter().enumerate() {
         let values = chunk.embedding.iter();
@@ -915,6 +992,54 @@ async fn insert_document(
         .bind(chunk.range.start as i64)
         .bind(chunk.range.end as i64)
         .bind(embedding)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    Ok(true)
+}
+
+async fn rename_document(
+    connection: &mut SqliteConnection,
+    path: &str,
+    from: &str,
+    to: &str,
+    file: &FileState,
+) -> sqlx::Result<()> {
+    let file = FileColumns::of(Some(file))?;
+    query(
+        "UPDATE documents SET name = ?, size = ?, modified = ?, file_hash = ?, seen_at = ?
+         WHERE directory_id = (SELECT id FROM directories WHERE path = ?) AND name = ?",
+    )
+    .bind(to)
+    .bind(file.size)
+    .bind(file.modified)
+    .bind(file.hash)
+    .bind(file.seen_at)
+    .bind(path)
+    .bind(from)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+async fn update_files(
+    connection: &mut SqliteConnection,
+    path: &str,
+    files: &[(String, FileState)],
+) -> sqlx::Result<()> {
+    let mut transaction = connection.begin().await?;
+    for (name, file) in files {
+        let file = FileColumns::of(Some(file))?;
+        query(
+            "UPDATE documents SET size = ?, modified = ?, file_hash = ?, seen_at = ?
+             WHERE directory_id = (SELECT id FROM directories WHERE path = ?) AND name = ?",
+        )
+        .bind(file.size)
+        .bind(file.modified)
+        .bind(file.hash)
+        .bind(file.seen_at)
+        .bind(path)
+        .bind(name)
         .execute(&mut *transaction)
         .await?;
     }
@@ -1244,7 +1369,6 @@ impl FileColumns {
     }
 
     /// The state, unless any of it is missing.
-    #[cfg(test)]
     fn state(self) -> sqlx::Result<Option<FileState>> {
         let (Some(size), Some(modified), Some(hash), Some(seen_at)) =
             (self.size, self.modified, self.hash, self.seen_at)
@@ -1253,7 +1377,7 @@ impl FileColumns {
         };
         let size = u64::try_from(size).map_err(|error| sqlx::Error::Decode(error.into()))?;
         Ok(Some(FileState {
-            stamp: crate::domain::FileStamp {
+            stamp: FileStamp {
                 size,
                 modified: timestamp(modified)?,
             },
@@ -1458,7 +1582,7 @@ mod tests {
     use sqlx::Executor;
 
     use super::*;
-    use crate::domain::FileStamp;
+    use crate::domain::TraceStep;
 
     fn item(path: &'static str, tags: &[&'static str], status: Status) -> ItemRecord {
         ItemRecord {
@@ -1959,8 +2083,14 @@ mod tests {
 
     #[test]
     fn documents_belong_to_one_item() {
-        let names = |names: &[&'static str]| -> HashSet<String> {
+        let names = |names: &[&'static str]| -> Vec<String> {
             names.iter().map(|name| (*name).into()).collect()
+        };
+        let documents = |store: &mut SqliteStore, path| {
+            let names = store.documents(path).unwrap().into_keys();
+            let mut names: Vec<_> = names.collect();
+            names.sort_unstable();
+            names
         };
         let mut store = SqliteStore::in_memory();
         store
@@ -1979,15 +2109,15 @@ mod tests {
                 .add_document("/unknown", &document("1.md"), "")
                 .is_err()
         );
-        assert_eq!(store.documents("/a").unwrap(), names(&["1.md", "2.md"]));
-        assert_eq!(store.documents("/b").unwrap(), names(&["1.md"]));
+        assert_eq!(documents(&mut store, "/a"), names(&["1.md", "2.md"]));
+        assert_eq!(documents(&mut store, "/b"), names(&["1.md"]));
         let counts = store.load().unwrap().0.into_iter();
         let counts: Vec<_> = counts.map(|item| item.document_count).collect();
         assert_eq!(counts, [1, 2]);
 
         store.remove_document("/a", "1.md").unwrap();
-        assert_eq!(store.documents("/a").unwrap(), names(&["2.md"]));
-        assert_eq!(store.documents("/b").unwrap(), names(&["1.md"]));
+        assert_eq!(documents(&mut store, "/a"), names(&["2.md"]));
+        assert_eq!(documents(&mut store, "/b"), names(&["1.md"]));
     }
 
     #[test]
@@ -2266,6 +2396,45 @@ mod tests {
         while block_on(migrate(&mut store.connection, Direction::Down)).unwrap() > VERSION_BEFORE {}
         block_on(migrate(&mut store.connection, Direction::Up)).unwrap();
         assert_eq!(store.load().unwrap(), before);
+    }
+
+    #[test]
+    fn undoing_file_states_and_new_steps_keeps_the_rest() {
+        const BEFORE_FILE_STATES: i64 = 11;
+        let mut store = SqliteStore::in_memory();
+        store
+            .add_item(&item("/a", &[], Status::Idle), &Action::example())
+            .unwrap();
+        let file = FileState {
+            stamp: FileStamp {
+                size: 1,
+                modified: Timestamp::UNIX_EPOCH,
+            },
+            hash: vec![1],
+            seen_at: Timestamp::UNIX_EPOCH,
+        };
+        let document = Document {
+            file: Some(file),
+            ..document("a.md")
+        };
+        store.add_document("/a", &document, "x").unwrap();
+        let action = store.add_action(&Action::example()).unwrap();
+        let step = |step| TraceEvent::from_step(step, action, Timestamp::UNIX_EPOCH, None);
+        let sent = step(TraceStep::QuerySent { text: "cat" });
+        let renamed = step(TraceStep::Renamed { from: "a", to: "b" });
+        store.add_trace_events(&[sent.clone(), renamed]).unwrap();
+
+        while block_on(migrate(&mut store.connection, Direction::Down)).unwrap()
+            > BEFORE_FILE_STATES
+        {}
+        block_on(migrate(&mut store.connection, Direction::Up)).unwrap();
+        // Steps of kinds that weren't known are gone, and files are unknown.
+        assert_eq!(store.trace_events(action).unwrap(), [sent]);
+        let expected = Document {
+            file: None,
+            ..document
+        };
+        assert_eq!(store.document("/a", "a.md"), Some((expected, Vec::new())));
     }
 
     #[test]

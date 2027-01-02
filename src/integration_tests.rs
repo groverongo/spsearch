@@ -1,6 +1,11 @@
 //! Tests of the app together with its adapters, and of the borders between them.
 
-use std::{fs, ops::Range, path::Path};
+use std::{
+    fs,
+    ops::Range,
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 use jiff::Timestamp;
 
@@ -11,7 +16,7 @@ use crate::{
         sqlite::SqliteStore,
     },
     application::{
-        Catalog, NewItem, Step,
+        Catalog, NewItem, Pending, Step,
         ports::{DocumentSource, Embedder, Store},
     },
     domain::{
@@ -145,6 +150,79 @@ fn interrupted_processing_continues_where_it_stopped() {
     }
 }
 
+/// Makes the file at `path` look written `seconds` after 1970, long before it
+/// was seen.
+fn set_written(path: &Path, seconds: u64) {
+    let file = fs::File::options().write(true).open(path).unwrap();
+    let written = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    file.set_modified(written).unwrap();
+}
+
+#[test]
+fn modified_and_renamed_documents_are_found_and_processed_again() {
+    const WRITTEN: u64 = 1_000_000_000;
+    let (data, directory) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let names = ["1.md", "2.md", "3.md", "4.md"];
+    write_documents(directory.path(), &names);
+    let file = |name: &str| directory.path().join(name);
+    for name in names {
+        set_written(&file(name), WRITTEN);
+    }
+    let mut catalog = Catalog::load(SqliteStore::open_at(data.path()), Disk, MockEmbedder).unwrap();
+    let new = new_item(directory.path());
+    let path = new.path.clone();
+    catalog.create_item(new).unwrap();
+    start(&mut catalog, &path);
+    while take_step(&mut catalog, &path) {}
+    let rescan = |catalog: &mut Catalog| {
+        let scan = catalog.scan_job(&path)();
+        catalog.apply_scan(&path, scan).unwrap();
+        (
+            catalog.check(&path).unwrap().clone().unwrap(),
+            catalog.items()[0].status,
+        )
+    };
+    assert_eq!(rescan(&mut catalog), (Pending::default(), Status::Enabled));
+    let document = |name| SqliteStore::open_at(data.path()).document(&path, name);
+    let moved_chunks = document("3.md").unwrap().0.chunks;
+
+    fs::write(file("1.md"), "Changed text of 1.md").unwrap();
+    set_written(&file("1.md"), WRITTEN);
+    // Only when it was written changed.
+    set_written(&file("2.md"), WRITTEN + 1);
+    fs::create_dir(file("sub")).unwrap();
+    fs::rename(file("3.md"), file("sub/moved.md")).unwrap();
+    let pending = Pending {
+        modified: 1,
+        renamed: 1,
+        ..Pending::default()
+    };
+    assert_eq!(rescan(&mut catalog), (pending, Status::Idle));
+    let touched = document("2.md").unwrap().0.file.unwrap();
+    assert_eq!(
+        touched.stamp,
+        Disk.read_document(directory.path(), None, "2.md")
+            .unwrap()
+            .file
+            .stamp
+    );
+
+    start(&mut catalog, &path);
+    while take_step(&mut catalog, &path) {}
+    assert_eq!(rescan(&mut catalog), (Pending::default(), Status::Enabled));
+    assert_eq!(catalog.items()[0].document_count, 4);
+    let (updated, _) = document("1.md").unwrap();
+    let contents = Disk.read_document(directory.path(), None, "1.md").unwrap();
+    assert_eq!(updated.hash, contents.hash);
+    assert_eq!(
+        &contents.text[updated.chunks[0].range.clone()],
+        "Changed text of 1.md"
+    );
+    // Renamed documents keep their chunks.
+    assert!(document("3.md").is_none());
+    assert_eq!(document("sub/moved.md").unwrap().0.chunks, moved_chunks);
+}
+
 #[cfg(unix)]
 #[test]
 fn scans_know_where_the_drive_was_mounted() {
@@ -162,8 +240,12 @@ fn scans_know_where_the_drive_was_mounted() {
     assert!(catalog.scan_job(&path)().is_ok());
     assert!(catalog.check_job(&path)().is_ok());
 
+    let stamp = crate::domain::FileStamp {
+        size: 0,
+        modified: Timestamp::UNIX_EPOCH,
+    };
     let mounted = Scan {
-        names: ["a.md".into()].into(),
+        names: [("a.md".into(), stamp)].into(),
         mount_point: Some(path.clone()),
         ..Scan::default()
     };
@@ -248,10 +330,12 @@ fn stores_behave_the_same() {
     let unknown = empty.clone();
     let first = document("2.md", &[1, 2], &[4..9, 0..5]);
     let second = document("2.md", &[3], &[0..1, 1..2]);
+    let third = document("2.md", &[5], &[0..3, 3..4]);
+    let unknown_third = third.clone();
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 47] = [
+    let changes: [(bool, Change); 56] = [
         (
             true,
             Box::new(|store| store.add_tag(&tag("2"), &Action::example()).map(drop)),
@@ -320,6 +404,50 @@ fn stores_behave_the_same() {
         (
             false,
             Box::new(move |store| store.add_document("/unknown", &unknown, "x")),
+        ),
+        (
+            true,
+            Box::new(move |store| store.replace_document("/a", &third, "y")),
+        ),
+        (
+            false,
+            Box::new(move |store| store.replace_document("/unknown", &unknown_third, "y")),
+        ),
+        // There is already a document with that name.
+        (
+            false,
+            Box::new(|store| store.rename_document("/a", "2.md", "1.md", &file_state(b"x"))),
+        ),
+        (
+            true,
+            Box::new(|store| store.rename_document("/a", "2.md", "3.md", &file_state(b"x"))),
+        ),
+        (
+            true,
+            Box::new(|store| store.rename_document("/a", "3.md", "2.md", &file_state(b"yz"))),
+        ),
+        (
+            true,
+            Box::new(|store| store.rename_document("/a", "none.md", "4.md", &file_state(b"x"))),
+        ),
+        (
+            true,
+            Box::new(|store| store.rename_document("/unknown", "2.md", "4.md", &file_state(b"x"))),
+        ),
+        (
+            true,
+            Box::new(|store| {
+                let files = [
+                    ("1.md".into(), file_state(b"one")),
+                    ("2.md".into(), file_state(b"two")),
+                    ("none.md".into(), file_state(b"none")),
+                ];
+                store.confirm_files("/a", &files)
+            }),
+        ),
+        (
+            true,
+            Box::new(|store| store.confirm_files("/unknown", &[("1.md".into(), file_state(b""))])),
         ),
         (true, Box::new(|store| store.remove_document("/a", "1.md"))),
         (true, Box::new(|store| store.remove_document("/b", "1.md"))),
@@ -595,6 +723,8 @@ fn all_trace_kinds() -> Vec<TraceKind> {
         Started,
         Scanned,
         DocumentRegistered,
+        DocumentUpdated,
+        DocumentRenamed,
         DocumentRemoved,
         DocumentSkipped,
         Finished,
@@ -621,21 +751,23 @@ fn number(kind: TraceKind) -> usize {
         Started => 0,
         Scanned => 1,
         DocumentRegistered => 2,
-        DocumentRemoved => 3,
-        DocumentSkipped => 4,
-        Finished => 5,
-        Failed(Scan) => 6,
-        Failed(UnreadableDocuments) => 7,
-        Failed(MissingDirectory) => 8,
-        Failed(Embedder) => 9,
-        Failed(Store) => 10,
-        Interrupted => 11,
-        QuerySent => 12,
-        QueryAnalyzed => 13,
-        Compared => 14,
-        Selected => 15,
-        SearchFailed => 16,
-        Cancelled => 17,
+        DocumentUpdated => 3,
+        DocumentRenamed => 4,
+        DocumentRemoved => 5,
+        DocumentSkipped => 6,
+        Finished => 7,
+        Failed(Scan) => 8,
+        Failed(UnreadableDocuments) => 9,
+        Failed(MissingDirectory) => 10,
+        Failed(Embedder) => 11,
+        Failed(Store) => 12,
+        Interrupted => 13,
+        QuerySent => 14,
+        QueryAnalyzed => 15,
+        Compared => 16,
+        Selected => 17,
+        SearchFailed => 18,
+        Cancelled => 19,
     }
 }
 

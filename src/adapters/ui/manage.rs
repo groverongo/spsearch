@@ -150,8 +150,8 @@ impl Manage {
     }
 
     /// Looks for the documents of the item at `path`, without blocking.
-    fn scan(&self, path: &str, cx: &Context<Self>) -> Task<Result<Scan, ScanError>> {
-        let scan = self.catalog.read(cx).scan_job(path);
+    fn scan(&self, path: &str, cx: &mut Context<Self>) -> Task<Result<Scan, ScanError>> {
+        let scan = self.catalog.update(cx, |catalog, _| catalog.scan_job(path));
         cx.background_executor().spawn(async move { scan() })
     }
 
