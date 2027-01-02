@@ -109,14 +109,6 @@ impl NotificationKind {
             NotificationKind::SearchFailed => "Search failed",
         }
     }
-
-    /// Whether it tells about something that went wrong.
-    pub fn is_failure(self) -> bool {
-        matches!(
-            self,
-            NotificationKind::ProcessingFailed(_) | NotificationKind::SearchFailed
-        )
-    }
 }
 
 pub(super) fn counted(count: usize, noun: &str) -> String {

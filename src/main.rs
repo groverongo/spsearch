@@ -135,7 +135,6 @@ fn integration(
             let notification = DesktopNotification {
                 title: notification.kind.title().into(),
                 body: notification.message.clone(),
-                urgent: notification.kind.is_failure(),
             };
             desktop::show(notification, move || {
                 let _ = events_tx.try_send(ExternalEvent::ShowInbox);

@@ -133,7 +133,8 @@ pub struct Integration {
 #[derive(Clone, Copy)]
 enum WindowState {
     Closed,
-    Opening,
+    /// With the page it should open on, if one was asked for while it opens.
+    Opening(Option<Page>),
     Open(AnyWindowHandle),
 }
 
@@ -154,7 +155,7 @@ impl AppState {
             WindowState::Open(handle) => handle
                 .update(cx, |_, window, _| window.is_window_active())
                 .unwrap_or(false),
-            WindowState::Opening | WindowState::Closed => false,
+            WindowState::Opening(_) | WindowState::Closed => false,
         }
     }
 
@@ -188,10 +189,14 @@ impl AppState {
             {
                 return;
             }
-            WindowState::Opening => return,
+            WindowState::Opening(requested) => {
+                // The window takes the page when it's built.
+                state.borrow_mut().window = WindowState::Opening(page.or(requested));
+                return;
+            }
             WindowState::Open(_) | WindowState::Closed => {}
         }
-        state.borrow_mut().window = WindowState::Opening;
+        state.borrow_mut().window = WindowState::Opening(page);
         let (catalog, processor, tray_visible, last_page) = {
             let state = state.borrow();
             let processor = state.processor.clone();
@@ -204,15 +209,23 @@ impl AppState {
             )
         };
         // Errors that happened while the window was closed are shown there.
-        let initial_page = match page {
-            Some(page) => page,
-            None if processor.read(cx).errors().is_empty() => last_page,
-            None => Page::Manage,
+        let default_page = if processor.read(cx).errors().is_empty() {
+            last_page
+        } else {
+            Page::Manage
         };
         let state_for_shell = Rc::clone(state);
         let state_for_task = Rc::clone(state);
         let task = cx.open_window(window_options(cx), move |window, cx| {
-            state_for_shell.borrow_mut().window = WindowState::Open(window.window_handle());
+            let initial_page = {
+                let mut state = state_for_shell.borrow_mut();
+                let requested = match state.window {
+                    WindowState::Opening(requested) => requested,
+                    WindowState::Open(_) | WindowState::Closed => None,
+                };
+                state.window = WindowState::Open(window.window_handle());
+                requested.unwrap_or(default_page)
+            };
             cx.new(|cx| {
                 let pages = Pages {
                     catalog,
