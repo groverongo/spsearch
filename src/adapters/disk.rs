@@ -326,7 +326,10 @@ mod tests {
         fs::set_permissions(&folder, fs::Permissions::from_mode(UNLOCKED)).unwrap();
         let scan = scan.unwrap();
         assert_eq!(scan.unreadable.len(), usize::from(is_locked));
-        assert_eq!(scan.changes(&registered), Default::default());
+        assert_eq!(
+            scan.changes(&registered, crate::domain::Formats::default()),
+            Default::default()
+        );
     }
 
     #[cfg(target_os = "linux")]

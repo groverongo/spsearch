@@ -6,9 +6,78 @@ use std::{
 
 use super::chunks::Chunk;
 
-/// Which files count as documents, in lowercase. Directories with files of a
-/// type added here become idle the next time they're scanned.
-const EXTENSIONS: [&str; 3] = ["txt", "md", "json"];
+/// The kinds of files that count as documents. Scans find all of them, and
+/// [`Formats`] says which of them are registered when they're new.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    /// Read as it is, as UTF-8.
+    Text,
+    Pdf,
+    Xlsx,
+    Docx,
+}
+
+impl Format {
+    /// Those that the user can choose not to register.
+    pub const OPTIONAL: [Self; 3] = [Self::Pdf, Self::Xlsx, Self::Docx];
+
+    /// The extensions of its files, in lowercase. Directories with files of a
+    /// type added here become idle the next time they're scanned.
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Text => &["txt", "md", "json"],
+            Self::Pdf => &["pdf"],
+            Self::Xlsx => &["xlsx"],
+            Self::Docx => &["docx"],
+        }
+    }
+
+    /// The format of the file at `path`, going by its name.
+    pub fn of(path: &Path) -> Option<Self> {
+        let extension = path.extension()?;
+        [Self::Text, Self::Pdf, Self::Xlsx, Self::Docx]
+            .into_iter()
+            .find(|format| {
+                format
+                    .extensions()
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
+            })
+    }
+}
+
+/// Which formats are registered when documents of them are found. Changing this
+/// only affects documents found from then on: registered ones are kept, and only
+/// removed once their files are gone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Formats {
+    pub pdf: bool,
+    pub xlsx: bool,
+    pub docx: bool,
+}
+
+impl Formats {
+    /// Whether new documents of `format` are registered. Text always is.
+    pub fn allows(self, format: Format) -> bool {
+        match format {
+            Format::Text => true,
+            Format::Pdf => self.pdf,
+            Format::Xlsx => self.xlsx,
+            Format::Docx => self.docx,
+        }
+    }
+
+    /// The same, but with `format` allowed or not. Text can't be left out.
+    pub fn with(mut self, format: Format, allowed: bool) -> Self {
+        match format {
+            Format::Text => {}
+            Format::Pdf => self.pdf = allowed,
+            Format::Xlsx => self.xlsx = allowed,
+            Format::Docx => self.docx = allowed,
+        }
+        self
+    }
+}
 
 /// The documents found in a directory and its subfolders.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -81,12 +150,24 @@ impl fmt::Display for ScanError {
 impl Scan {
     /// Compares the documents found with the `registered` ones, in the order of
     /// their names. Those in folders that couldn't be read aren't deleted.
-    pub fn changes(&self, registered: &HashSet<String>) -> Changes {
+    ///
+    /// Documents of formats that `formats` leaves out aren't new. They're neither
+    /// new nor deleted while their files are there, so that leaving out a format
+    /// doesn't remove what was registered before. Names of no known format are
+    /// left to the scan, which found them as documents.
+    pub fn changes(&self, registered: &HashSet<String>, formats: Formats) -> Changes {
         let is_readable = |name: &String| {
             let name = Path::new(name);
             !self.unreadable.iter().any(|path| name.starts_with(path))
         };
-        let new = self.names.difference(registered).cloned();
+        let is_allowed = |name: &&String| {
+            Format::of(Path::new(name)).is_none_or(|format| formats.allows(format))
+        };
+        let new = self
+            .names
+            .difference(registered)
+            .filter(is_allowed)
+            .cloned();
         let deleted = registered.difference(&self.names).cloned();
         let mut changes = Changes {
             new: new.collect(),
@@ -98,13 +179,10 @@ impl Scan {
     }
 }
 
-/// Whether the file at `path` counts as a document, going by its name.
+/// Whether the file at `path` counts as a document, going by its name, whatever
+/// the [`Formats`] allowed.
 pub fn is_document(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| {
-        EXTENSIONS
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    })
+    Format::of(path).is_some()
 }
 
 #[cfg(test)]
@@ -121,10 +199,13 @@ mod tests {
             names: names(&["b", "a", "kept"]),
             ..Scan::default()
         };
-        let changes = scan.changes(&names(&["kept", "z", "y"]));
+        let changes = scan.changes(&names(&["kept", "z", "y"]), Formats::default());
         assert_eq!(changes.new, ["a", "b"]);
         assert_eq!(changes.deleted, ["y", "z"]);
-        assert_eq!(scan.changes(&scan.names), Changes::default());
+        assert_eq!(
+            scan.changes(&scan.names, Formats::default()),
+            Changes::default()
+        );
     }
 
     #[test]
@@ -134,10 +215,62 @@ mod tests {
             ..Scan::default()
         };
         let registered = names(&["locked/a.md", "locked2/a.md", "b.md"]);
-        let deleted = scan.changes(&registered).deleted;
+        let deleted = scan.changes(&registered, Formats::default()).deleted;
         assert_eq!(deleted, ["b.md", "locked2/a.md"]);
 
         scan.unreadable = vec![PathBuf::new()];
-        assert_eq!(scan.changes(&registered), Changes::default());
+        assert_eq!(
+            scan.changes(&registered, Formats::default()),
+            Changes::default()
+        );
+    }
+
+    #[test]
+    fn formats_are_recognized_by_extension_in_any_case() {
+        assert_eq!(Format::of(Path::new("a/b.MD")), Some(Format::Text));
+        assert_eq!(Format::of(Path::new("b.Pdf")), Some(Format::Pdf));
+        assert_eq!(Format::of(Path::new("b.xlsx")), Some(Format::Xlsx));
+        assert_eq!(Format::of(Path::new("b.DOCX")), Some(Format::Docx));
+        assert_eq!(Format::of(Path::new("b.doc")), None);
+        assert_eq!(Format::of(Path::new("pdf")), None);
+        assert!(is_document(Path::new("b.pdf")));
+    }
+
+    #[test]
+    fn only_documents_of_allowed_formats_are_new() {
+        let scan = Scan {
+            names: names(&["a.md", "b.pdf", "c.xlsx", "d.docx"]),
+            ..Scan::default()
+        };
+        let none = HashSet::new();
+        assert_eq!(scan.changes(&none, Formats::default()).new, ["a.md"]);
+        let pdf = Formats::default().with(Format::Pdf, true);
+        assert_eq!(scan.changes(&none, pdf).new, ["a.md", "b.pdf"]);
+        let all = Format::OPTIONAL
+            .into_iter()
+            .fold(Formats::default(), |formats, format| {
+                formats.with(format, true)
+            });
+        assert_eq!(scan.changes(&none, all).new.len(), 4);
+    }
+
+    #[test]
+    fn registered_documents_of_formats_left_out_are_kept_until_gone() {
+        let scan = Scan {
+            names: names(&["kept.pdf", "a.md"]),
+            ..Scan::default()
+        };
+        let registered = names(&["kept.pdf", "gone.pdf", "a.md"]);
+        let changes = scan.changes(&registered, Formats::default());
+        assert_eq!(changes.new, Vec::<String>::new());
+        assert_eq!(changes.deleted, ["gone.pdf"]);
+    }
+
+    #[test]
+    fn text_is_always_allowed() {
+        let formats = Formats::default().with(Format::Text, false);
+        assert!(formats.allows(Format::Text));
+        assert!(!formats.allows(Format::Pdf));
+        assert!(formats.with(Format::Pdf, true).allows(Format::Pdf));
     }
 }

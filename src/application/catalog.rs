@@ -17,10 +17,10 @@ use super::{
 use crate::domain::{
     ACTION_BATCH_SIZE, Action, ActionId, ActionKind, Chunk, Color, Contents,
     DEFAULT_PARALLEL_EMBEDS, DEFAULT_QUERY_BATCH_SIZE, DEFAULT_RESULT_LIMIT, Document,
-    DocumentMatch, Event, FailureReason, ItemRecord, NOTIFICATION_BATCH_SIZE, Notification,
-    NotificationId, Outcome, PARALLEL_EMBEDS, QUERY_BATCH_SIZES, QueryId, RESULT_LIMITS, Ranking,
-    ReadError, SavedAction, SavedNotification, SavedQuery, Scan, ScanError, Status, Tag, Trace,
-    TraceStep, check_details, check_query, simplified_path, split,
+    DocumentMatch, Event, FailureReason, Formats, ItemRecord, NOTIFICATION_BATCH_SIZE,
+    Notification, NotificationId, Outcome, PARALLEL_EMBEDS, QUERY_BATCH_SIZES, QueryId,
+    RESULT_LIMITS, Ranking, ReadError, SavedAction, SavedNotification, SavedQuery, Scan, ScanError,
+    Status, Tag, Trace, TraceStep, check_details, check_query, simplified_path, split,
 };
 
 /// All items, and all tags they can have.
@@ -902,7 +902,7 @@ impl Catalog {
             Rc::make_mut(item).mount_point = scan.mount_point.clone();
         }
 
-        let changes = scan.changes(&registered);
+        let changes = scan.changes(&registered, Formats::default());
         let pending = Pending {
             new: changes.new.len(),
             deleted: changes.deleted.len(),
