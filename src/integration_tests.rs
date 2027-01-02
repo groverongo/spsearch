@@ -508,9 +508,12 @@ fn inner_layers_do_not_depend_on_outer_ones() {
         "process",
         "read_dir",
     ];
+    /// Crates named like methods of the standard library, such as
+    /// `Iterator::zip`. They're only recognized in paths, such as `zip::`.
+    const NAMED_LIKE_METHODS: [&str; 1] = ["zip"];
     let mut outside = dependencies();
     assert!(outside.iter().any(|name| name == "gpui_platform"));
-    outside.retain(|name| name != ALLOWED_CRATE);
+    outside.retain(|name| name != ALLOWED_CRATE && !NAMED_LIKE_METHODS.contains(&name.as_str()));
     outside.extend(OUTSIDE.map(String::from));
 
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -532,11 +535,13 @@ fn inner_layers_do_not_depend_on_outer_ones() {
                 .split('"')
                 .step_by(2)
                 .flat_map(|code| code.split(|c: char| !c.is_alphanumeric() && c != '_'));
-            let forbidden: Vec<_> = words
+            let mut forbidden: Vec<_> = words
                 .filter(|word| {
                     outside.iter().any(|name| name == word) || also_outside == Some(*word)
                 })
                 .collect();
+            let paths = NAMED_LIKE_METHODS.into_iter();
+            forbidden.extend(paths.filter(|name| code.contains(&format!("{name}::"))));
             assert!(forbidden.is_empty(), "{}: {forbidden:?}", file.display());
         }
     }

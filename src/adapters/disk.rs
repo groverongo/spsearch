@@ -1,3 +1,5 @@
+mod extract;
+
 use std::{fs, io, path::Path};
 
 use sha2::{Digest, Sha256};
@@ -5,7 +7,7 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::{
     application::ports::DocumentSource,
-    domain::{Contents, ReadError, Scan, ScanError, is_document},
+    domain::{Contents, Format, ReadError, Scan, ScanError, is_document},
 };
 
 /// Finds documents in directories on disk.
@@ -36,9 +38,19 @@ impl DocumentSource for Disk {
         self.check_directory(directory, mount_point)
             .map_err(ReadError::Directory)?;
         let bytes = bytes.map_err(|error| ReadError::Document(error.to_string()))?;
+        let format = Format::of(Path::new(name)).unwrap_or(Format::Text);
+        let text = extract::extract(format, &bytes).map_err(ReadError::Document)?;
+        // Chunks are positions in the text, so the hash must change with it. That
+        // of text files is of their bytes, as it always was, so that documents
+        // registered before don't look changed. Other files could give other text
+        // once extraction changes.
+        let hash = match format {
+            Format::Text => Sha256::digest(&bytes),
+            _ => Sha256::digest(text.as_bytes()),
+        };
         Ok(Contents {
-            text: String::from_utf8_lossy(&bytes).into_owned(),
-            hash: Sha256::digest(&bytes).to_vec(),
+            text,
+            hash: hash.to_vec(),
         })
     }
 }
@@ -245,6 +257,64 @@ mod tests {
         let digits = hash("abc").into_iter().map(|byte| format!("{byte:02x}"));
         assert_eq!(digits.collect::<String>(), expected);
         assert_ne!(hash("abc"), hash("abd"));
+    }
+
+    #[test]
+    fn the_text_of_other_formats_is_extracted_and_hashed() {
+        let directory = directory_with(&[]);
+        let write = |name: &str, bytes: &[u8]| fs::write(directory.path().join(name), bytes);
+        write(
+            "a.docx",
+            &extract::tests::docx_with("<w:p><w:r><w:t>Word</w:t></w:r></w:p>"),
+        )
+        .unwrap();
+        write("b.xlsx", &extract::tests::xlsx_with(&[&["Cell"]])).unwrap();
+        write("c.pdf", &pdf_with("Portable")).unwrap();
+        write("broken.pdf", b"not a pdf").unwrap();
+        let read = |name| Disk.read_document(directory.path(), None, name);
+
+        let word = read("a.docx").unwrap();
+        assert_eq!(word.text, "Word\n");
+        assert_eq!(word.hash, Sha256::digest(b"Word\n").to_vec());
+        assert_eq!(read("b.xlsx").unwrap().text, "Sheet1\nCell\n");
+        assert!(read("c.pdf").unwrap().text.contains("Portable"));
+        // Only the document is skipped, not the directory.
+        assert!(matches!(read("broken.pdf"), Err(ReadError::Document(_))));
+    }
+
+    /// A PDF with one page that says `text` in a standard font.
+    fn pdf_with(text: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 24 Tf 72 720 Td ({text}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_owned(),
+            format!(
+                "<< /Length {} >>\nstream\n{stream}\nendstream",
+                stream.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_owned(),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            pdf.extend(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        let trailer = format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        );
+        pdf.extend(trailer.as_bytes());
+        pdf
     }
 
     #[cfg(unix)]
