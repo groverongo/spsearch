@@ -4,6 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use jiff::Timestamp;
+
 use super::chunks::Chunk;
 
 /// The kinds of files that count as documents. Scans find all of them, and
@@ -96,6 +98,10 @@ pub struct Document {
     pub name: String,
     /// The hash of the [`Contents`] that the chunks were made from.
     pub hash: Vec<u8>,
+    /// What its file was like when the chunks were made, or when it was last
+    /// found unchanged. It isn't known for documents registered before this was
+    /// kept.
+    pub file: Option<FileState>,
     pub chunks: Vec<Chunk>,
 }
 
@@ -105,6 +111,28 @@ pub struct Contents {
     pub text: String,
     /// Differs from that of any other contents.
     pub hash: Vec<u8>,
+    /// What its file was like when it was read.
+    pub file: FileState,
+}
+
+/// What can be told about a file without reading it. If either of them differs
+/// from before, the file may have changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    /// In bytes.
+    pub size: u64,
+    /// When it was last written, as far as its file system tells.
+    pub modified: Timestamp,
+}
+
+/// What was seen of a document's file at one point.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileState {
+    pub stamp: FileStamp,
+    /// The SHA-256 hash of its bytes, which tells for certain whether it changed.
+    pub hash: Vec<u8>,
+    /// When it was seen, taken before the file was looked at.
+    pub seen_at: Timestamp,
 }
 
 /// How the documents on disk differ from the registered ones.

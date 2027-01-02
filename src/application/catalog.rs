@@ -844,7 +844,7 @@ impl Catalog {
         });
         let embedder = Arc::clone(&self.embedder);
         Box::new(move || {
-            let Contents { text, hash } = read().map_err(EmbedError::Read)?;
+            let Contents { text, hash, file } = read().map_err(EmbedError::Read)?;
             let ranges = split(&text);
             let texts = ranges.iter().map(|range| text[range.clone()].to_owned());
             let texts: Vec<_> = texts.collect();
@@ -864,6 +864,7 @@ impl Catalog {
             Ok(Document {
                 name,
                 hash,
+                file: Some(file),
                 chunks: chunks.collect(),
             })
         })
@@ -1320,13 +1321,21 @@ mod tests {
     use crate::{
         adapters::mock::{MockEmbedder, MockStore},
         application::ports::ChunksJob,
-        domain::{MAX_TAGS, TraceEvent, TraceKind},
+        domain::{FileStamp, FileState, MAX_TAGS, TraceEvent, TraceKind},
     };
 
     fn contents(text: &str) -> Contents {
         Contents {
             text: text.into(),
             hash: text.into(),
+            file: FileState {
+                stamp: FileStamp {
+                    size: text.len() as u64,
+                    modified: Timestamp::UNIX_EPOCH,
+                },
+                hash: text.into(),
+                seen_at: Timestamp::UNIX_EPOCH,
+            },
         }
     }
 

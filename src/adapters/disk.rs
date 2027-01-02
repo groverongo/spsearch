@@ -2,12 +2,13 @@ mod extract;
 
 use std::{fs, io, path::Path};
 
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::{
     application::ports::DocumentSource,
-    domain::{Contents, Format, ReadError, Scan, ScanError, is_document},
+    domain::{Contents, FileStamp, FileState, Format, ReadError, Scan, ScanError, is_document},
 };
 
 /// Finds documents in directories on disk.
@@ -33,26 +34,46 @@ impl DocumentSource for Disk {
         mount_point: Option<&str>,
         name: &str,
     ) -> Result<Contents, ReadError> {
-        let bytes = fs::read(directory.join(name));
+        let seen_at = Timestamp::now();
+        let file = directory.join(name);
+        // Taken before reading, so that a change while it's read shows next time.
+        let stamp = fs::metadata(&file).and_then(|metadata| stamp(&metadata));
+        let bytes = fs::read(&file);
         // An unmounted drive looks as if the document had been deleted.
         self.check_directory(directory, mount_point)
             .map_err(ReadError::Directory)?;
-        let bytes = bytes.map_err(|error| ReadError::Document(error.to_string()))?;
+        let unreadable = |error: io::Error| ReadError::Document(error.to_string());
+        let (stamp, bytes) = (stamp.map_err(unreadable)?, bytes.map_err(unreadable)?);
         let format = Format::of(Path::new(name)).unwrap_or(Format::Text);
         let text = extract::extract(format, &bytes).map_err(ReadError::Document)?;
+        let file_hash = Sha256::digest(&bytes).to_vec();
         // Chunks are positions in the text, so the hash must change with it. That
         // of text files is of their bytes, as it always was, so that documents
         // registered before don't look changed. Other files could give other text
         // once extraction changes.
         let hash = match format {
-            Format::Text => Sha256::digest(&bytes),
-            _ => Sha256::digest(text.as_bytes()),
+            Format::Text => file_hash.clone(),
+            _ => Sha256::digest(text.as_bytes()).to_vec(),
         };
         Ok(Contents {
             text,
-            hash: hash.to_vec(),
+            hash,
+            file: FileState {
+                stamp,
+                hash: file_hash,
+                seen_at,
+            },
         })
     }
+}
+
+/// What `metadata` tells about its file.
+fn stamp(metadata: &fs::Metadata) -> io::Result<FileStamp> {
+    let modified = Timestamp::try_from(metadata.modified()?).map_err(io::Error::other)?;
+    Ok(FileStamp {
+        size: metadata.len(),
+        modified,
+    })
 }
 
 impl From<io::Error> for ScanError {
@@ -257,6 +278,32 @@ mod tests {
         let digits = hash("abc").into_iter().map(|byte| format!("{byte:02x}"));
         assert_eq!(digits.collect::<String>(), expected);
         assert_ne!(hash("abc"), hash("abd"));
+    }
+
+    #[test]
+    fn what_the_file_was_like_is_read_with_it() {
+        let directory = directory_with(&[]);
+        let file = directory.path().join("a.md");
+        fs::write(&file, "abc").unwrap();
+        let before = Timestamp::now();
+        let contents = Disk.read_document(directory.path(), None, "a.md").unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let expected = FileStamp {
+            size: 3,
+            modified: Timestamp::try_from(modified).unwrap(),
+        };
+        assert_eq!(contents.file.stamp, expected);
+        assert_eq!(contents.file.hash, contents.hash);
+        assert!(contents.file.seen_at >= before);
+
+        // Other files are hashed as they are, not only their text.
+        let word = extract::tests::docx_with("<w:p><w:r><w:t>Word</w:t></w:r></w:p>");
+        fs::write(directory.path().join("b.docx"), &word).unwrap();
+        let contents = Disk
+            .read_document(directory.path(), None, "b.docx")
+            .unwrap();
+        assert_eq!(contents.file.hash, Sha256::digest(&word).to_vec());
+        assert_ne!(contents.file.hash, contents.hash);
     }
 
     #[test]

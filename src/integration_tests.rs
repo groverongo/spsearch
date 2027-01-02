@@ -15,8 +15,9 @@ use crate::{
         ports::{DocumentSource, Embedder, Store},
     },
     domain::{
-        Action, ActionId, Chunk, Color, Document, DocumentMatch, FailureReason, Format, Formats,
-        ItemRecord, Notification, NotificationId, QueryId, Status, Tag, TraceEvent, TraceKind,
+        Action, ActionId, Chunk, Color, Document, DocumentMatch, FailureReason, FileStamp,
+        FileState, Format, Formats, ItemRecord, Notification, NotificationId, QueryId, Status, Tag,
+        TraceEvent, TraceKind,
     },
 };
 
@@ -132,6 +133,11 @@ fn interrupted_processing_continues_where_it_stopped() {
         // The chunks can be found in the file, which hasn't changed since.
         let contents = Disk.read_document(directory.path(), None, name).unwrap();
         assert_eq!(document.hash, contents.hash);
+        let file = document.file.unwrap();
+        assert_eq!(
+            (file.stamp, file.hash),
+            (contents.file.stamp, contents.file.hash)
+        );
         let text = &contents.text[document.chunks[0].range.clone()];
         assert_eq!(text, format!("Text of {name}"));
         let embeddings = MockEmbedder.embed(name, &[text.to_owned()]).unwrap();
@@ -189,6 +195,19 @@ fn read_chunks(store: &dyn Store, approach: &str) -> Vec<(String, String, Vec<f3
     chunks
 }
 
+/// A file with the bytes that `hash` stands for, seen at some point in 2026.
+fn file_state(hash: &[u8]) -> FileState {
+    let time: Timestamp = "2026-12-27T07:21:20.043971094Z".parse().unwrap();
+    FileState {
+        stamp: FileStamp {
+            size: hash.len() as u64,
+            modified: time,
+        },
+        hash: hash.to_vec(),
+        seen_at: time,
+    }
+}
+
 /// The catalog's own tests use `MockStore`, so it has to work like the real one.
 #[test]
 fn stores_behave_the_same() {
@@ -204,6 +223,8 @@ fn stores_behave_the_same() {
     let document = |name: &str, hash: &[u8], ranges: &[Range<usize>]| Document {
         name: name.into(),
         hash: hash.to_vec(),
+        // Documents registered before files were kept have none.
+        file: (!hash.is_empty()).then(|| file_state(hash)),
         chunks: ranges
             .iter()
             .map(|range| Chunk {

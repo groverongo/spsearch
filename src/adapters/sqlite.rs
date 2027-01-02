@@ -20,9 +20,9 @@ use crate::domain::Chunk;
 use crate::{
     application::ports::{ChunksJob, SavedChunk, Store},
     domain::{
-        Action, ActionId, ActionKind, Color, Document, DocumentMatch, FailureReason, Format,
-        Formats, ItemRecord, Notification, NotificationId, NotificationKind, QueryId, SavedAction,
-        SavedNotification, SavedQuery, Status, Tag, TraceEvent, TraceKind,
+        Action, ActionId, ActionKind, Color, Document, DocumentMatch, FailureReason, FileState,
+        Format, Formats, ItemRecord, Notification, NotificationId, NotificationKind, QueryId,
+        SavedAction, SavedNotification, SavedQuery, Status, Tag, TraceEvent, TraceKind,
     },
 };
 
@@ -381,13 +381,21 @@ impl SqliteStore {
     #[cfg(test)]
     pub fn document(&mut self, path: &str, name: &str) -> Option<(Document, Vec<String>)> {
         let document = query_as(
-            "SELECT id, hash FROM documents
+            "SELECT id, hash, size, modified, file_hash, seen_at FROM documents
              WHERE directory_id = (SELECT id FROM directories WHERE path = ?) AND name = ?",
         )
         .bind(path)
         .bind(name)
         .fetch_optional(&mut self.connection);
-        let (id, hash): (i64, Vec<u8>) = block_on(document).unwrap()?;
+        let (id, hash, size, modified, file_hash, seen_at): (i64, Vec<u8>, _, _, _, _) =
+            block_on(document).unwrap()?;
+        let file = FileColumns {
+            size,
+            modified,
+            hash: file_hash,
+            seen_at,
+        };
+        let file = file.state().unwrap();
         let chunks = query_as(
             "SELECT approach, start_byte, end_byte, embedding FROM chunks
              WHERE document_id = ? ORDER BY position",
@@ -406,7 +414,13 @@ impl SqliteStore {
         });
         let (chunks, approaches) = chunks.unzip();
         let name = name.to_owned();
-        Some((Document { name, hash, chunks }, approaches))
+        let document = Document {
+            name,
+            hash,
+            file,
+            chunks,
+        };
+        Some((document, approaches))
     }
 }
 
@@ -866,15 +880,21 @@ async fn insert_document(
     // Rolled back when dropped without a commit.
     let mut transaction = connection.begin().await?;
     // Without such a directory, its id is null and the insertion fails.
+    let file = FileColumns::of(document.file.as_ref())?;
     let id: Option<i64> = query_scalar(
-        "INSERT INTO documents (directory_id, name, hash)
-         VALUES ((SELECT id FROM directories WHERE path = ?), ?, ?)
+        "INSERT INTO documents
+         (directory_id, name, hash, size, modified, file_hash, seen_at)
+         VALUES ((SELECT id FROM directories WHERE path = ?), ?, ?, ?, ?, ?, ?)
          ON CONFLICT (directory_id, name) DO NOTHING
          RETURNING id",
     )
     .bind(path)
     .bind(document.name.as_str())
     .bind(document.hash.as_slice())
+    .bind(file.size)
+    .bind(file.modified)
+    .bind(file.hash)
+    .bind(file.seen_at)
     .fetch_optional(&mut *transaction)
     .await?;
     let Some(id) = id else {
@@ -1195,6 +1215,54 @@ fn timestamp(nanoseconds: i64) -> sqlx::Result<Timestamp> {
         .map_err(|error| sqlx::Error::Decode(error.into()))
 }
 
+/// How a [`FileState`] is kept in the `documents` table, where all of it may be
+/// null.
+struct FileColumns {
+    size: Option<i64>,
+    modified: Option<i64>,
+    hash: Option<Vec<u8>>,
+    seen_at: Option<i64>,
+}
+
+impl FileColumns {
+    fn of(file: Option<&FileState>) -> sqlx::Result<Self> {
+        let Some(file) = file else {
+            return Ok(Self {
+                size: None,
+                modified: None,
+                hash: None,
+                seen_at: None,
+            });
+        };
+        let size = i64::try_from(file.stamp.size);
+        Ok(Self {
+            size: Some(size.map_err(|error| sqlx::Error::Encode(error.into()))?),
+            modified: Some(nanoseconds(file.stamp.modified)?),
+            hash: Some(file.hash.clone()),
+            seen_at: Some(nanoseconds(file.seen_at)?),
+        })
+    }
+
+    /// The state, unless any of it is missing.
+    #[cfg(test)]
+    fn state(self) -> sqlx::Result<Option<FileState>> {
+        let (Some(size), Some(modified), Some(hash), Some(seen_at)) =
+            (self.size, self.modified, self.hash, self.seen_at)
+        else {
+            return Ok(None);
+        };
+        let size = u64::try_from(size).map_err(|error| sqlx::Error::Decode(error.into()))?;
+        Ok(Some(FileState {
+            stamp: crate::domain::FileStamp {
+                size,
+                modified: timestamp(modified)?,
+            },
+            hash,
+            seen_at: timestamp(seen_at)?,
+        }))
+    }
+}
+
 /// The unit in which the database keeps times.
 fn nanoseconds(timestamp: Timestamp) -> sqlx::Result<i64> {
     i64::try_from(timestamp.as_nanosecond()).map_err(|error| sqlx::Error::Encode(error.into()))
@@ -1390,6 +1458,7 @@ mod tests {
     use sqlx::Executor;
 
     use super::*;
+    use crate::domain::FileStamp;
 
     fn item(path: &'static str, tags: &[&'static str], status: Status) -> ItemRecord {
         ItemRecord {
@@ -1964,6 +2033,15 @@ mod tests {
             let document = Document {
                 name: name.into(),
                 hash: vec![0, 1, 255],
+                file: Some(FileState {
+                    stamp: FileStamp {
+                        size: u64::MAX >> 1,
+                        // Before 1970, as files can be.
+                        modified: "1960-01-01T00:00:00.5Z".parse().unwrap(),
+                    },
+                    hash: vec![2],
+                    seen_at: "2200-01-01T00:00:00Z".parse().unwrap(),
+                }),
                 chunks: chunks.clone(),
             };
             store.add_document("/a", &document, "test").unwrap();
