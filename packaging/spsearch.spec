@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           spsearch
-Version:        0.3.1
+Version:        0.4.0
 Release:        1%{?dist}
 Summary:        Find documents by what they're about
 License:        MIT
@@ -48,6 +48,12 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/spsearch.desktop
 %{_datadir}/icons/hicolor/symbolic/apps/spsearch-symbolic.svg
 
 %changelog
+* Fri Jan 01 2027 groverongo <ugartegrover@gmail.com> - 0.4.0-1
+- Process PDF, XLSX and DOCX documents once their formats are turned on in
+  Settings
+- Find modified documents, and choose which of them to process again
+- Find renamed documents, which aren't embedded again
+
 * Fri Jan 01 2027 groverongo <ugartegrover@gmail.com> - 0.3.1-1
 - Show on the Inbox's entry in the sidebar how many notifications are waiting
   to be dismissed
