@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    fs,
     hash::{DefaultHasher, Hash, Hasher},
     io,
     path::Path,
@@ -7,12 +8,13 @@ use std::{
 
 use jiff::Timestamp;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::{
     application::ports::{ChunksJob, Embedder, SavedChunk, Store},
     domain::{
-        Action, ActionId, Color, Document, DocumentMatch, FailureReason, FileState, Formats,
-        ItemRecord, Notification, NotificationId, NotificationKind, QueryId, Registered,
+        Action, ActionId, Color, Document, DocumentMatch, FailureReason, FileStamp, FileState,
+        Formats, ItemRecord, Notification, NotificationId, NotificationKind, QueryId, Registered,
         SavedAction, SavedNotification, SavedQuery, Status, Tag, TraceEvent,
     },
 };
@@ -161,6 +163,21 @@ impl MockNotification {
     }
 }
 
+/// What the file at `path` is like now, unless it can't be read.
+fn file_as_it_is(path: &Path) -> Option<FileState> {
+    let seen_at = Timestamp::now();
+    let metadata = fs::metadata(path).ok()?;
+    let bytes = fs::read(path).ok()?;
+    Some(FileState {
+        stamp: FileStamp {
+            size: metadata.len(),
+            modified: Timestamp::try_from(metadata.modified().ok()?).ok()?,
+        },
+        hash: Sha256::digest(&bytes).to_vec(),
+        seen_at,
+    })
+}
+
 /// The notifications the Inbox starts with, numbered from 1.
 fn mock_notifications() -> Vec<SavedNotification> {
     let mock: Vec<MockNotification> =
@@ -197,11 +214,13 @@ impl MockStore {
                 document_count: mock.documents.len(),
                 mount_point: mock.mount_point,
             };
-            // They look registered, but without any chunks.
+            // They look registered, but without any chunks. Their files are as
+            // they are now, so that they don't look modified.
             let names = mock.documents.into_iter();
             let without_chunks = names.map(|name| {
                 let document = Document {
                     name: name.clone(),
+                    file: file_as_it_is(&path.join(&name)),
                     ..Document::default()
                 };
                 (name, (document, String::new()))

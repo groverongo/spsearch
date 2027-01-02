@@ -223,6 +223,23 @@ fn modified_and_renamed_documents_are_found_and_processed_again() {
     assert_eq!(document("sub/moved.md").unwrap().0.chunks, moved_chunks);
 }
 
+#[test]
+fn documents_registered_for_cargo_mock_do_not_look_modified() {
+    let mut catalog = Catalog::load(MockStore::new(), Disk, MockEmbedder).unwrap();
+    let paths: Vec<_> = catalog
+        .items()
+        .iter()
+        .map(|item| item.path.clone())
+        .collect();
+    for path in paths {
+        let scan = catalog.scan_job(&path)();
+        catalog.apply_scan(&path, scan).unwrap();
+        if let Some(Ok(pending)) = catalog.check(&path) {
+            assert_eq!((pending.modified, pending.renamed), (0, 0), "{path}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn scans_know_where_the_drive_was_mounted() {
