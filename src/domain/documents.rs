@@ -120,6 +120,10 @@ pub struct Registered {
     pub hash: Vec<u8>,
     /// What its file was like when it was last seen, if that's known.
     pub file: Option<FileState>,
+    /// What its file was like when a scan last found it modified, if one did.
+    /// This isn't saved, as it only spares scans from hashing it again, or
+    /// reading it again if it has no [`Self::file`], while it stays like that.
+    pub found_modified: Option<FileState>,
 }
 
 impl Registered {
@@ -133,13 +137,26 @@ impl Registered {
     }
 
     /// Whether the file may have changed since it was last seen, if it's like
-    /// `stamp` now. A write soon before it was seen may have left its stamp.
+    /// `stamp` now.
     fn may_differ(&self, stamp: FileStamp) -> bool {
-        let Some(file) = &self.file else {
-            return true;
-        };
-        let racy_since = file.seen_at.saturating_sub(RACY_WINDOW);
-        file.stamp != stamp || racy_since.is_ok_and(|since| stamp.modified >= since)
+        self.file.as_ref().is_none_or(|file| file.may_differ(stamp))
+    }
+
+    /// What the file was like when a scan found it modified, if it may have
+    /// changed since it was last seen but not since that scan, as it's like
+    /// `stamp` now.
+    fn still_modified(&self, stamp: FileStamp) -> Option<&FileState> {
+        let found = self.found_modified.as_ref()?;
+        (self.may_differ(stamp) && !found.may_differ(stamp)).then_some(found)
+    }
+}
+
+impl FileState {
+    /// Whether the file may have changed since it was seen, if it's like `stamp`
+    /// now. A write soon before it was seen may have left its stamp.
+    fn may_differ(&self, stamp: FileStamp) -> bool {
+        let racy_since = self.seen_at.saturating_sub(RACY_WINDOW);
+        self.stamp != stamp || racy_since.is_ok_and(|since| stamp.modified >= since)
     }
 }
 
@@ -266,6 +283,8 @@ impl Scan {
                 continue;
             }
             let hashing = match registered.get(name) {
+                // It was found modified already, and hasn't changed since.
+                Some(document) if document.still_modified(*stamp).is_some() => continue,
                 Some(document) if document.may_differ(*stamp) => match document.file_hash(name) {
                     Some(_) => Hashing::File,
                     None => Hashing::Contents,
@@ -290,8 +309,9 @@ impl Scan {
     /// documents.
     ///
     /// Whether registered documents changed or were renamed is only known for
-    /// the files whose hashes [`Self::to_hash`] asked for. Those whose hashes
-    /// are missing, as they couldn't be read, are left as they are.
+    /// the files whose hashes [`Self::to_hash`] asked for, and for those found
+    /// modified before that haven't changed since. Those whose hashes are
+    /// missing, as they couldn't be read, are left as they are.
     pub fn changes(&self, registered: &HashMap<String, Registered>, formats: Formats) -> Changes {
         let mut new: Vec<_> = self
             .names
@@ -300,20 +320,35 @@ impl Scan {
             .cloned()
             .collect();
         new.sort_unstable();
+        let mut deleted = self.deleted(registered);
+        let renamed = self.renames(registered, &mut deleted, &mut new);
         let mut changes = Changes {
-            deleted: self.deleted(registered),
+            new,
+            deleted,
+            renamed,
             ..Changes::default()
         };
-        // Each file that is gone is paired with the first new one that has the
-        // same bytes.
+        self.check(registered, formats, &mut changes);
+        changes
+    }
+
+    /// Takes the registered documents whose files were moved or renamed out of
+    /// those `deleted`, and their new names out of those `new`. Each file that
+    /// is gone is paired with the first new one that has the same bytes.
+    fn renames(
+        &self,
+        registered: &HashMap<String, Registered>,
+        deleted: &mut Vec<String>,
+        new: &mut Vec<String>,
+    ) -> Vec<Renamed> {
         let mut by_hash: HashMap<&[u8], Vec<&String>> = HashMap::new();
-        for name in &new {
+        for name in new.iter() {
             if let Some(hash) = self.hashes.get(name) {
                 by_hash.entry(hash).or_default().push(name);
             }
         }
-        let mut renamed = HashSet::new();
-        changes.deleted.retain(|from| {
+        let mut renamed = Vec::new();
+        deleted.retain(|from| {
             let document = &registered[from];
             let Some(file) = &document.file else {
                 return true;
@@ -327,20 +362,42 @@ impl Scan {
             };
             let to = same.remove(index).clone();
             let file = self.seen(&to, file.hash.clone());
-            renamed.insert(to.clone());
             let from = from.clone();
-            changes.renamed.push(Renamed { from, to, file });
+            renamed.push(Renamed { from, to, file });
             false
         });
-        new.retain(|name| !renamed.contains(name));
-        changes.new = new;
+        let moved: HashSet<_> = renamed.iter().map(|renamed| &renamed.to).collect();
+        new.retain(|name| !moved.contains(name));
+        renamed
+    }
 
-        let mut found: Vec<_> = self.names.keys().collect();
-        found.sort_unstable();
-        for name in found {
+    /// Adds to the `changes` the registered documents found whose files changed,
+    /// and those whose files didn't though they may have looked so, in the
+    /// order of their names, with what their files are like now.
+    fn check(
+        &self,
+        registered: &HashMap<String, Registered>,
+        formats: Formats,
+        changes: &mut Changes,
+    ) {
+        let Changes {
+            modified,
+            confirmed,
+            ..
+        } = changes;
+        let mut found: Vec<_> = self.names.iter().collect();
+        found.sort_unstable_by_key(|(name, _)| *name);
+        for (name, stamp) in found {
             let Some(document) = registered.get(name) else {
                 continue;
             };
+            if !is_allowed(name, formats) {
+                continue;
+            }
+            if let Some(file) = document.still_modified(*stamp) {
+                modified.push((name.clone(), file.clone()));
+                continue;
+            }
             let Some(hash) = self.hashes.get(name) else {
                 continue;
             };
@@ -352,13 +409,12 @@ impl Scan {
                 },
             };
             let changed = if same {
-                &mut changes.confirmed
+                &mut *confirmed
             } else {
-                &mut changes.modified
+                &mut *modified
             };
             changed.push((name.clone(), self.seen(name, hash.clone())));
         }
-        changes
     }
 
     /// The registered documents that aren't on disk, in the order of their
@@ -450,6 +506,7 @@ mod tests {
                 hash: name.into(),
                 seen_at: registered_at(),
             }),
+            found_modified: None,
         };
         names
             .iter()
@@ -657,6 +714,44 @@ mod tests {
         assert_eq!(names_of(&changes.modified), ["b.md", "d.pdf"]);
         // From then on, the hash of their bytes is known.
         assert_eq!(changes.confirmed[1].1.hash, b"bytes of c");
+    }
+
+    #[test]
+    fn files_found_modified_are_not_read_again_until_they_change() {
+        let mut registered = registered(&["a.pdf", "b.md", "c.pdf"]);
+        let scan = Scan {
+            names: names(&["a.pdf", "b.md", "c.pdf"]),
+            started_at: registered_at(),
+            ..Scan::default()
+        };
+        let found_modified = |name: &str, stamp: FileStamp| FileState {
+            stamp,
+            hash: format!("changed {name}").into(),
+            seen_at: registered_at(),
+        };
+        for (name, document) in &mut registered {
+            document.file = None;
+            document.found_modified = Some(found_modified(name, scan.names[name]));
+        }
+        // That of c.pdf was written again after it was found modified.
+        let c = &mut registered.get_mut("c.pdf").unwrap().found_modified;
+        c.as_mut().unwrap().stamp.size += 1;
+
+        let to_hash = scan.to_hash(&registered, all_formats());
+        assert_eq!(to_hash, [("c.pdf".into(), Hashing::Contents)]);
+        let changes = scan.changes(&registered, all_formats());
+        assert_eq!(names_of(&changes.modified), ["a.pdf", "b.md"]);
+        assert_eq!(changes.modified[0].1.hash, b"changed a.pdf");
+
+        // Once another instance has processed it, its file is checked as before.
+        let a = registered.get_mut("a.pdf").unwrap();
+        a.file = Some(found_modified("a.pdf", scan.names["a.pdf"]));
+        assert_eq!(
+            scan.to_hash(&registered, all_formats()),
+            [("c.pdf".into(), Hashing::Contents)]
+        );
+        let changes = scan.changes(&registered, all_formats());
+        assert_eq!(names_of(&changes.modified), ["b.md"]);
     }
 
     #[test]

@@ -941,7 +941,15 @@ async fn load_documents(
                 seen_at,
             };
             let file = file.state()?;
-            Ok((name, Registered { hash, file }))
+            let found_modified = None;
+            Ok((
+                name,
+                Registered {
+                    hash,
+                    file,
+                    found_modified,
+                },
+            ))
         })
         .collect()
 }
@@ -1030,6 +1038,20 @@ async fn rename_document(
     file: &FileState,
 ) -> sqlx::Result<()> {
     let file = FileColumns::of(Some(file))?;
+    let mut transaction = connection.begin().await?;
+    let registered: Option<i64> = query_scalar(
+        "SELECT 1 FROM documents
+         WHERE directory_id = (SELECT id FROM directories WHERE path = ?) AND name = ?",
+    )
+    .bind(path)
+    .bind(to)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    if registered.is_some() {
+        // Another instance has registered it already.
+        delete_document(&mut transaction, path, from).await?;
+        return transaction.commit().await;
+    }
     query(
         "UPDATE documents SET name = ?, size = ?, modified = ?, file_hash = ?, seen_at = ?
          WHERE directory_id = (SELECT id FROM directories WHERE path = ?) AND name = ?",
@@ -1041,9 +1063,9 @@ async fn rename_document(
     .bind(file.seen_at)
     .bind(path)
     .bind(from)
-    .execute(connection)
+    .execute(&mut *transaction)
     .await?;
-    Ok(())
+    transaction.commit().await
 }
 
 /// Within a transaction, so that either all of them are saved or none are.

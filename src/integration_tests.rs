@@ -430,11 +430,6 @@ fn stores_behave_the_same() {
             false,
             Box::new(move |store| store.replace_document("/unknown", &unknown_third, "y")),
         ),
-        // There is already a document with that name.
-        (
-            false,
-            Box::new(|store| store.rename_document("/a", "2.md", "1.md", &file_state(b"x"))),
-        ),
         (
             true,
             Box::new(|store| store.rename_document("/a", "2.md", "3.md", &file_state(b"x"))),
@@ -485,6 +480,11 @@ fn stores_behave_the_same() {
                     .keep_documents("/unknown", &files, &Action::example())
                     .map(drop)
             }),
+        ),
+        // There is already a document with that name, so the other is removed.
+        (
+            true,
+            Box::new(|store| store.rename_document("/a", "2.md", "1.md", &file_state(b"x"))),
         ),
         (true, Box::new(|store| store.remove_document("/a", "1.md"))),
         (true, Box::new(|store| store.remove_document("/b", "1.md"))),

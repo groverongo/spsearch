@@ -5,6 +5,7 @@ mod tag;
 
 use std::{
     collections::{HashMap, HashSet},
+    ops::Range,
     path::Path,
     rc::Rc,
 };
@@ -13,6 +14,7 @@ use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
     ListAlignment, ListState, ParentElement, Render, Role, SharedString,
     StatefulInteractiveElement, Styled, Task, Window, div, list, prelude::FluentBuilder, px, rgb,
+    uniform_list,
 };
 use jiff::tz::TimeZone;
 
@@ -378,15 +380,30 @@ impl Manage {
         let reprocessed = count - review.kept.len();
         let all = checkbox("review-all", "Process all again", review.kept.is_empty())
             .on_click(cx.listener(|this, _, _, cx| this.toggle_kept(None, cx)));
-        let documents = review.modified.iter().enumerate().map(|(index, name)| {
-            let toggled = name.clone();
-            checkbox(
-                ("review-document", index),
-                name.clone(),
-                !review.kept.contains(name),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_kept(Some(&toggled), cx)))
-        });
+        // Only the rows in view are drawn, as there may be many. They must be
+        // of the same height, so their names don't wrap.
+        let documents = uniform_list(
+            "review-documents",
+            count,
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                let Some(review) = &this.review else {
+                    return Vec::new();
+                };
+                let rows = range.filter_map(|index| {
+                    let name = review.modified.get(index)?;
+                    let toggled = name.clone();
+                    let checked = !review.kept.contains(name);
+                    let row = checkbox(("review-document", index), name.clone(), checked);
+                    let toggle = cx.listener(move |this, _, _, cx| {
+                        this.toggle_kept(Some(&toggled), cx);
+                    });
+                    Some(row.w_full().truncate().on_click(toggle))
+                });
+                rows.collect()
+            }),
+        )
+        .w_full()
+        .max_h(px(REVIEW_LIST_MAX_HEIGHT));
         let label = if reprocessed == 0 && !self.has_other_changes(&review.path, cx) {
             "Keep as they are"
         } else {
@@ -412,14 +429,12 @@ impl Manage {
             .child(all)
             .child(
                 div()
-                    .id("review-documents")
+                    .id("review-list")
                     .role(Role::List)
                     .aria_label("Changed documents")
                     .flex()
                     .flex_col()
-                    .max_h(px(REVIEW_LIST_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .children(documents),
+                    .child(documents),
             )
             .child(
                 div()

@@ -347,6 +347,7 @@ impl Store for MockStore {
             let registered = Registered {
                 hash: document.hash.clone(),
                 file: document.file.clone(),
+                found_modified: None,
             };
             (name.clone(), registered)
         });
@@ -384,13 +385,14 @@ impl Store for MockStore {
         let Some(documents) = self.documents.get_mut(path) else {
             return Ok(());
         };
-        if !documents.contains_key(from) {
+        let Some((mut document, approach)) = documents.remove(from) else {
+            return Ok(());
+        };
+        if documents.contains_key(to) {
+            // Another instance has registered it already.
+            self.item_mut(path)?.document_count = self.documents[path].len();
             return Ok(());
         }
-        if documents.contains_key(to) {
-            return Err(io::Error::other("UNIQUE constraint failed: documents.name"));
-        }
-        let (mut document, approach) = documents.remove(from).expect("it was just found");
         document.name = to.to_owned();
         document.file = Some(file.clone());
         documents.insert(to.to_owned(), (document, approach));

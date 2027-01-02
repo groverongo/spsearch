@@ -62,9 +62,11 @@ pub trait Store {
         approach: &str,
     ) -> io::Result<()>;
     /// Gives the document called `from` of the item at `path` the name `to`,
-    /// which must not be registered, and keeps that its `file` is like this now.
-    /// Its chunks stay as they are. If there is no such document, nothing
-    /// changes.
+    /// and keeps that its `file` is like this now. Its chunks stay as they are.
+    /// If there is no such document, nothing changes. If one called `to` is
+    /// registered already, as another instance registered it, the one called
+    /// `from` is removed instead, with its chunks. Either all of this is saved
+    /// or nothing is.
     fn rename_document(
         &mut self,
         path: &str,

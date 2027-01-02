@@ -18,8 +18,8 @@ mod trace;
 pub use audit::{ACTION_BATCH_SIZE, Action, ActionId, ActionKind, SavedAction};
 pub use chunks::{Chunk, DEFAULT_PARALLEL_EMBEDS, PARALLEL_EMBEDS, split};
 pub use documents::{
-    Contents, Document, FileStamp, FileState, Format, Formats, Hashing, ReadError, Registered,
-    Renamed, Scan, ScanError, is_document,
+    Changes, Contents, Document, FileStamp, FileState, Format, Formats, Hashing, ReadError,
+    Registered, Renamed, Scan, ScanError, is_document,
 };
 pub use filter::{CreatedRange, ItemFilter};
 pub use history::{DEFAULT_QUERY_BATCH_SIZE, QUERY_BATCH_SIZES, QueryId, SavedQuery};
