@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, FocusHandle, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba,
-    StatefulInteractiveElement, Styled, Window, div, rgb,
+    AnyElement, App, ClickEvent, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, Rgba, StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 
 use super::tag::{tag_badge, tag_color};
@@ -74,6 +74,8 @@ pub struct Item {
     on_open: ClickListener,
     on_edit: ClickListener,
     on_toggle: ClickListener,
+    /// Shown below the process button.
+    review: Option<AnyElement>,
 }
 
 impl Item {
@@ -99,7 +101,14 @@ impl Item {
             on_open: Box::new(on_open),
             on_edit: Box::new(on_edit),
             on_toggle: Box::new(on_toggle),
+            review: None,
         }
+    }
+
+    /// Shows `review`, such as a popover, below the process button.
+    pub fn with_review(mut self, review: AnyElement) -> Self {
+        self.review = Some(review);
+        self
     }
 }
 
@@ -207,13 +216,14 @@ impl RenderOnce for Item {
             } else {
                 (Status::Enabled.icon(), "Process")
             };
-            button(
+            let button = button(
                 "process",
                 Label::with_icon(icon, label),
                 label,
                 process_locked,
                 self.on_process,
-            )
+            );
+            div().relative().child(button).children(self.review)
         });
         // This changes nothing, so it's never locked.
         let open_label = Label::with_icon(Icon::new(OPEN_ICON, theme::TEXT), "Open");

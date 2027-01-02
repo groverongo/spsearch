@@ -76,6 +76,15 @@ pub trait Store {
     /// by name, whose chunks stay as they are. Names that aren't registered are
     /// left out. Either all of this is saved or nothing is.
     fn confirm_files(&mut self, path: &str, files: &[(String, FileState)]) -> io::Result<()>;
+    /// Keeps what the `files` of documents of the item at `path` are like now,
+    /// as [`Self::confirm_files`] does, though they changed: the user keeps their
+    /// chunks as they are. Either this and the `action` are saved, or neither is.
+    fn keep_documents(
+        &mut self,
+        path: &str,
+        files: &[(String, FileState)],
+        action: &Action,
+    ) -> io::Result<ActionId>;
     /// Removes a document of the item at `path` and its chunks, if it's
     /// registered.
     fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()>;

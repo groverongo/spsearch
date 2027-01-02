@@ -390,6 +390,16 @@ impl Store for MockStore {
         Ok(())
     }
 
+    fn keep_documents(
+        &mut self,
+        path: &str,
+        files: &[(String, FileState)],
+        action: &Action,
+    ) -> io::Result<ActionId> {
+        self.confirm_files(path, files)?;
+        self.add_action(action)
+    }
+
     fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
         if let Some(documents) = self.documents.get_mut(path) {
             documents.remove(name);

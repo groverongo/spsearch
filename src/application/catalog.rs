@@ -35,6 +35,10 @@ pub struct Catalog {
     /// What the last scan of each item found, by path. Disabled items and those
     /// that haven't been scanned yet have none.
     checks: HashMap<String, Check>,
+    /// The documents whose files changed, with what they're like now, as the
+    /// last scan of each item found them, by path. The user may keep them as
+    /// they are rather than process them.
+    modified: HashMap<String, Vec<(String, FileState)>>,
     /// The items being processed, by path, which can't be changed meanwhile.
     /// Only the documents already registered are saved, so if the app closes,
     /// the items are idle again and the next scan finds what is left to do.
@@ -224,6 +228,7 @@ impl Catalog {
             items: items.into_iter().map(Rc::new).collect(),
             tags,
             checks: HashMap::new(),
+            modified: HashMap::new(),
             processing: HashMap::new(),
             processed_in_batch: 0,
             store: Box::new(store),
@@ -356,6 +361,8 @@ impl Catalog {
         self.formats = formats;
         let processing = &self.processing;
         self.checks.retain(|path, _| processing.contains_key(path));
+        self.modified
+            .retain(|path, _| processing.contains_key(path));
         Ok(())
     }
 
@@ -808,6 +815,43 @@ impl Catalog {
         self.checks.get(path)
     }
 
+    /// The names of the documents of the item at `path` whose files changed, as
+    /// far as the last scan found, less those processed since.
+    pub fn modified_documents(&self, path: &str) -> Vec<&str> {
+        let modified = self.modified.get(path).into_iter().flatten();
+        modified.map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// Keeps the documents called `names` of the item at `path`, whose files
+    /// changed, as they are: they aren't processed again until their files
+    /// change once more. The item is scanned again, which tells whether anything
+    /// is left to do.
+    pub fn keep_documents(&mut self, path: &str, names: &[String]) -> Result<(), String> {
+        self.check_unlocked(path)?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let modified = self.modified.get(path).into_iter().flatten();
+        let files: Vec<_> = modified
+            .filter(|(name, _)| names.contains(name))
+            .cloned()
+            .collect();
+        if files.len() != names.len() {
+            return Err("These documents have changed since they were checked. Try again".into());
+        }
+        let item = find_item(&mut self.items, path)?;
+        let action = item_action(ActionKind::KeepDocuments, item);
+        let title = item.title.clone();
+        let id = self
+            .store
+            .keep_documents(path, &files, &action)
+            .map_err(|error| format!("Couldn't keep the documents of {title}: {error}"))?;
+        self.show_action(id, action);
+        self.checks.remove(path);
+        self.modified.remove(path);
+        Ok(())
+    }
+
     /// Whether scanning the item at `path` is of use now.
     pub fn can_be_scanned(&self, path: &str) -> bool {
         let is_disabled = |item: &Rc<ItemRecord>| item.status == Status::Disabled;
@@ -1005,6 +1049,8 @@ impl Catalog {
             unreadable: scan.unreadable.len(),
         };
         self.checks.insert(item.path.clone(), Ok(pending));
+        self.modified
+            .insert(item.path.clone(), changes.modified.clone());
         // Removing and renaming come first, as embedding can fail.
         let deleted = changes.deleted.into_iter().map(Change::Remove);
         let renamed = changes.renamed.into_iter().map(Change::Rename);
@@ -1222,7 +1268,12 @@ impl Catalog {
                 *count += 1;
                 &mut pending.new
             }
-            Some(Change::Update { .. }) => &mut pending.modified,
+            Some(Change::Update { name, .. }) => {
+                if let Some(modified) = self.modified.get_mut(path) {
+                    modified.retain(|(modified, _)| *modified != name);
+                }
+                &mut pending.modified
+            }
             Some(Change::Rename(_)) => &mut pending.renamed,
             Some(Change::Remove(_)) => {
                 *count = count.saturating_sub(1);
@@ -1344,6 +1395,7 @@ impl Catalog {
             item.document_count = 0;
             item.mount_point = None;
             self.checks.remove(path);
+            self.modified.remove(path);
         }
         if let Some((id, action)) = id.zip(action) {
             self.show_action(id, action);
@@ -2544,6 +2596,15 @@ mod tests {
             self.fail_if(Fails::Documents)?;
             self.store.confirm_files(path, files)
         }
+        fn keep_documents(
+            &mut self,
+            path: &str,
+            files: &[(String, FileState)],
+            action: &Action,
+        ) -> io::Result<ActionId> {
+            self.fail_if(Fails::Documents)?;
+            self.store.keep_documents(path, files, action)
+        }
         fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
             self.fail_if(Fails::Removal)?;
             self.store.remove_document(path, name)
@@ -2971,6 +3032,63 @@ mod tests {
     }
 
     #[test]
+    fn modified_documents_can_be_kept_as_they_are() {
+        let mut store = MockStore::empty();
+        store
+            .add_item(&idle_item("A", "/a"), &Action::example())
+            .unwrap();
+        let mut catalog = catalog_from(store);
+        process(&mut catalog, "/a", &["a.md", "b.md"]).unwrap();
+        let mut changed = scan(&["a.md", "b.md"]).unwrap();
+        for name in ["a.md", "b.md"] {
+            changed.names.get_mut(name).unwrap().size += 1;
+            changed.hashes.insert(name.into(), b"other bytes".to_vec());
+        }
+        catalog.apply_scan("/a", Ok(changed.clone())).unwrap();
+        assert_eq!(catalog.modified_documents("/a"), ["a.md", "b.md"]);
+
+        let unknown = ["c.md".to_owned()];
+        assert!(catalog.keep_documents("/a", &unknown).is_err());
+        catalog.start_processing("/a").unwrap();
+        assert!(catalog.keep_documents("/a", &["a.md".into()]).is_err());
+        catalog.interrupt_processing();
+        let actions = catalog.actions().len();
+        catalog.keep_documents("/a", &["a.md".into()]).unwrap();
+        assert_eq!(catalog.actions().len(), actions + 1);
+        assert_eq!(catalog.actions()[0].action.kind, ActionKind::KeepDocuments);
+        // It's scanned again to tell what is left.
+        assert_eq!(catalog.check("/a"), None);
+        let a = catalog
+            .store
+            .documents("/a")
+            .unwrap()
+            .remove("a.md")
+            .unwrap();
+        let a = a.file.unwrap();
+        assert_eq!(
+            (a.stamp, a.hash),
+            (changed.names["a.md"], b"other bytes".to_vec())
+        );
+
+        // Only its file changing again makes it modified once more.
+        catalog.apply_scan("/a", Ok(changed.clone())).unwrap();
+        assert_eq!(catalog.modified_documents("/a"), ["b.md"]);
+        assert_eq!(catalog.items()[0].status, Status::Idle);
+        changed
+            .hashes
+            .insert("a.md".into(), b"edited again".to_vec());
+        catalog.apply_scan("/a", Ok(changed.clone())).unwrap();
+        assert_eq!(catalog.modified_documents("/a"), ["a.md", "b.md"]);
+
+        // Processed ones are no longer modified.
+        catalog.start_processing("/a").unwrap();
+        catalog.plan_processing("/a", Ok(changed)).unwrap();
+        while take_step(&mut catalog, "/a").unwrap() {}
+        assert!(catalog.modified_documents("/a").is_empty());
+        assert_eq!(catalog.items()[0].status, Status::Enabled);
+    }
+
+    #[test]
     fn files_found_unchanged_are_kept_as_they_are_now() {
         let mut store = MockStore::empty();
         store
@@ -3366,6 +3484,14 @@ mod tests {
             fn confirm_files(&mut self, _: &str, _: &[(String, FileState)]) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
+            fn keep_documents(
+                &mut self,
+                _: &str,
+                _: &[(String, FileState)],
+                _: &Action,
+            ) -> io::Result<ActionId> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
             fn remove_document(&mut self, _: &str, _: &str) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
@@ -3593,6 +3719,14 @@ mod tests {
             }
             fn confirm_files(&mut self, _: &str, _: &[(String, FileState)]) -> io::Result<()> {
                 Ok(())
+            }
+            fn keep_documents(
+                &mut self,
+                _: &str,
+                _: &[(String, FileState)],
+                _: &Action,
+            ) -> io::Result<ActionId> {
+                Ok(ActionId(1))
             }
             fn remove_document(&mut self, _: &str, _: &str) -> io::Result<()> {
                 Ok(())

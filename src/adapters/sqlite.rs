@@ -158,6 +158,7 @@ enum ActionName {
     EnableItem,
     CreateTag,
     Ask,
+    KeepDocuments,
 }
 
 impl From<ActionKind> for ActionName {
@@ -170,6 +171,7 @@ impl From<ActionKind> for ActionName {
             ActionKind::EnableItem => Self::EnableItem,
             ActionKind::CreateTag => Self::CreateTag,
             ActionKind::Ask => Self::Ask,
+            ActionKind::KeepDocuments => Self::KeepDocuments,
         }
     }
 }
@@ -184,6 +186,7 @@ impl From<ActionName> for ActionKind {
             ActionName::EnableItem => Self::EnableItem,
             ActionName::CreateTag => Self::CreateTag,
             ActionName::Ask => Self::Ask,
+            ActionName::KeepDocuments => Self::KeepDocuments,
         }
     }
 }
@@ -503,7 +506,28 @@ impl Store for SqliteStore {
     }
 
     fn confirm_files(&mut self, path: &str, files: &[(String, FileState)]) -> io::Result<()> {
-        block_on(update_files(&mut self.connection, path, files)).map_err(io_error)
+        block_on(async {
+            let mut transaction = self.connection.begin().await?;
+            update_files(&mut transaction, path, files).await?;
+            transaction.commit().await
+        })
+        .map_err(io_error)
+    }
+
+    fn keep_documents(
+        &mut self,
+        path: &str,
+        files: &[(String, FileState)],
+        action: &Action,
+    ) -> io::Result<ActionId> {
+        block_on(async {
+            let mut transaction = self.connection.begin().await?;
+            update_files(&mut transaction, path, files).await?;
+            let id = insert_action(&mut transaction, action).await?;
+            transaction.commit().await?;
+            Ok(id)
+        })
+        .map_err(io_error)
     }
 
     fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
@@ -1022,12 +1046,12 @@ async fn rename_document(
     Ok(())
 }
 
+/// Within a transaction, so that either all of them are saved or none are.
 async fn update_files(
-    connection: &mut SqliteConnection,
+    transaction: &mut SqliteConnection,
     path: &str,
     files: &[(String, FileState)],
 ) -> sqlx::Result<()> {
-    let mut transaction = connection.begin().await?;
     for (name, file) in files {
         let file = FileColumns::of(Some(file))?;
         query(
@@ -1043,7 +1067,7 @@ async fn update_files(
         .execute(&mut *transaction)
         .await?;
     }
-    transaction.commit().await
+    Ok(())
 }
 
 /// Calls `add` with each chunk in the database at `path` that was embedded with
@@ -2399,7 +2423,7 @@ mod tests {
     }
 
     #[test]
-    fn undoing_file_states_and_new_steps_keeps_the_rest() {
+    fn undoing_file_states_and_new_kinds_keeps_the_rest() {
         const BEFORE_FILE_STATES: i64 = 11;
         let mut store = SqliteStore::in_memory();
         store
@@ -2423,13 +2447,21 @@ mod tests {
         let sent = step(TraceStep::QuerySent { text: "cat" });
         let renamed = step(TraceStep::Renamed { from: "a", to: "b" });
         store.add_trace_events(&[sent.clone(), renamed]).unwrap();
+        let kept = Action {
+            kind: ActionKind::KeepDocuments,
+            ..Action::example()
+        };
+        store.keep_documents("/a", &[], &kept).unwrap();
+        let actions = store.actions(None, 10).unwrap();
 
         while block_on(migrate(&mut store.connection, Direction::Down)).unwrap()
             > BEFORE_FILE_STATES
         {}
         block_on(migrate(&mut store.connection, Direction::Up)).unwrap();
-        // Steps of kinds that weren't known are gone, and files are unknown.
+        // Steps and actions of kinds that weren't known are gone, and files are
+        // unknown.
         assert_eq!(store.trace_events(action).unwrap(), [sent]);
+        assert_eq!(store.actions(None, 10).unwrap(), actions[1..]);
         let expected = Document {
             file: None,
             ..document

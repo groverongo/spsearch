@@ -20,9 +20,9 @@ use crate::{
         ports::{DocumentSource, Embedder, Store},
     },
     domain::{
-        Action, ActionId, Chunk, Color, Document, DocumentMatch, FailureReason, FileStamp,
-        FileState, Format, Formats, ItemRecord, Notification, NotificationId, QueryId, Status, Tag,
-        TraceEvent, TraceKind,
+        Action, ActionId, ActionKind, Chunk, Color, Document, DocumentMatch, FailureReason,
+        FileStamp, FileState, Format, Formats, ItemRecord, Notification, NotificationId, QueryId,
+        Status, Tag, TraceEvent, TraceKind,
     },
 };
 
@@ -335,7 +335,7 @@ fn stores_behave_the_same() {
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 56] = [
+    let changes: [(bool, Change); 58] = [
         (
             true,
             Box::new(|store| store.add_tag(&tag("2"), &Action::example()).map(drop)),
@@ -448,6 +448,26 @@ fn stores_behave_the_same() {
         (
             true,
             Box::new(|store| store.confirm_files("/unknown", &[("1.md".into(), file_state(b""))])),
+        ),
+        (
+            true,
+            Box::new(|store| {
+                let kept = Action {
+                    kind: ActionKind::KeepDocuments,
+                    ..Action::example()
+                };
+                let files = [("2.md".into(), file_state(b"kept"))];
+                store.keep_documents("/a", &files, &kept).map(drop)
+            }),
+        ),
+        (
+            true,
+            Box::new(|store| {
+                let files = [("1.md".into(), file_state(b"kept"))];
+                store
+                    .keep_documents("/unknown", &files, &Action::example())
+                    .map(drop)
+            }),
         ),
         (true, Box::new(|store| store.remove_document("/a", "1.md"))),
         (true, Box::new(|store| store.remove_document("/b", "1.md"))),
