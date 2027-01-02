@@ -282,6 +282,29 @@ mod tests {
         assert!(matches!(read("broken.pdf"), Err(ReadError::Document(_))));
     }
 
+    #[test]
+    fn the_samples_for_cargo_mock_can_be_read() {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("mock/directories");
+        for (name, expected) in [
+            ("downloads/guide.pdf", "Add a folder on the Manage page"),
+            (
+                "reports/budget.xlsx",
+                "Budget 2026\nQuarter\tBudget\tSpent\tNotes\nQ1\t12000",
+            ),
+            (
+                "meetings/2026-11-05.docx",
+                "Planning meeting, 5 November 2026\n",
+            ),
+        ] {
+            let contents = Disk.read_document(&samples, None, name).unwrap();
+            assert!(
+                contents.text.contains(expected),
+                "{name}: {:?}",
+                contents.text
+            );
+        }
+    }
+
     /// A PDF with one page that says `text` in a standard font.
     fn pdf_with(text: &str) -> Vec<u8> {
         let stream = format!("BT /F1 24 Tf 72 720 Td ({text}) Tj ET");
