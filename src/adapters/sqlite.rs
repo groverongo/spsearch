@@ -1,6 +1,6 @@
 use std::{
-    collections::{HashMap, HashSet},
-    fs, io,
+    collections::HashMap,
+    fmt, fs, io,
     path::{Path, PathBuf},
     str::FromStr,
     time::{Duration, Instant},
@@ -20,9 +20,10 @@ use crate::domain::Chunk;
 use crate::{
     application::ports::{ChunksJob, SavedChunk, Store},
     domain::{
-        Action, ActionId, ActionKind, Color, Document, DocumentMatch, FailureReason, ItemRecord,
-        Notification, NotificationId, NotificationKind, QueryId, SavedAction, SavedNotification,
-        SavedQuery, Status, Tag, TraceEvent, TraceKind,
+        Action, ActionId, ActionKind, Color, Document, DocumentMatch, FailureReason, FileStamp,
+        FileState, Format, Formats, ItemRecord, Notification, NotificationId, NotificationKind,
+        QueryId, Registered, SavedAction, SavedNotification, SavedQuery, Status, Tag, TraceEvent,
+        TraceKind,
     },
 };
 
@@ -36,6 +37,8 @@ const PARALLEL_EMBEDS_SETTING: &str = "parallel_embeds";
 const RESULT_LIMIT_SETTING: &str = "result_limit";
 const QUERY_BATCH_SIZE_SETTING: &str = "query_batch_size";
 const QUIT_ON_CLOSE_SETTING: &str = "quit_on_close";
+/// The formats that new documents are registered in, as [`FormatNames`].
+const FORMATS_SETTING: &str = "document_formats";
 
 /// How long to wait while another program is writing to the database. Saving
 /// blocks the window, so this is much shorter than the default of 5 seconds.
@@ -108,6 +111,42 @@ impl From<StatusName> for Status {
     }
 }
 
+/// How [`Formats`] are written in the database: the names of those allowed,
+/// separated by commas. Text is always allowed, so it has no name. Names that
+/// aren't known, such as those of a later version, are left out when reading.
+struct FormatNames(Formats);
+
+impl FormatNames {
+    const NAMES: [(Format, &str); 3] = [
+        (Format::Pdf, "pdf"),
+        (Format::Xlsx, "xlsx"),
+        (Format::Docx, "docx"),
+    ];
+}
+
+impl fmt::Display for FormatNames {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let allowed = Self::NAMES
+            .iter()
+            .filter(|(format, _)| self.0.allows(*format));
+        let names: Vec<_> = allowed.map(|(_, name)| *name).collect();
+        formatter.write_str(&names.join(","))
+    }
+}
+
+impl FromStr for FormatNames {
+    type Err = std::convert::Infallible;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let names: Vec<_> = value.split(',').collect();
+        let known = Self::NAMES.iter().filter(|(_, name)| names.contains(name));
+        let formats = known.fold(Formats::default(), |formats, (format, _)| {
+            formats.with(*format, true)
+        });
+        Ok(Self(formats))
+    }
+}
+
 /// How an [`ActionKind`] is written in the database.
 #[derive(sqlx::Type)]
 #[sqlx(rename_all = "snake_case")]
@@ -119,6 +158,7 @@ enum ActionName {
     EnableItem,
     CreateTag,
     Ask,
+    KeepDocuments,
 }
 
 impl From<ActionKind> for ActionName {
@@ -131,6 +171,7 @@ impl From<ActionKind> for ActionName {
             ActionKind::EnableItem => Self::EnableItem,
             ActionKind::CreateTag => Self::CreateTag,
             ActionKind::Ask => Self::Ask,
+            ActionKind::KeepDocuments => Self::KeepDocuments,
         }
     }
 }
@@ -145,6 +186,7 @@ impl From<ActionName> for ActionKind {
             ActionName::EnableItem => Self::EnableItem,
             ActionName::CreateTag => Self::CreateTag,
             ActionName::Ask => Self::Ask,
+            ActionName::KeepDocuments => Self::KeepDocuments,
         }
     }
 }
@@ -203,6 +245,8 @@ enum TraceName {
     Started,
     Scanned,
     DocumentRegistered,
+    DocumentUpdated,
+    DocumentRenamed,
     DocumentRemoved,
     DocumentSkipped,
     Finished,
@@ -222,6 +266,8 @@ fn trace_names(kind: TraceKind) -> (TraceName, Option<ReasonName>) {
         TraceKind::Started => TraceName::Started,
         TraceKind::Scanned => TraceName::Scanned,
         TraceKind::DocumentRegistered => TraceName::DocumentRegistered,
+        TraceKind::DocumentUpdated => TraceName::DocumentUpdated,
+        TraceKind::DocumentRenamed => TraceName::DocumentRenamed,
         TraceKind::DocumentRemoved => TraceName::DocumentRemoved,
         TraceKind::DocumentSkipped => TraceName::DocumentSkipped,
         TraceKind::Finished => TraceName::Finished,
@@ -250,6 +296,8 @@ fn trace_kind(name: TraceName, reason: Option<ReasonName>) -> sqlx::Result<Trace
         (TraceName::Started, None) => TraceKind::Started,
         (TraceName::Scanned, None) => TraceKind::Scanned,
         (TraceName::DocumentRegistered, None) => TraceKind::DocumentRegistered,
+        (TraceName::DocumentUpdated, None) => TraceKind::DocumentUpdated,
+        (TraceName::DocumentRenamed, None) => TraceKind::DocumentRenamed,
         (TraceName::DocumentRemoved, None) => TraceKind::DocumentRemoved,
         (TraceName::DocumentSkipped, None) => TraceKind::DocumentSkipped,
         (TraceName::Finished, None) => TraceKind::Finished,
@@ -343,13 +391,21 @@ impl SqliteStore {
     #[cfg(test)]
     pub fn document(&mut self, path: &str, name: &str) -> Option<(Document, Vec<String>)> {
         let document = query_as(
-            "SELECT id, hash FROM documents
+            "SELECT id, hash, size, modified, file_hash, seen_at FROM documents
              WHERE directory_id = (SELECT id FROM directories WHERE path = ?) AND name = ?",
         )
         .bind(path)
         .bind(name)
         .fetch_optional(&mut self.connection);
-        let (id, hash): (i64, Vec<u8>) = block_on(document).unwrap()?;
+        let (id, hash, size, modified, file_hash, seen_at): (i64, Vec<u8>, _, _, _, _) =
+            block_on(document).unwrap()?;
+        let file = FileColumns {
+            size,
+            modified,
+            hash: file_hash,
+            seen_at,
+        };
+        let file = file.state().unwrap();
         let chunks = query_as(
             "SELECT approach, start_byte, end_byte, embedding FROM chunks
              WHERE document_id = ? ORDER BY position",
@@ -368,7 +424,13 @@ impl SqliteStore {
         });
         let (chunks, approaches) = chunks.unzip();
         let name = name.to_owned();
-        Some((Document { name, hash, chunks }, approaches))
+        let document = Document {
+            name,
+            hash,
+            file,
+            chunks,
+        };
+        Some((document, approaches))
     }
 }
 
@@ -413,13 +475,59 @@ impl Store for SqliteStore {
         block_on(update_mount_point(&mut self.connection, path, mount_point)).map_err(io_error)
     }
 
-    fn documents(&mut self, path: &str) -> io::Result<HashSet<String>> {
+    fn documents(&mut self, path: &str) -> io::Result<HashMap<String, Registered>> {
         block_on(load_documents(&mut self.connection, path)).map_err(io_error)
     }
 
     fn add_document(&mut self, path: &str, document: &Document, approach: &str) -> io::Result<()> {
         let connection = &mut self.connection;
         block_on(insert_document(connection, path, document, approach)).map_err(io_error)
+    }
+
+    fn replace_document(
+        &mut self,
+        path: &str,
+        document: &Document,
+        approach: &str,
+    ) -> io::Result<()> {
+        let connection = &mut self.connection;
+        block_on(replace_document(connection, path, document, approach)).map_err(io_error)
+    }
+
+    fn rename_document(
+        &mut self,
+        path: &str,
+        from: &str,
+        to: &str,
+        file: &FileState,
+    ) -> io::Result<()> {
+        let connection = &mut self.connection;
+        block_on(rename_document(connection, path, from, to, file)).map_err(io_error)
+    }
+
+    fn confirm_files(&mut self, path: &str, files: &[(String, FileState)]) -> io::Result<()> {
+        block_on(async {
+            let mut transaction = self.connection.begin().await?;
+            update_files(&mut transaction, path, files).await?;
+            transaction.commit().await
+        })
+        .map_err(io_error)
+    }
+
+    fn keep_documents(
+        &mut self,
+        path: &str,
+        files: &[(String, FileState)],
+        action: &Action,
+    ) -> io::Result<ActionId> {
+        block_on(async {
+            let mut transaction = self.connection.begin().await?;
+            update_files(&mut transaction, path, files).await?;
+            let id = insert_action(&mut transaction, action).await?;
+            transaction.commit().await?;
+            Ok(id)
+        })
+        .map_err(io_error)
     }
 
     fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
@@ -487,6 +595,15 @@ impl Store for SqliteStore {
 
     fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()> {
         self.set_setting(QUIT_ON_CLOSE_SETTING, quit)
+    }
+
+    fn formats(&mut self) -> io::Result<Option<Formats>> {
+        let names: Option<FormatNames> = self.setting(FORMATS_SETTING)?;
+        Ok(names.map(|FormatNames(formats)| formats))
+    }
+
+    fn set_formats(&mut self, formats: Formats) -> io::Result<()> {
+        self.set_setting(FORMATS_SETTING, FormatNames(formats))
     }
 
     fn add_action(&mut self, action: &Action) -> io::Result<ActionId> {
@@ -799,15 +916,42 @@ async fn update_mount_point(
 async fn load_documents(
     connection: &mut SqliteConnection,
     path: &str,
-) -> sqlx::Result<HashSet<String>> {
-    let names: Vec<String> = query_scalar(
-        "SELECT name FROM documents
+) -> sqlx::Result<HashMap<String, Registered>> {
+    type Row = (
+        String,
+        Vec<u8>,
+        Option<i64>,
+        Option<i64>,
+        Option<Vec<u8>>,
+        Option<i64>,
+    );
+    let rows: Vec<Row> = query_as(
+        "SELECT name, hash, size, modified, file_hash, seen_at FROM documents
          WHERE directory_id = (SELECT id FROM directories WHERE path = ?)",
     )
     .bind(path)
     .fetch_all(connection)
     .await?;
-    Ok(names.into_iter().collect())
+    rows.into_iter()
+        .map(|(name, hash, size, modified, file_hash, seen_at)| {
+            let file = FileColumns {
+                size,
+                modified,
+                hash: file_hash,
+                seen_at,
+            };
+            let file = file.state()?;
+            let found_modified = None;
+            Ok((
+                name,
+                Registered {
+                    hash,
+                    file,
+                    found_modified,
+                },
+            ))
+        })
+        .collect()
 }
 
 async fn insert_document(
@@ -818,21 +962,53 @@ async fn insert_document(
 ) -> sqlx::Result<()> {
     // Rolled back when dropped without a commit.
     let mut transaction = connection.begin().await?;
+    if insert_document_with(&mut transaction, path, document, approach).await? {
+        transaction.commit().await?;
+    }
+    Ok(())
+}
+
+async fn replace_document(
+    connection: &mut SqliteConnection,
+    path: &str,
+    document: &Document,
+    approach: &str,
+) -> sqlx::Result<()> {
+    let mut transaction = connection.begin().await?;
+    delete_document(&mut transaction, path, &document.name).await?;
+    insert_document_with(&mut transaction, path, document, approach).await?;
+    transaction.commit().await
+}
+
+/// Returns whether the document was inserted, which it isn't if there is already
+/// one with its name.
+async fn insert_document_with(
+    transaction: &mut SqliteConnection,
+    path: &str,
+    document: &Document,
+    approach: &str,
+) -> sqlx::Result<bool> {
     // Without such a directory, its id is null and the insertion fails.
+    let file = FileColumns::of(document.file.as_ref())?;
     let id: Option<i64> = query_scalar(
-        "INSERT INTO documents (directory_id, name, hash)
-         VALUES ((SELECT id FROM directories WHERE path = ?), ?, ?)
+        "INSERT INTO documents
+         (directory_id, name, hash, size, modified, file_hash, seen_at)
+         VALUES ((SELECT id FROM directories WHERE path = ?), ?, ?, ?, ?, ?, ?)
          ON CONFLICT (directory_id, name) DO NOTHING
          RETURNING id",
     )
     .bind(path)
     .bind(document.name.as_str())
     .bind(document.hash.as_slice())
+    .bind(file.size)
+    .bind(file.modified)
+    .bind(file.hash)
+    .bind(file.seen_at)
     .fetch_optional(&mut *transaction)
     .await?;
     let Some(id) = id else {
         // Another instance has registered the document already.
-        return Ok(());
+        return Ok(false);
     };
     for (position, chunk) in document.chunks.iter().enumerate() {
         let values = chunk.embedding.iter();
@@ -851,7 +1027,69 @@ async fn insert_document(
         .execute(&mut *transaction)
         .await?;
     }
+    Ok(true)
+}
+
+async fn rename_document(
+    connection: &mut SqliteConnection,
+    path: &str,
+    from: &str,
+    to: &str,
+    file: &FileState,
+) -> sqlx::Result<()> {
+    let file = FileColumns::of(Some(file))?;
+    let mut transaction = connection.begin().await?;
+    let registered: Option<i64> = query_scalar(
+        "SELECT 1 FROM documents
+         WHERE directory_id = (SELECT id FROM directories WHERE path = ?) AND name = ?",
+    )
+    .bind(path)
+    .bind(to)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    if registered.is_some() {
+        // Another instance has registered it already.
+        delete_document(&mut transaction, path, from).await?;
+        return transaction.commit().await;
+    }
+    query(
+        "UPDATE documents SET name = ?, size = ?, modified = ?, file_hash = ?, seen_at = ?
+         WHERE directory_id = (SELECT id FROM directories WHERE path = ?) AND name = ?",
+    )
+    .bind(to)
+    .bind(file.size)
+    .bind(file.modified)
+    .bind(file.hash)
+    .bind(file.seen_at)
+    .bind(path)
+    .bind(from)
+    .execute(&mut *transaction)
+    .await?;
     transaction.commit().await
+}
+
+/// Within a transaction, so that either all of them are saved or none are.
+async fn update_files(
+    transaction: &mut SqliteConnection,
+    path: &str,
+    files: &[(String, FileState)],
+) -> sqlx::Result<()> {
+    for (name, file) in files {
+        let file = FileColumns::of(Some(file))?;
+        query(
+            "UPDATE documents SET size = ?, modified = ?, file_hash = ?, seen_at = ?
+             WHERE directory_id = (SELECT id FROM directories WHERE path = ?) AND name = ?",
+        )
+        .bind(file.size)
+        .bind(file.modified)
+        .bind(file.hash)
+        .bind(file.seen_at)
+        .bind(path)
+        .bind(name)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Calls `add` with each chunk in the database at `path` that was embedded with
@@ -1148,6 +1386,53 @@ fn timestamp(nanoseconds: i64) -> sqlx::Result<Timestamp> {
         .map_err(|error| sqlx::Error::Decode(error.into()))
 }
 
+/// How a [`FileState`] is kept in the `documents` table, where all of it may be
+/// null.
+struct FileColumns {
+    size: Option<i64>,
+    modified: Option<i64>,
+    hash: Option<Vec<u8>>,
+    seen_at: Option<i64>,
+}
+
+impl FileColumns {
+    fn of(file: Option<&FileState>) -> sqlx::Result<Self> {
+        let Some(file) = file else {
+            return Ok(Self {
+                size: None,
+                modified: None,
+                hash: None,
+                seen_at: None,
+            });
+        };
+        let size = i64::try_from(file.stamp.size);
+        Ok(Self {
+            size: Some(size.map_err(|error| sqlx::Error::Encode(error.into()))?),
+            modified: Some(nanoseconds(file.stamp.modified)?),
+            hash: Some(file.hash.clone()),
+            seen_at: Some(nanoseconds(file.seen_at)?),
+        })
+    }
+
+    /// The state, unless any of it is missing.
+    fn state(self) -> sqlx::Result<Option<FileState>> {
+        let (Some(size), Some(modified), Some(hash), Some(seen_at)) =
+            (self.size, self.modified, self.hash, self.seen_at)
+        else {
+            return Ok(None);
+        };
+        let size = u64::try_from(size).map_err(|error| sqlx::Error::Decode(error.into()))?;
+        Ok(Some(FileState {
+            stamp: FileStamp {
+                size,
+                modified: timestamp(modified)?,
+            },
+            hash,
+            seen_at: timestamp(seen_at)?,
+        }))
+    }
+}
+
 /// The unit in which the database keeps times.
 fn nanoseconds(timestamp: Timestamp) -> sqlx::Result<i64> {
     i64::try_from(timestamp.as_nanosecond()).map_err(|error| sqlx::Error::Encode(error.into()))
@@ -1343,6 +1628,7 @@ mod tests {
     use sqlx::Executor;
 
     use super::*;
+    use crate::domain::TraceStep;
 
     fn item(path: &'static str, tags: &[&'static str], status: Status) -> ItemRecord {
         ItemRecord {
@@ -1428,6 +1714,32 @@ mod tests {
             let saved = SqliteStore::open_at(directory.path()).api_key().unwrap();
             assert_eq!(saved.as_deref(), key);
         }
+    }
+
+    #[test]
+    fn formats_are_saved_by_name_and_unknown_names_are_ignored() {
+        let all = [Format::Pdf, Format::Xlsx, Format::Docx]
+            .into_iter()
+            .fold(Formats::default(), |formats, format| {
+                formats.with(format, true)
+            });
+        assert_eq!(FormatNames(all).to_string(), "pdf,xlsx,docx");
+        assert_eq!(FormatNames(Formats::default()).to_string(), "");
+        for formats in [all, Formats::default().with(Format::Docx, true)] {
+            let FormatNames(read) = FormatNames(formats).to_string().parse().unwrap();
+            assert_eq!(read, formats);
+        }
+        let FormatNames(read) = "pdf,pptx".parse().unwrap();
+        assert_eq!(read, Formats::default().with(Format::Pdf, true));
+
+        let mut store = SqliteStore::in_memory();
+        assert_eq!(store.formats().unwrap(), None);
+        store.set_formats(Formats::default()).unwrap();
+        assert_eq!(store.formats().unwrap(), Some(Formats::default()));
+        // A value from a later version keeps the formats this one knows.
+        store.set_setting(FORMATS_SETTING, "pdf,pptx").unwrap();
+        let pdf = Formats::default().with(Format::Pdf, true);
+        assert_eq!(store.formats().unwrap(), Some(pdf));
     }
 
     #[test]
@@ -1817,8 +2129,14 @@ mod tests {
 
     #[test]
     fn documents_belong_to_one_item() {
-        let names = |names: &[&'static str]| -> HashSet<String> {
+        let names = |names: &[&'static str]| -> Vec<String> {
             names.iter().map(|name| (*name).into()).collect()
+        };
+        let documents = |store: &mut SqliteStore, path| {
+            let names = store.documents(path).unwrap().into_keys();
+            let mut names: Vec<_> = names.collect();
+            names.sort_unstable();
+            names
         };
         let mut store = SqliteStore::in_memory();
         store
@@ -1837,15 +2155,15 @@ mod tests {
                 .add_document("/unknown", &document("1.md"), "")
                 .is_err()
         );
-        assert_eq!(store.documents("/a").unwrap(), names(&["1.md", "2.md"]));
-        assert_eq!(store.documents("/b").unwrap(), names(&["1.md"]));
+        assert_eq!(documents(&mut store, "/a"), names(&["1.md", "2.md"]));
+        assert_eq!(documents(&mut store, "/b"), names(&["1.md"]));
         let counts = store.load().unwrap().0.into_iter();
         let counts: Vec<_> = counts.map(|item| item.document_count).collect();
         assert_eq!(counts, [1, 2]);
 
         store.remove_document("/a", "1.md").unwrap();
-        assert_eq!(store.documents("/a").unwrap(), names(&["2.md"]));
-        assert_eq!(store.documents("/b").unwrap(), names(&["1.md"]));
+        assert_eq!(documents(&mut store, "/a"), names(&["2.md"]));
+        assert_eq!(documents(&mut store, "/b"), names(&["1.md"]));
     }
 
     #[test]
@@ -1891,6 +2209,15 @@ mod tests {
             let document = Document {
                 name: name.into(),
                 hash: vec![0, 1, 255],
+                file: Some(FileState {
+                    stamp: FileStamp {
+                        size: u64::MAX >> 1,
+                        // Before 1970, as files can be.
+                        modified: "1960-01-01T00:00:00.5Z".parse().unwrap(),
+                    },
+                    hash: vec![2],
+                    seen_at: "2200-01-01T00:00:00Z".parse().unwrap(),
+                }),
                 chunks: chunks.clone(),
             };
             store.add_document("/a", &document, "test").unwrap();
@@ -2115,6 +2442,53 @@ mod tests {
         while block_on(migrate(&mut store.connection, Direction::Down)).unwrap() > VERSION_BEFORE {}
         block_on(migrate(&mut store.connection, Direction::Up)).unwrap();
         assert_eq!(store.load().unwrap(), before);
+    }
+
+    #[test]
+    fn undoing_file_states_and_new_kinds_keeps_the_rest() {
+        const BEFORE_FILE_STATES: i64 = 11;
+        let mut store = SqliteStore::in_memory();
+        store
+            .add_item(&item("/a", &[], Status::Idle), &Action::example())
+            .unwrap();
+        let file = FileState {
+            stamp: FileStamp {
+                size: 1,
+                modified: Timestamp::UNIX_EPOCH,
+            },
+            hash: vec![1],
+            seen_at: Timestamp::UNIX_EPOCH,
+        };
+        let document = Document {
+            file: Some(file),
+            ..document("a.md")
+        };
+        store.add_document("/a", &document, "x").unwrap();
+        let action = store.add_action(&Action::example()).unwrap();
+        let step = |step| TraceEvent::from_step(step, action, Timestamp::UNIX_EPOCH, None);
+        let sent = step(TraceStep::QuerySent { text: "cat" });
+        let renamed = step(TraceStep::Renamed { from: "a", to: "b" });
+        store.add_trace_events(&[sent.clone(), renamed]).unwrap();
+        let kept = Action {
+            kind: ActionKind::KeepDocuments,
+            ..Action::example()
+        };
+        store.keep_documents("/a", &[], &kept).unwrap();
+        let actions = store.actions(None, 10).unwrap();
+
+        while block_on(migrate(&mut store.connection, Direction::Down)).unwrap()
+            > BEFORE_FILE_STATES
+        {}
+        block_on(migrate(&mut store.connection, Direction::Up)).unwrap();
+        // Steps and actions of kinds that weren't known are gone, and files are
+        // unknown.
+        assert_eq!(store.trace_events(action).unwrap(), [sent]);
+        assert_eq!(store.actions(None, 10).unwrap(), actions[1..]);
+        let expected = Document {
+            file: None,
+            ..document
+        };
+        assert_eq!(store.document("/a", "a.md"), Some((expected, Vec::new())));
     }
 
     #[test]

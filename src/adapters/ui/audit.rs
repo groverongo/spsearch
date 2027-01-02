@@ -106,6 +106,7 @@ fn describe_kind(kind: ActionKind) -> &'static str {
         ActionKind::EnableItem => "Enabled item",
         ActionKind::CreateTag => "Created tag",
         ActionKind::Ask => "Made a query",
+        ActionKind::KeepDocuments => "Kept changed documents as they were",
     }
 }
 

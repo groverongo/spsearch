@@ -3,19 +3,25 @@ mod item;
 mod item_form;
 mod tag;
 
-use std::{collections::HashMap, path::Path, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    path::Path,
+    rc::Rc,
+};
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
     ListAlignment, ListState, ParentElement, Render, Role, SharedString,
     StatefulInteractiveElement, Styled, Task, Window, div, list, prelude::FluentBuilder, px, rgb,
+    uniform_list,
 };
 use jiff::tz::TimeZone;
 
 use super::{
     controls::{
-        DATE_TIME_FORMAT, Icon, LIST_OVERDRAW, Label, action_button, error_message, popover,
-        replace_rows, reveal_with_neighbors, toggle_button,
+        DATE_TIME_FORMAT, Icon, LIST_OVERDRAW, Label, action_button, checkbox, counted,
+        error_message, popover, primary_button, replace_rows, reveal_with_neighbors, toggle_button,
     },
     theme,
     worker::{Processor, ProcessorEvent},
@@ -31,6 +37,8 @@ use tag::TagOption;
 
 const TAG_LIST_WIDTH: f32 = 260.0;
 const TAG_LIST_MAX_HEIGHT: f32 = 280.0;
+const REVIEW_WIDTH: f32 = 360.0;
+const REVIEW_LIST_MAX_HEIGHT: f32 = 240.0;
 
 const TAGS_ICON: &[u8] = include_bytes!("../../../assets/icons/tags.svg");
 const CREATED_ICON: &[u8] = include_bytes!("../../../assets/icons/calendar-range.svg");
@@ -44,6 +52,9 @@ pub struct Manage {
     processor: Entity<Processor>,
     filter: ItemFilter,
     open_popover: Option<FilterPopover>,
+    /// Open when the user is asked which modified documents to process again.
+    /// It shares the focus of the other popovers, as only one is open at a time.
+    review: Option<Review>,
     popover_focus: FocusHandle,
     /// Open while an item is being added or edited.
     form: Option<Entity<ItemForm>>,
@@ -65,6 +76,15 @@ pub struct Manage {
 enum FilterPopover {
     Tags,
     Created(Entity<DateRangePicker>),
+}
+
+/// Which of the documents whose files changed the user wants to process again.
+struct Review {
+    path: String,
+    /// In the order of their names.
+    modified: Vec<String>,
+    /// Those unchecked, which keep their chunks as they are.
+    kept: HashSet<String>,
 }
 
 impl Manage {
@@ -98,6 +118,7 @@ impl Manage {
             processor,
             filter: ItemFilter::default(),
             open_popover: None,
+            review: None,
             popover_focus: cx.focus_handle(),
             form: None,
             error: None,
@@ -150,8 +171,8 @@ impl Manage {
     }
 
     /// Looks for the documents of the item at `path`, without blocking.
-    fn scan(&self, path: &str, cx: &Context<Self>) -> Task<Result<Scan, ScanError>> {
-        let scan = self.catalog.read(cx).scan_job(path);
+    fn scan(&self, path: &str, cx: &mut Context<Self>) -> Task<Result<Scan, ScanError>> {
+        let scan = self.catalog.update(cx, |catalog, _| catalog.scan_job(path));
         cx.background_executor().spawn(async move { scan() })
     }
 
@@ -169,11 +190,86 @@ impl Manage {
         cx.notify();
     }
 
+    /// Processes the item at `path`, unless the files of documents changed: then
+    /// the user is asked first which of them to process again.
+    fn process(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let catalog = self.catalog.read(cx);
+        let mut modified: Vec<_> = catalog
+            .modified_documents(&path)
+            .into_iter()
+            .map(String::from)
+            .collect();
+        if modified.is_empty() {
+            self.start_processing(path, cx);
+            return;
+        }
+        modified.sort_unstable();
+        self.open_popover = None;
+        self.review = Some(Review {
+            path,
+            modified,
+            kept: HashSet::new(),
+        });
+        window.focus(&self.popover_focus, cx);
+        cx.notify();
+    }
+
     /// Starts processing the item at `path` in the app-level [`Processor`].
-    fn process(&mut self, path: String, cx: &mut Context<Self>) {
+    fn start_processing(&mut self, path: String, cx: &mut Context<Self>) {
         self.clear_errors(cx);
         self.processor
             .update(cx, |processor, cx| processor.process(path, cx));
+    }
+
+    /// Whether anything but modified documents is left to do for the item at
+    /// `path`, as far as that's known.
+    fn has_other_changes(&self, path: &str, cx: &App) -> bool {
+        match self.catalog.read(cx).check(path) {
+            Some(Ok(pending)) => pending.new + pending.deleted + pending.renamed > 0,
+            _ => true,
+        }
+    }
+
+    /// Keeps the documents the user unchecked, and processes the item if there
+    /// is anything left to do.
+    fn finish_review(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = self.review.take() else {
+            return;
+        };
+        cx.notify();
+        let processes =
+            review.kept.len() < review.modified.len() || self.has_other_changes(&review.path, cx);
+        let kept: Vec<_> = review.kept.into_iter().collect();
+        let kept = self.catalog.update(cx, |catalog, cx| {
+            cx.notify();
+            catalog.keep_documents(&review.path, &kept)
+        });
+        if let Err(error) = kept {
+            self.clear_errors(cx);
+            self.error = Some(error.into());
+            return;
+        }
+        if processes {
+            self.start_processing(review.path, cx);
+        }
+    }
+
+    fn toggle_kept(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
+        let Some(review) = &mut self.review else {
+            return;
+        };
+        match name {
+            Some(name) if !review.kept.remove(name) => {
+                review.kept.insert(name.to_owned());
+            }
+            Some(_) => {}
+            // All of them, or none if all were.
+            None if review.kept.is_empty() => {
+                review.kept = review.modified.iter().cloned().collect()
+            }
+            None => review.kept.clear(),
+        }
+        cx.notify();
     }
 
     fn stop_processing(&mut self, cx: &mut Context<Self>) {
@@ -212,6 +308,7 @@ impl Manage {
 
     fn open(&mut self, popover: FilterPopover, window: &mut Window, cx: &mut Context<Self>) {
         self.open_popover = Some(popover);
+        self.review = None;
         window.focus(&self.popover_focus, cx);
         cx.notify();
     }
@@ -267,6 +364,95 @@ impl Manage {
         let close = move |_: &mut Window, cx: &mut gpui::App| {
             this.update(cx, |this, cx| {
                 this.open_popover = None;
+                cx.notify();
+            })
+        };
+        popover(&self.popover_focus, window, close, content)
+    }
+
+    fn render_review(
+        &self,
+        review: &Review,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = review.modified.len();
+        let reprocessed = count - review.kept.len();
+        let all = checkbox("review-all", "Process all again", review.kept.is_empty())
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_kept(None, cx)));
+        // Only the rows in view are drawn, as there may be many. They must be
+        // of the same height, so their names don't wrap.
+        let documents = uniform_list(
+            "review-documents",
+            count,
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                let Some(review) = &this.review else {
+                    return Vec::new();
+                };
+                let rows = range.filter_map(|index| {
+                    let name = review.modified.get(index)?;
+                    let toggled = name.clone();
+                    let checked = !review.kept.contains(name);
+                    let row = checkbox(("review-document", index), name.clone(), checked);
+                    let toggle = cx.listener(move |this, _, _, cx| {
+                        this.toggle_kept(Some(&toggled), cx);
+                    });
+                    Some(row.w_full().truncate().on_click(toggle))
+                });
+                rows.collect()
+            }),
+        )
+        .w_full()
+        .max_h(px(REVIEW_LIST_MAX_HEIGHT));
+        let label = if reprocessed == 0 && !self.has_other_changes(&review.path, cx) {
+            "Keep as they are"
+        } else {
+            "Process"
+        };
+        let confirm = primary_button("review-confirm", label)
+            .on_click(cx.listener(|this, _, _, cx| this.finish_review(cx)));
+        let cancel =
+            action_button("review-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                this.review = None;
+                cx.notify();
+            }));
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w(px(REVIEW_WIDTH))
+            .text_sm()
+            .child(format!(
+                "{} changed since they were processed. Process them again?",
+                counted(count, "document")
+            ))
+            .child(all)
+            .child(
+                div()
+                    .id("review-list")
+                    .role(Role::List)
+                    .aria_label("Changed documents")
+                    .flex()
+                    .flex_col()
+                    .child(documents),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme::MUTED_TEXT))
+                    .child("Unchecked documents keep their chunks until they change again"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(cancel)
+                    .child(confirm),
+            );
+        let this = cx.entity();
+        let close = move |_: &mut Window, cx: &mut App| {
+            this.update(cx, |this, cx| {
+                this.review = None;
                 cx.notify();
             })
         };
@@ -452,7 +638,7 @@ impl Manage {
     }
 
     /// Only called for rows in view, or close to it.
-    fn render_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(item) = self.shown.get(index).cloned() else {
             return div().into_any_element();
         };
@@ -462,7 +648,8 @@ impl Manage {
         self.scans.prioritize(&item.path);
 
         let path = item.path.clone();
-        let process = cx.listener(move |this, _, _, cx| this.process(path.clone(), cx));
+        let process =
+            cx.listener(move |this, _, window, cx| this.process(path.clone(), window, cx));
         let path = item.path.clone();
         let open = cx.listener(move |this, _, _, cx| this.open_folder(path.clone(), cx));
         let edited = Rc::clone(&item);
@@ -470,8 +657,18 @@ impl Manage {
             cx.listener(move |this, _, window, cx| this.open_form(Some(&edited), window, cx));
         let path = item.path.clone();
         let toggle = cx.listener(move |this, _, _, cx| this.toggle_disabled(&path, cx));
+        let review = self
+            .review
+            .as_ref()
+            .filter(|review| review.path == item.path);
+        let review = review.map(|review| self.render_review(review, window, cx));
         let catalog = self.catalog.read(cx);
-        Item::new(item, focus, catalog, process, open, edit, toggle).into_any_element()
+        let item = Item::new(item, focus, catalog, process, open, edit, toggle);
+        match review {
+            Some(review) => item.with_review(review),
+            None => item,
+        }
+        .into_any_element()
     }
 }
 
@@ -481,7 +678,7 @@ impl Render for Manage {
         self.follow_focus(window, cx);
         let rows = list(
             self.list.clone(),
-            cx.processor(|this, index, _, cx| this.render_row(index, cx)),
+            cx.processor(|this, index, window, cx| this.render_row(index, window, cx)),
         );
         let processing_errors = self.processor.read(cx).errors().iter();
         let errors: Vec<SharedString> = (self.error.iter().cloned())

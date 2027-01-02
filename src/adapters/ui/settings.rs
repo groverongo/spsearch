@@ -9,13 +9,13 @@ use gpui::{
 };
 
 use super::{
-    controls::{action_button, error_message, field, primary_button, toggle_button},
+    controls::{action_button, checkbox, error_message, field, primary_button, toggle_button},
     text_input::{Confirm, TextInput},
     theme,
 };
 use crate::{
     application::Catalog,
-    domain::{PARALLEL_EMBEDS, QUERY_BATCH_SIZES, RESULT_LIMITS},
+    domain::{Format, PARALLEL_EMBEDS, QUERY_BATCH_SIZES, RESULT_LIMITS},
 };
 
 const CONTENT_MAX_WIDTH: f32 = 560.0;
@@ -31,6 +31,8 @@ pub struct Settings {
     query_batch_size: NumberField,
     /// Why the window close setting couldn't be saved.
     window_error: Option<SharedString>,
+    /// Why the document formats couldn't be saved.
+    formats_error: Option<SharedString>,
     /// Whether a tray icon is shown. Without one, closing the window quits.
     tray_visible: Rc<dyn Fn() -> bool>,
 }
@@ -89,6 +91,7 @@ impl Settings {
             result_limit: NumberField::new(Number::ResultLimit, limit, window, cx),
             query_batch_size: NumberField::new(Number::QueryBatchSize, size, window, cx),
             window_error: None,
+            formats_error: None,
             tray_visible,
         }
     }
@@ -170,6 +173,37 @@ impl Settings {
         let group = group("history", "History");
         let save_id = "save-query-batch-size";
         self.render_number(group, Number::QueryBatchSize, save_id, status, cx)
+    }
+
+    fn set_format(&mut self, format: Format, allowed: bool, cx: &mut Context<Self>) {
+        let saved = self.catalog.update(cx, |catalog, cx| {
+            cx.notify();
+            catalog.set_format(format, allowed)
+        });
+        self.formats_error = saved.err().map(SharedString::from);
+        cx.notify();
+    }
+
+    fn render_formats(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let formats = self.catalog.read(cx).formats();
+        let choices = [
+            (Format::Pdf, "format-pdf", "PDF (.pdf)"),
+            (Format::Xlsx, "format-xlsx", "Excel workbooks (.xlsx)"),
+            (Format::Docx, "format-docx", "Word documents (.docx)"),
+        ];
+        let checkboxes = choices.map(|(format, id, label)| {
+            let allowed = formats.allows(format);
+            checkbox(id, label, allowed)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_format(format, !allowed, cx)))
+        });
+        let status = "Text, Markdown and JSON files are always read. The formats ticked here \
+                      are read too, from the next time a directory is processed. Documents \
+                      processed before are kept, whichever formats are ticked.";
+
+        group("document-formats", "Document formats")
+            .child(div().flex().flex_col().items_start().children(checkboxes))
+            .child(div().text_color(rgb(theme::MUTED_TEXT)).child(status))
+            .children(self.formats_error.clone().map(error_message))
     }
 
     fn set_quit_on_close(&mut self, quit: bool, cx: &mut Context<Self>) {
@@ -320,6 +354,7 @@ impl Render for Settings {
                     .flex_col()
                     .gap_6()
                     .max_w(px(CONTENT_MAX_WIDTH))
+                    .child(section("Documents").child(self.render_formats(cx)))
                     .child(
                         section("Semantic")
                             .child(self.render_gemini(cx))

@@ -71,7 +71,9 @@ impl Processor {
 
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = self.next_generation;
-        let scan = self.catalog.read(cx).scan_job(&path);
+        let scan = self
+            .catalog
+            .update(cx, |catalog, _| catalog.scan_job(&path));
         let scan = cx.background_executor().spawn(async move { scan() });
 
         let task_path = path.clone();

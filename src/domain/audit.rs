@@ -17,6 +17,9 @@ pub enum ActionKind {
     CreateTag,
     /// Sending a query, whether or not the search finishes.
     Ask,
+    /// Keeping the chunks of documents whose files changed, rather than
+    /// embedding them again.
+    KeepDocuments,
 }
 
 /// Something that the user did. What the app does by itself isn't one.

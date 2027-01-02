@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    fs,
     hash::{DefaultHasher, Hash, Hasher},
     io,
     path::Path,
@@ -7,13 +8,14 @@ use std::{
 
 use jiff::Timestamp;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::{
     application::ports::{ChunksJob, Embedder, SavedChunk, Store},
     domain::{
-        Action, ActionId, Color, Document, DocumentMatch, FailureReason, ItemRecord, Notification,
-        NotificationId, NotificationKind, QueryId, SavedAction, SavedNotification, SavedQuery,
-        Status, Tag, TraceEvent,
+        Action, ActionId, Color, Document, DocumentMatch, FailureReason, FileStamp, FileState,
+        Formats, ItemRecord, Notification, NotificationId, NotificationKind, QueryId, Registered,
+        SavedAction, SavedNotification, SavedQuery, Status, Tag, TraceEvent,
     },
 };
 
@@ -37,6 +39,7 @@ pub struct MockStore {
     queries: Vec<(SavedQuery, Vec<DocumentMatch>)>,
     query_batch_size: Option<usize>,
     quit_on_close: Option<bool>,
+    formats: Option<Formats>,
     /// Starting with the first one.
     actions: Vec<SavedAction>,
     /// Starting with the first one.
@@ -160,6 +163,21 @@ impl MockNotification {
     }
 }
 
+/// What the file at `path` is like now, unless it can't be read.
+fn file_as_it_is(path: &Path) -> Option<FileState> {
+    let seen_at = Timestamp::now();
+    let metadata = fs::metadata(path).ok()?;
+    let bytes = fs::read(path).ok()?;
+    Some(FileState {
+        stamp: FileStamp {
+            size: metadata.len(),
+            modified: Timestamp::try_from(metadata.modified().ok()?).ok()?,
+        },
+        hash: Sha256::digest(&bytes).to_vec(),
+        seen_at,
+    })
+}
+
 /// The notifications the Inbox starts with, numbered from 1.
 fn mock_notifications() -> Vec<SavedNotification> {
     let mock: Vec<MockNotification> =
@@ -196,11 +214,13 @@ impl MockStore {
                 document_count: mock.documents.len(),
                 mount_point: mock.mount_point,
             };
-            // They look registered, but without any chunks.
+            // They look registered, but without any chunks. Their files are as
+            // they are now, so that they don't look modified.
             let names = mock.documents.into_iter();
             let without_chunks = names.map(|name| {
                 let document = Document {
                     name: name.clone(),
+                    file: file_as_it_is(&path.join(&name)),
                     ..Document::default()
                 };
                 (name, (document, String::new()))
@@ -223,6 +243,7 @@ impl MockStore {
             queries: Vec::new(),
             query_batch_size: None,
             quit_on_close: None,
+            formats: None,
             actions: Vec::new(),
             notifications: mock_notifications(),
             trace_events: Vec::new(),
@@ -242,6 +263,7 @@ impl MockStore {
             queries: Vec::new(),
             query_batch_size: None,
             quit_on_close: None,
+            formats: None,
             actions: Vec::new(),
             notifications: Vec::new(),
             trace_events: Vec::new(),
@@ -319,11 +341,17 @@ impl Store for MockStore {
         Ok(())
     }
 
-    fn documents(&mut self, path: &str) -> io::Result<HashSet<String>> {
-        let documents = self.documents.get(path);
-        Ok(documents
-            .map(|documents| documents.keys().cloned().collect())
-            .unwrap_or_default())
+    fn documents(&mut self, path: &str) -> io::Result<HashMap<String, Registered>> {
+        let documents = self.documents.get(path).into_iter().flatten();
+        let registered = documents.map(|(name, (document, _))| {
+            let registered = Registered {
+                hash: document.hash.clone(),
+                file: document.file.clone(),
+                found_modified: None,
+            };
+            (name.clone(), registered)
+        });
+        Ok(registered.collect())
     }
 
     fn add_document(&mut self, path: &str, document: &Document, approach: &str) -> io::Result<()> {
@@ -334,6 +362,63 @@ impl Store for MockStore {
             .or_insert_with(|| (document.clone(), approach.to_owned()));
         self.item_mut(&path)?.document_count = documents.len();
         Ok(())
+    }
+
+    fn replace_document(
+        &mut self,
+        path: &str,
+        document: &Document,
+        approach: &str,
+    ) -> io::Result<()> {
+        self.item_mut(path)?;
+        self.remove_document(path, &document.name)?;
+        self.add_document(path, document, approach)
+    }
+
+    fn rename_document(
+        &mut self,
+        path: &str,
+        from: &str,
+        to: &str,
+        file: &FileState,
+    ) -> io::Result<()> {
+        let Some(documents) = self.documents.get_mut(path) else {
+            return Ok(());
+        };
+        let Some((mut document, approach)) = documents.remove(from) else {
+            return Ok(());
+        };
+        if documents.contains_key(to) {
+            // Another instance has registered it already.
+            self.item_mut(path)?.document_count = self.documents[path].len();
+            return Ok(());
+        }
+        document.name = to.to_owned();
+        document.file = Some(file.clone());
+        documents.insert(to.to_owned(), (document, approach));
+        Ok(())
+    }
+
+    fn confirm_files(&mut self, path: &str, files: &[(String, FileState)]) -> io::Result<()> {
+        let Some(documents) = self.documents.get_mut(path) else {
+            return Ok(());
+        };
+        for (name, file) in files {
+            if let Some((document, _)) = documents.get_mut(name) {
+                document.file = Some(file.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn keep_documents(
+        &mut self,
+        path: &str,
+        files: &[(String, FileState)],
+        action: &Action,
+    ) -> io::Result<ActionId> {
+        self.confirm_files(path, files)?;
+        self.add_action(action)
     }
 
     fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
@@ -418,6 +503,15 @@ impl Store for MockStore {
 
     fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()> {
         self.quit_on_close = Some(quit);
+        Ok(())
+    }
+
+    fn formats(&mut self) -> io::Result<Option<Formats>> {
+        Ok(self.formats)
+    }
+
+    fn set_formats(&mut self, formats: Formats) -> io::Result<()> {
+        self.formats = Some(formats);
         Ok(())
     }
 
@@ -578,7 +672,8 @@ mod tests {
                 .add_document("/unknown", &document("1.md"), "")
                 .is_err()
         );
-        assert_eq!(store.documents("/new").unwrap(), ["2.md".into()].into());
+        let names = store.documents("/new").unwrap().into_keys();
+        assert_eq!(names.collect::<Vec<_>>(), ["2.md"]);
         store.set_status("/new", Status::Disabled, None).unwrap();
         assert!(store.documents("/new").unwrap().is_empty());
         assert!(store.set_status("/unknown", Status::Idle, None).is_err());

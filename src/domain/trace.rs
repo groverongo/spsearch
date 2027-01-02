@@ -18,6 +18,11 @@ pub enum TraceKind {
     /// The item was scanned, so it's known what is left to do.
     Scanned,
     DocumentRegistered,
+    /// A registered document whose file changed was embedded again, or found to
+    /// have the same text.
+    DocumentUpdated,
+    /// A registered document whose file was moved or renamed got its new name.
+    DocumentRenamed,
     DocumentRemoved,
     /// A document couldn't be read, so it's left for the next time.
     DocumentSkipped,
@@ -63,6 +68,8 @@ impl TraceKind {
             Self::Started
             | Self::Scanned
             | Self::DocumentRegistered
+            | Self::DocumentUpdated
+            | Self::DocumentRenamed
             | Self::DocumentRemoved
             | Self::DocumentSkipped
             | Self::QuerySent
@@ -88,11 +95,23 @@ pub enum TraceStep<'a> {
     },
     Scanned {
         to_register: usize,
+        to_update: usize,
+        to_rename: usize,
         to_remove: usize,
     },
     Registered {
         name: &'a str,
         chunks: usize,
+    },
+    /// `chunks` is `None` if the text of the document was the same, so it wasn't
+    /// embedded again.
+    Updated {
+        name: &'a str,
+        chunks: Option<usize>,
+    },
+    Renamed {
+        from: &'a str,
+        to: &'a str,
     },
     Removed {
         name: &'a str,
@@ -154,18 +173,44 @@ impl TraceEvent {
             }
             TraceStep::Scanned {
                 to_register,
+                to_update,
+                to_rename,
                 to_remove,
-            } => (
-                TraceKind::Scanned,
-                format!(
-                    "Scanned: {} to register and {} to remove",
-                    counted(to_register, "document"),
-                    counted(to_remove, "document")
-                ),
-            ),
+            } => {
+                // Updates and renames are only told when there are some.
+                let counts = [
+                    (to_register, "register", true),
+                    (to_update, "update", to_update > 0),
+                    (to_rename, "rename", to_rename > 0),
+                    (to_remove, "remove", true),
+                ];
+                let counts: Vec<_> = counts
+                    .into_iter()
+                    .filter(|(_, _, shown)| *shown)
+                    .map(|(count, what, _)| format!("{} to {what}", counted(count, "document")))
+                    .collect();
+                let (last, others) = counts.split_last().expect("there are always two");
+                let counts = format!("{} and {last}", others.join(", "));
+                (TraceKind::Scanned, format!("Scanned: {counts}"))
+            }
             TraceStep::Registered { name, chunks } => (
                 TraceKind::DocumentRegistered,
                 format!("Registered {name} with {}", counted(chunks, "chunk")),
+            ),
+            TraceStep::Updated {
+                name,
+                chunks: Some(chunks),
+            } => (
+                TraceKind::DocumentUpdated,
+                format!("Updated {name} with {}", counted(chunks, "chunk")),
+            ),
+            TraceStep::Updated { name, chunks: None } => (
+                TraceKind::DocumentUpdated,
+                format!("Kept the chunks of {name}, as its text didn't change"),
+            ),
+            TraceStep::Renamed { from, to } => (
+                TraceKind::DocumentRenamed,
+                format!("Renamed {from} to {to}"),
             ),
             TraceStep::Removed { name } => (TraceKind::DocumentRemoved, format!("Removed {name}")),
             TraceStep::Skipped { name, error } => (
@@ -303,16 +348,42 @@ mod tests {
             "Registered notes.md with 1 chunk (1.2 s)"
         );
 
-        let scanned = event(
-            TraceStep::Scanned {
+        let scanned = |to_update, to_rename| {
+            let step = TraceStep::Scanned {
                 to_register: 2,
+                to_update,
+                to_rename,
                 to_remove: 1,
-            },
-            0,
+            };
+            event(step, 0).message
+        };
+        assert_eq!(
+            scanned(0, 0),
+            "Scanned: 2 documents to register and 1 document to remove"
         );
         assert_eq!(
-            scanned.message,
-            "Scanned: 2 documents to register and 1 document to remove"
+            scanned(3, 1),
+            "Scanned: 2 documents to register, 3 documents to update, \
+             1 document to rename and 1 document to remove"
+        );
+
+        let updated = |chunks| {
+            let step = TraceStep::Updated {
+                name: "a.md",
+                chunks,
+            };
+            event(step, 0)
+        };
+        assert_eq!(updated(Some(2)).message, "Updated a.md with 2 chunks");
+        assert_eq!(updated(Some(2)).kind, TraceKind::DocumentUpdated);
+        assert_eq!(
+            updated(None).message,
+            "Kept the chunks of a.md, as its text didn't change"
+        );
+        let renamed = event(TraceStep::Renamed { from: "a", to: "b" }, 0);
+        assert_eq!(
+            (renamed.kind, renamed.message.as_str()),
+            (TraceKind::DocumentRenamed, "Renamed a to b")
         );
 
         let sent = event(TraceStep::QuerySent { text: "a\n b" }, 0);

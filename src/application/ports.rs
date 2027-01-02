@@ -1,14 +1,14 @@
 //! What the app needs from elsewhere. Adapters implement these traits, and `main`
 //! chooses which ones to use.
 
-use std::{collections::HashSet, io, path::Path};
+use std::{collections::HashMap, io, path::Path};
 
 use jiff::Timestamp;
 
 use crate::domain::{
-    Action, ActionId, Contents, Document, DocumentMatch, ItemRecord, Notification, NotificationId,
-    QueryId, ReadError, SavedAction, SavedNotification, SavedQuery, Scan, ScanError, Status, Tag,
-    TraceEvent,
+    Action, ActionId, Contents, Document, DocumentMatch, FileState, Formats, ItemRecord,
+    Notification, NotificationId, QueryId, ReadError, Registered, SavedAction, SavedNotification,
+    SavedQuery, Scan, ScanError, Status, Tag, TraceEvent,
 };
 
 /// Keeps items, their documents with chunks, tags, past queries, what the user
@@ -43,8 +43,8 @@ pub trait Store {
     /// Changes where the drive with the item at `path`, which must exist, was
     /// last mounted.
     fn set_mount_point(&mut self, path: &str, mount_point: Option<&str>) -> io::Result<()>;
-    /// The names of all documents registered for the item at `path`.
-    fn documents(&mut self, path: &str) -> io::Result<HashSet<String>>;
+    /// All documents registered for the item at `path`, by name.
+    fn documents(&mut self, path: &str) -> io::Result<HashMap<String, Registered>>;
     /// Registers a document of the item at `path`, which must exist, with its
     /// chunks in order. Their embeddings were made with `approach`. If there is
     /// already a document with this name, that one stays as it is.
@@ -52,6 +52,41 @@ pub trait Store {
     /// Either all of this is saved before it returns or nothing is, so that
     /// processing can continue from there.
     fn add_document(&mut self, path: &str, document: &Document, approach: &str) -> io::Result<()>;
+    /// Registers a document of the item at `path` like [`Self::add_document`],
+    /// but first removes the one with the same name, if there is one, with its
+    /// chunks. Either all of this is saved or nothing is.
+    fn replace_document(
+        &mut self,
+        path: &str,
+        document: &Document,
+        approach: &str,
+    ) -> io::Result<()>;
+    /// Gives the document called `from` of the item at `path` the name `to`,
+    /// and keeps that its `file` is like this now. Its chunks stay as they are.
+    /// If there is no such document, nothing changes. If one called `to` is
+    /// registered already, as another instance registered it, the one called
+    /// `from` is removed instead, with its chunks. Either all of this is saved
+    /// or nothing is.
+    fn rename_document(
+        &mut self,
+        path: &str,
+        from: &str,
+        to: &str,
+        file: &FileState,
+    ) -> io::Result<()>;
+    /// Keeps what the `files` of documents of the item at `path` are like now,
+    /// by name, whose chunks stay as they are. Names that aren't registered are
+    /// left out. Either all of this is saved or nothing is.
+    fn confirm_files(&mut self, path: &str, files: &[(String, FileState)]) -> io::Result<()>;
+    /// Keeps what the `files` of documents of the item at `path` are like now,
+    /// as [`Self::confirm_files`] does, though they changed: the user keeps their
+    /// chunks as they are. Either this and the `action` are saved, or neither is.
+    fn keep_documents(
+        &mut self,
+        path: &str,
+        files: &[(String, FileState)],
+        action: &Action,
+    ) -> io::Result<ActionId>;
     /// Removes a document of the item at `path` and its chunks, if it's
     /// registered.
     fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()>;
@@ -90,6 +125,10 @@ pub trait Store {
     fn quit_on_close(&mut self) -> io::Result<Option<bool>>;
     /// Changes whether closing the window quits the app.
     fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()>;
+    /// Which formats new documents are registered in, if the user chose that.
+    fn formats(&mut self) -> io::Result<Option<Formats>>;
+    /// Changes which formats new documents are registered in.
+    fn set_formats(&mut self, formats: Formats) -> io::Result<()>;
     /// Keeps an action that changes nothing else in the store.
     fn add_action(&mut self, action: &Action) -> io::Result<ActionId>;
     /// Up to `limit` actions, starting with the last one added, or with the one
@@ -144,8 +183,9 @@ pub trait DocumentSource: Send + Sync {
     /// `directory` can be read.
     fn check_directory(&self, directory: &Path, mount_point: Option<&str>)
     -> Result<(), ScanError>;
-    /// Finds all documents in `directory`. `mount_point` is where its drive was
-    /// last seen.
+    /// Finds all documents in `directory`, with what their files are like, and
+    /// when it started. `mount_point` is where its drive was last seen. Nothing
+    /// is hashed: [`Scan::hashes`] are left to the caller.
     ///
     /// Registered documents that are missing from the result are removed, unless
     /// they're in [`Scan::unreadable`]. To not lose any by mistake, this must:
@@ -155,6 +195,17 @@ pub trait DocumentSource: Send + Sync {
     /// - return where the drive is mounted now, if that can be known, as the next
     ///   scan gets it as `mount_point`.
     fn scan(&self, directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError>;
+    /// The SHA-256 hash of the bytes of the file called `name`, as in
+    /// [`Scan::names`].
+    ///
+    /// Like [`Self::read_document`], this must fail with [`ReadError::Directory`]
+    /// whenever [`Self::check_directory`] would.
+    fn hash_file(
+        &self,
+        directory: &Path,
+        mount_point: Option<&str>,
+        name: &str,
+    ) -> Result<Vec<u8>, ReadError>;
     /// Reads the document called `name`, as in [`Scan::names`].
     ///
     /// This must fail with [`ReadError::Directory`] whenever

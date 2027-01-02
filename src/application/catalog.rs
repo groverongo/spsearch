@@ -15,12 +15,13 @@ use super::{
     trace::Tracer,
 };
 use crate::domain::{
-    ACTION_BATCH_SIZE, Action, ActionId, ActionKind, Chunk, Color, Contents,
+    ACTION_BATCH_SIZE, Action, ActionId, ActionKind, Changes, Chunk, Color, Contents,
     DEFAULT_PARALLEL_EMBEDS, DEFAULT_QUERY_BATCH_SIZE, DEFAULT_RESULT_LIMIT, Document,
-    DocumentMatch, Event, FailureReason, ItemRecord, NOTIFICATION_BATCH_SIZE, Notification,
-    NotificationId, Outcome, PARALLEL_EMBEDS, QUERY_BATCH_SIZES, QueryId, RESULT_LIMITS, Ranking,
-    ReadError, SavedAction, SavedNotification, SavedQuery, Scan, ScanError, Status, Tag, Trace,
-    TraceStep, check_details, check_query, simplified_path, split,
+    DocumentMatch, Event, FailureReason, FileState, Format, Formats, Hashing, ItemRecord,
+    NOTIFICATION_BATCH_SIZE, Notification, NotificationId, Outcome, PARALLEL_EMBEDS,
+    QUERY_BATCH_SIZES, QueryId, RESULT_LIMITS, Ranking, ReadError, Registered, Renamed,
+    SavedAction, SavedNotification, SavedQuery, Scan, ScanError, Status, Tag, Trace, TraceStep,
+    check_details, check_query, simplified_path, split,
 };
 
 /// All items, and all tags they can have.
@@ -34,6 +35,10 @@ pub struct Catalog {
     /// What the last scan of each item found, by path. Disabled items and those
     /// that haven't been scanned yet have none.
     checks: HashMap<String, Check>,
+    /// The documents whose files changed, with what they're like now, as the
+    /// last scan of each item found them, by path. The user may keep them as
+    /// they are rather than process them.
+    modified: HashMap<String, Vec<(String, FileState)>>,
     /// The items being processed, by path, which can't be changed meanwhile.
     /// Only the documents already registered are saved, so if the app closes,
     /// the items are idle again and the next scan finds what is left to do.
@@ -73,6 +78,8 @@ pub struct Catalog {
     new_notifications: Vec<Rc<SavedNotification>>,
     /// Whether closing the window quits the app instead of keeping it running.
     quit_on_close: bool,
+    /// Which formats new documents are registered in.
+    formats: Formats,
     /// The steps of processing and searches, by the action that started them.
     tracer: Tracer,
 }
@@ -104,6 +111,10 @@ pub struct Pending {
     pub new: usize,
     /// Registered documents that are no longer on disk.
     pub deleted: usize,
+    /// Registered documents whose files changed.
+    pub modified: usize,
+    /// Registered documents whose files were moved or renamed as they were.
+    pub renamed: usize,
     /// Files and folders that couldn't be read, so they aren't in the others.
     pub unreadable: usize,
 }
@@ -111,7 +122,8 @@ pub struct Pending {
 #[derive(Default)]
 struct Processing {
     remaining: VecDeque<Change>,
-    /// How many documents there were to register or remove at the start.
+    /// How many documents there were to register, update, rename or remove at
+    /// the start.
     total: usize,
     /// Why some documents couldn't be read. They're left for the next time.
     skipped: Vec<String>,
@@ -120,8 +132,8 @@ struct Processing {
 }
 
 impl Processing {
-    /// How many documents were registered or removed, leaving out those that
-    /// were skipped, as they're left for the next time.
+    /// How many documents were registered, updated, renamed or removed, leaving
+    /// out those that were skipped, as they're left for the next time.
     fn done(&self) -> usize {
         self.total
             .saturating_sub(self.remaining.len())
@@ -159,7 +171,16 @@ pub type QueryJob = Box<dyn FnOnce() -> Result<Vec<f32>, String> + Send>;
 /// Compares a query with all chunks, or returns a message for the user.
 pub type RankingJob = Box<dyn FnOnce() -> Result<Ranking, String> + Send>;
 
-pub type EmbedJob = Box<dyn FnOnce() -> Result<Document, EmbedError> + Send>;
+pub type EmbedJob = Box<dyn FnOnce() -> Result<Embedded, EmbedError> + Send>;
+
+/// What an [`EmbedJob`] made of a document.
+#[derive(Debug)]
+pub enum Embedded {
+    Document(Document),
+    /// The document was registered, and its text is the same as that which its
+    /// chunks were made from, so only its file, as it is now, is new.
+    Unchanged(FileState),
+}
 
 /// Why a document has no chunks.
 #[derive(Debug)]
@@ -171,6 +192,13 @@ pub enum EmbedError {
 
 enum Change {
     Add(String),
+    /// A registered document whose file changed. `hash` is that of the contents
+    /// its chunks were made from.
+    Update {
+        name: String,
+        hash: Vec<u8>,
+    },
+    Rename(Renamed),
     Remove(String),
 }
 
@@ -193,12 +221,14 @@ impl Catalog {
         let query_batch_size = store.query_batch_size()?;
         let query_batch_size = query_batch_size.filter(|size| QUERY_BATCH_SIZES.contains(size));
         let quit_on_close = store.quit_on_close()?.unwrap_or(false);
+        let formats = store.formats()?.unwrap_or_default();
         // The Inbox works without it, so this isn't a reason not to start.
         let notification_count = store.count_notifications().ok();
         Ok(Self {
             items: items.into_iter().map(Rc::new).collect(),
             tags,
             checks: HashMap::new(),
+            modified: HashMap::new(),
             processing: HashMap::new(),
             processed_in_batch: 0,
             store: Box::new(store),
@@ -217,6 +247,7 @@ impl Catalog {
             notification_count,
             new_notifications: Vec::new(),
             quit_on_close,
+            formats,
             tracer: Tracer::default(),
         })
     }
@@ -306,6 +337,32 @@ impl Catalog {
             .set_quit_on_close(quit)
             .map_err(|error| format!("Couldn't save the window close behavior: {error}"))?;
         self.quit_on_close = quit;
+        Ok(())
+    }
+
+    /// Which formats new documents are registered in.
+    pub fn formats(&self) -> Formats {
+        self.formats
+    }
+
+    /// Saves whether new documents of `format` are registered. Documents that
+    /// were registered before are kept either way.
+    ///
+    /// Items are checked again, as what counts as new has changed. Those being
+    /// processed keep what they planned, and their check, until they're done.
+    pub fn set_format(&mut self, format: Format, allowed: bool) -> Result<(), String> {
+        let formats = self.formats.with(format, allowed);
+        if formats == self.formats {
+            return Ok(());
+        }
+        self.store
+            .set_formats(formats)
+            .map_err(|error| format!("Couldn't save the document formats: {error}"))?;
+        self.formats = formats;
+        let processing = &self.processing;
+        self.checks.retain(|path, _| processing.contains_key(path));
+        self.modified
+            .retain(|path, _| processing.contains_key(path));
         Ok(())
     }
 
@@ -758,16 +815,85 @@ impl Catalog {
         self.checks.get(path)
     }
 
+    /// The names of the documents of the item at `path` whose files changed, as
+    /// far as the last scan found, less those processed since.
+    pub fn modified_documents(&self, path: &str) -> Vec<&str> {
+        let modified = self.modified.get(path).into_iter().flatten();
+        modified.map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// Keeps the documents called `names` of the item at `path`, whose files
+    /// changed, as they are: they aren't processed again until their files
+    /// change once more. The item is scanned again, which tells whether anything
+    /// is left to do.
+    pub fn keep_documents(&mut self, path: &str, names: &[String]) -> Result<(), String> {
+        self.check_unlocked(path)?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let modified = self.modified.get(path).into_iter().flatten();
+        let files: Vec<_> = modified
+            .filter(|(name, _)| names.contains(name))
+            .cloned()
+            .collect();
+        if files.len() != names.len() {
+            return Err("These documents have changed since they were checked. Try again".into());
+        }
+        let item = find_item(&mut self.items, path)?;
+        let action = item_action(ActionKind::KeepDocuments, item);
+        let title = item.title.clone();
+        let id = self
+            .store
+            .keep_documents(path, &files, &action)
+            .map_err(|error| format!("Couldn't keep the documents of {title}: {error}"))?;
+        self.show_action(id, action);
+        self.checks.remove(path);
+        self.modified.remove(path);
+        Ok(())
+    }
+
     /// Whether scanning the item at `path` is of use now.
     pub fn can_be_scanned(&self, path: &str) -> bool {
         let is_disabled = |item: &Rc<ItemRecord>| item.status == Status::Disabled;
         !self.is_processing(path) && self.item(path).is_some_and(|item| !is_disabled(item))
     }
 
-    /// Prepares a scan of the item at `path`, to run on another thread.
-    pub fn scan_job(&self, path: &str) -> impl FnOnce() -> Result<Scan, ScanError> + Send + use<> {
-        self.source_job(path, |source, path, mount_point| {
-            source.scan(path, mount_point)
+    /// Prepares a scan of the item at `path`, to run on another thread. It also
+    /// hashes the files that may have changed since they were registered, and
+    /// those that may be registered ones moved or renamed. Files that can't be
+    /// hashed are unreadable.
+    pub fn scan_job(
+        &mut self,
+        path: &str,
+    ) -> impl FnOnce() -> Result<Scan, ScanError> + Send + use<> {
+        // If this fails, nothing is hashed, and comparing tells about it.
+        let registered = registered(self.store.as_mut(), &self.modified, path);
+        let registered = registered.unwrap_or_default();
+        let formats = self.formats;
+        self.source_job(path, move |source, path, mount_point| {
+            let mut scan = source.scan(path, mount_point)?;
+            for (name, hashing) in scan.to_hash(&registered, formats) {
+                let hashed = match hashing {
+                    Hashing::File => source
+                        .hash_file(path, mount_point, &name)
+                        .map(|hash| (hash, None)),
+                    // Only reading it tells what the hash of its contents is.
+                    Hashing::Contents => source
+                        .read_document(path, mount_point, &name)
+                        .map(|contents| (contents.file.hash, Some(contents.hash))),
+                };
+                match hashed {
+                    Ok((hash, content_hash)) => {
+                        if let Some(content_hash) = content_hash {
+                            scan.content_hashes.insert(name.clone(), content_hash);
+                        }
+                        scan.hashes.insert(name, hash);
+                    }
+                    Err(ReadError::Directory(error)) => return Err(error),
+                    Err(ReadError::Document(_)) => scan.unreadable.push(name.into()),
+                }
+            }
+            Ok(scan)
         })
     }
 
@@ -807,8 +933,9 @@ impl Catalog {
         move || run(source.as_ref(), &path, mount_point.as_deref())
     }
 
-    /// Prepares a document of the item at `path` with its chunks.
-    fn embed_job(&self, path: &str, name: &str) -> EmbedJob {
+    /// Prepares a document of the item at `path` with its chunks. If the hash of
+    /// its contents is `unchanged_if`, it isn't embedded again.
+    fn embed_job(&self, path: &str, name: &str, unchanged_if: Option<Vec<u8>>) -> EmbedJob {
         let name = name.to_owned();
         let to_read = name.clone();
         let read = self.source_job(path, move |source, path, mount_point| {
@@ -816,7 +943,10 @@ impl Catalog {
         });
         let embedder = Arc::clone(&self.embedder);
         Box::new(move || {
-            let Contents { text, hash } = read().map_err(EmbedError::Read)?;
+            let Contents { text, hash, file } = read().map_err(EmbedError::Read)?;
+            if unchanged_if.is_some_and(|unchanged| unchanged == hash) {
+                return Ok(Embedded::Unchanged(file));
+            }
             let ranges = split(&text);
             let texts = ranges.iter().map(|range| text[range.clone()].to_owned());
             let texts: Vec<_> = texts.collect();
@@ -833,16 +963,18 @@ impl Catalog {
             }
             let chunks = ranges.into_iter().zip(embeddings);
             let chunks = chunks.map(|(range, embedding)| Chunk { range, embedding });
-            Ok(Document {
+            Ok(Embedded::Document(Document {
                 name,
                 hash,
+                file: Some(file),
                 chunks: chunks.collect(),
-            })
+            }))
         })
     }
 
     /// Keeps the result of scanning the item at `path`. It's idle if there are
-    /// documents to register or remove, and enabled if there are none. If it
+    /// documents to register, update, rename or remove, and enabled if there are
+    /// none. If it
     /// couldn't be scanned, or the result couldn't be saved, its status stays.
     pub fn apply_scan(&mut self, path: &str, scan: Result<Scan, ScanError>) -> Result<(), String> {
         // The item may have been disabled or processed since the scan started.
@@ -887,33 +1019,27 @@ impl Catalog {
                 return Ok(Err(error));
             }
         };
-        let title = item.title.clone();
-        let couldnt_check =
-            |error: io::Error| format!("Couldn't check the documents of {title}: {error}");
-        let registered = match self.store.documents(path) {
+        let registered = match registered(self.store.as_mut(), &self.modified, path) {
             Ok(registered) => registered,
-            Err(error) => return Err(self.fail_check(path, couldnt_check(error))),
-        };
-        if item.mount_point != scan.mount_point {
-            let mount_point = scan.mount_point.as_deref();
-            if let Err(error) = self.store.set_mount_point(path, mount_point) {
-                return Err(self.fail_check(path, couldnt_check(error)));
+            Err(error) => {
+                let message = couldnt_check(item, error);
+                return Err(self.fail_check(path, message));
             }
-            Rc::make_mut(item).mount_point = scan.mount_point.clone();
-        }
-
-        let changes = scan.changes(&registered);
+        };
+        let changes = scan.changes(&registered, self.formats);
+        self.save_scanned(path, &scan, &changes.confirmed)?;
+        let item = find_item(&mut self.items, path)?;
         let pending = Pending {
             new: changes.new.len(),
             deleted: changes.deleted.len(),
+            modified: changes.modified.len(),
+            renamed: changes.renamed.len(),
             unreadable: scan.unreadable.len(),
         };
         self.checks.insert(item.path.clone(), Ok(pending));
-        // Removing comes first, as embedding can fail.
-        let deleted = changes.deleted.into_iter().map(Change::Remove);
-        let remaining: VecDeque<_> = deleted
-            .chain(changes.new.into_iter().map(Change::Add))
-            .collect();
+        self.modified
+            .insert(item.path.clone(), changes.modified.clone());
+        let remaining = to_process(changes, &registered);
         let processing = Processing {
             total: remaining.len(),
             remaining,
@@ -926,6 +1052,33 @@ impl Catalog {
             Rc::make_mut(item).document_count = registered.len();
         }
         Ok(Ok(processing))
+    }
+
+    /// Saves where the drive with the item at `path` is mounted, as `scan` found,
+    /// and what the files `confirmed` unchanged are like now. Only that changed
+    /// for them, so it isn't left for processing.
+    fn save_scanned(
+        &mut self,
+        path: &str,
+        scan: &Scan,
+        confirmed: &[(String, FileState)],
+    ) -> Result<(), String> {
+        let item = find_item(&mut self.items, path)?;
+        if item.mount_point != scan.mount_point {
+            let mount_point = scan.mount_point.as_deref();
+            if let Err(error) = self.store.set_mount_point(path, mount_point) {
+                let message = couldnt_check(item, error);
+                return Err(self.fail_check(path, message));
+            }
+            Rc::make_mut(item).mount_point = scan.mount_point.clone();
+        }
+        if !confirmed.is_empty()
+            && let Err(error) = self.store.confirm_files(path, confirmed)
+        {
+            let message = couldnt_check(item, error);
+            return Err(self.fail_check(path, message));
+        }
+        Ok(())
     }
 
     /// Locks the idle item at `path` until it's processed. Next, scan it and
@@ -979,15 +1132,20 @@ impl Catalog {
                     action,
                     ..processing
                 };
-                let changes = processing.remaining.iter();
-                let to_remove = changes.filter(|change| matches!(change, Change::Remove(_)));
-                let to_remove = to_remove.count();
-                let to_register = processing.remaining.len() - to_remove;
-                self.processing.insert(path.to_owned(), processing);
-                let scanned = TraceStep::Scanned {
-                    to_register,
-                    to_remove,
+                let count = |is_kind: fn(&Change) -> bool| {
+                    processing
+                        .remaining
+                        .iter()
+                        .filter(|change| is_kind(change))
+                        .count()
                 };
+                let scanned = TraceStep::Scanned {
+                    to_register: count(|change| matches!(change, Change::Add(_))),
+                    to_update: count(|change| matches!(change, Change::Update { .. })),
+                    to_rename: count(|change| matches!(change, Change::Rename(_))),
+                    to_remove: count(|change| matches!(change, Change::Remove(_))),
+                };
+                self.processing.insert(path.to_owned(), processing);
                 self.trace_step(action, scanned);
                 Ok(())
             }
@@ -1009,7 +1167,19 @@ impl Catalog {
             return Err("This directory isn't being processed".into());
         };
         match processing.remaining.front() {
-            Some(Change::Add(name)) => Ok(Step::Embed(self.embed_job(path, name))),
+            Some(Change::Add(name)) => Ok(Step::Embed(self.embed_job(path, name, None))),
+            Some(Change::Update { name, hash }) => {
+                let job = self.embed_job(path, name, Some(hash.clone()));
+                Ok(Step::Embed(job))
+            }
+            Some(Change::Rename(renamed)) => {
+                let (renamed, action) = (renamed.clone(), processing.action);
+                let Renamed { from, to, file } = &renamed;
+                let saved = self.store.rename_document(path, from, to, file);
+                self.finish_change(path, saved)?;
+                self.trace_step(action, TraceStep::Renamed { from, to });
+                Ok(Step::Continue)
+            }
             Some(Change::Remove(name)) => {
                 let (name, action) = (name.clone(), processing.action);
                 let removed = self.store.remove_document(path, &name);
@@ -1021,34 +1191,47 @@ impl Catalog {
         }
     }
 
-    /// Registers the `document` of the item at `path` that resulted from a job of
-    /// [`Self::process_next`]. If only this document couldn't be read, it's
-    /// skipped. Other errors are like those of [`Self::process_next`].
+    /// Registers or updates the `document` of the item at `path` that resulted
+    /// from a job of [`Self::process_next`]. If only this document couldn't be
+    /// read, it's skipped. Other errors are like those of [`Self::process_next`].
     pub fn finish_document(
         &mut self,
         path: &str,
-        document: Result<Document, EmbedError>,
+        document: Result<Embedded, EmbedError>,
     ) -> Result<(), String> {
         let Some(processing) = self.processing.get_mut(path) else {
             return Err("This directory isn't being processed".into());
         };
-        let Some(Change::Add(name)) = processing.remaining.front() else {
-            return Err("There is no document to register".into());
+        let (name, is_update) = match processing.remaining.front() {
+            Some(Change::Add(name)) => (name.clone(), false),
+            Some(Change::Update { name, .. }) => (name.clone(), true),
+            _ => return Err("There is no document to register".into()),
         };
-        let (name, action) = (name.clone(), processing.action);
+        let action = processing.action;
         match document {
-            Ok(document) => {
+            Ok(Embedded::Document(document)) => {
                 let approach = self.embedder.approach();
-                let added = self.store.add_document(path, &document, approach);
-                self.finish_change(path, added)?;
-                let chunks = document.chunks.len();
-                self.trace_step(
-                    action,
-                    TraceStep::Registered {
-                        name: &name,
-                        chunks,
-                    },
-                );
+                let saved = if is_update {
+                    self.store.replace_document(path, &document, approach)
+                } else {
+                    self.store.add_document(path, &document, approach)
+                };
+                self.finish_change(path, saved)?;
+                let (name, chunks) = (&name, document.chunks.len());
+                let step = if is_update {
+                    let chunks = Some(chunks);
+                    TraceStep::Updated { name, chunks }
+                } else {
+                    TraceStep::Registered { name, chunks }
+                };
+                self.trace_step(action, step);
+                Ok(())
+            }
+            Ok(Embedded::Unchanged(file)) => {
+                let confirmed = self.store.confirm_files(path, &[(name.clone(), file)]);
+                self.finish_change(path, confirmed)?;
+                let name = &name;
+                self.trace_step(action, TraceStep::Updated { name, chunks: None });
                 Ok(())
             }
             Err(EmbedError::Read(ReadError::Document(error))) => {
@@ -1092,6 +1275,13 @@ impl Catalog {
                 *count += 1;
                 &mut pending.new
             }
+            Some(Change::Update { name, .. }) => {
+                if let Some(modified) = self.modified.get_mut(path) {
+                    modified.retain(|(modified, _)| *modified != name);
+                }
+                &mut pending.modified
+            }
+            Some(Change::Rename(_)) => &mut pending.renamed,
             Some(Change::Remove(_)) => {
                 *count = count.saturating_sub(1);
                 &mut pending.deleted
@@ -1212,6 +1402,7 @@ impl Catalog {
             item.document_count = 0;
             item.mount_point = None;
             self.checks.remove(path);
+            self.modified.remove(path);
         }
         if let Some((id, action)) = id.zip(action) {
             self.show_action(id, action);
@@ -1263,6 +1454,41 @@ fn item_action(kind: ActionKind, item: &ItemRecord) -> Action {
     }
 }
 
+/// Tells that the documents of `item` couldn't be checked.
+fn couldnt_check(item: &ItemRecord, error: io::Error) -> String {
+    format!("Couldn't check the documents of {}: {error}", item.title)
+}
+
+/// What has to be done for the `registered` documents to match the `changes`
+/// found. Removing and renaming come first, as embedding can fail.
+fn to_process(changes: Changes, registered: &HashMap<String, Registered>) -> VecDeque<Change> {
+    let deleted = changes.deleted.into_iter().map(Change::Remove);
+    let renamed = changes.renamed.into_iter().map(Change::Rename);
+    let modified = changes.modified.into_iter().map(|(name, _)| {
+        let hash = registered[&name].hash.clone();
+        Change::Update { name, hash }
+    });
+    let new = changes.new.into_iter().map(Change::Add);
+    deleted.chain(renamed).chain(modified).chain(new).collect()
+}
+
+/// The documents registered for the item at `path` in the `store`, with what the
+/// files of those that the last scan found `modified` were like then, so that
+/// scanning again doesn't hash or read them while they stay like that.
+fn registered(
+    store: &mut dyn Store,
+    modified: &HashMap<String, Vec<(String, FileState)>>,
+    path: &str,
+) -> io::Result<HashMap<String, Registered>> {
+    let mut registered = store.documents(path)?;
+    for (name, file) in modified.get(path).into_iter().flatten() {
+        if let Some(document) = registered.get_mut(name) {
+            document.found_modified = Some(file.clone());
+        }
+    }
+    Ok(registered)
+}
+
 fn find_item<'a>(
     items: &'a mut [Rc<ItemRecord>],
     path: &str,
@@ -1292,13 +1518,22 @@ mod tests {
     use crate::{
         adapters::mock::{MockEmbedder, MockStore},
         application::ports::ChunksJob,
-        domain::{MAX_TAGS, TraceEvent, TraceKind},
+        domain::{FileStamp, MAX_TAGS, Registered, TraceEvent, TraceKind},
     };
 
     fn contents(text: &str) -> Contents {
         Contents {
             text: text.into(),
             hash: text.into(),
+            file: FileState {
+                stamp: FileStamp {
+                    size: text.len() as u64,
+                    modified: Timestamp::UNIX_EPOCH,
+                },
+                hash: text.into(),
+                // Well after it was written.
+                seen_at: "1970-01-02T00:00:00Z".parse().unwrap(),
+            },
         }
     }
 
@@ -1313,6 +1548,17 @@ mod tests {
         fn scan(&self, directory: &Path, mount_point: Option<&str>) -> Result<Scan, ScanError> {
             self.check_directory(directory, mount_point)?;
             Ok(Scan::default())
+        }
+
+        /// The bytes of each document are its name.
+        fn hash_file(
+            &self,
+            directory: &Path,
+            mount_point: Option<&str>,
+            name: &str,
+        ) -> Result<Vec<u8>, ReadError> {
+            self.read_document(directory, mount_point, name)
+                .map(|contents| contents.file.hash)
         }
 
         /// The text of each document is its name.
@@ -1355,11 +1601,26 @@ mod tests {
         }
     }
 
+    /// What the files of documents read with [`contents`] are like.
+    fn stamp(name: &str) -> FileStamp {
+        contents(name).file.stamp
+    }
+
     fn scan(names: &[&'static str]) -> Result<Scan, ScanError> {
         Ok(Scan {
-            names: names.iter().map(|name| (*name).into()).collect(),
+            names: names
+                .iter()
+                .map(|name| ((*name).into(), stamp(name)))
+                .collect(),
             ..Scan::default()
         })
+    }
+
+    /// The names of the documents registered for the item at `path`, in order.
+    fn registered_names(catalog: &mut Catalog, path: &str) -> Vec<String> {
+        let mut names: Vec<_> = catalog.store.documents(path).unwrap().into_keys().collect();
+        names.sort_unstable();
+        names
     }
 
     fn process(catalog: &mut Catalog, path: &str, names: &[&'static str]) -> Result<(), String> {
@@ -1439,6 +1700,85 @@ mod tests {
         assert_eq!(scanned(&["1", "2"]), (Status::Enabled, 0, 0));
         assert_eq!(scanned(&["2", "3"]), (Status::Idle, 1, 1));
         assert_eq!(scanned(&[]), (Status::Idle, 0, 2));
+    }
+
+    #[test]
+    fn formats_allow_only_text_until_chosen_and_persist() {
+        let mut catalog = empty_catalog();
+        assert_eq!(catalog.formats(), Formats::default());
+        catalog.set_format(Format::Pdf, true).unwrap();
+        assert!(catalog.formats().allows(Format::Pdf));
+        let mut store = MockStore::empty();
+        store
+            .set_formats(Formats::default().with(Format::Docx, true))
+            .unwrap();
+        let formats = catalog_from(store).formats();
+        assert!(formats.allows(Format::Docx) && !formats.allows(Format::Pdf));
+    }
+
+    #[test]
+    fn formats_decide_what_is_new_but_never_remove_what_was_registered() {
+        let mut catalog = empty_catalog();
+        catalog.add_item(idle_item("A", "/a")).unwrap();
+        let names = ["a.md", "b.pdf"];
+        let scanned = |catalog: &mut Catalog| {
+            catalog.apply_scan("/a", scan(&names)).unwrap();
+            let pending = catalog.check("/a").unwrap().clone().unwrap();
+            (catalog.items()[0].status, pending.new, pending.deleted)
+        };
+        assert_eq!(scanned(&mut catalog), (Status::Idle, 1, 0));
+        process(&mut catalog, "/a", &names).unwrap();
+        assert_eq!(catalog.items()[0].document_count, 1);
+        assert_eq!(scanned(&mut catalog), (Status::Enabled, 0, 0));
+
+        // Items are checked again, and the PDF is new now.
+        catalog.set_format(Format::Pdf, true).unwrap();
+        assert_eq!(catalog.check("/a"), None);
+        assert_eq!(scanned(&mut catalog), (Status::Idle, 1, 0));
+        process(&mut catalog, "/a", &names).unwrap();
+        assert_eq!(catalog.items()[0].document_count, 2);
+
+        // Leaving PDFs out again keeps the one registered.
+        catalog.set_format(Format::Pdf, false).unwrap();
+        assert_eq!(scanned(&mut catalog), (Status::Enabled, 0, 0));
+        assert_eq!(catalog.store.documents("/a").unwrap().len(), 2);
+        // Until its file is gone.
+        catalog.apply_scan("/a", scan(&["a.md"])).unwrap();
+        let pending = catalog.check("/a").unwrap().clone().unwrap();
+        assert_eq!((pending.new, pending.deleted), (0, 1));
+    }
+
+    #[test]
+    fn items_being_processed_keep_their_plan_when_formats_change() {
+        let mut catalog = empty_catalog();
+        catalog.add_item(idle_item("A", "/a")).unwrap();
+        catalog.add_item(item("B", "/b")).unwrap();
+        catalog.apply_scan("/a", scan(&["a.md", "b.pdf"])).unwrap();
+        catalog.apply_scan("/b", scan(&[])).unwrap();
+        catalog.start_processing("/a").unwrap();
+        catalog
+            .plan_processing("/a", scan(&["a.md", "b.pdf"]))
+            .unwrap();
+        catalog.set_format(Format::Pdf, true).unwrap();
+        assert!(catalog.check("/a").is_some());
+        assert_eq!(catalog.check("/b"), None);
+        while take_step(&mut catalog, "/a").unwrap() {}
+        let a = catalog.items().iter().find(|item| item.path == "/a");
+        assert_eq!(a.unwrap().document_count, 1);
+    }
+
+    #[test]
+    fn formats_that_cannot_be_saved_stay_as_they_were() {
+        let store = Failing {
+            store: MockStore::empty(),
+            fails: Fails::Formats,
+        };
+        let mut catalog = catalog_from(store);
+        catalog.add_item(item("A", "/a")).unwrap();
+        catalog.apply_scan("/a", scan(&[])).unwrap();
+        assert!(catalog.set_format(Format::Pdf, true).is_err());
+        assert_eq!(catalog.formats(), Formats::default());
+        assert!(catalog.check("/a").is_some());
     }
 
     #[test]
@@ -1745,6 +2085,16 @@ mod tests {
             Ok(Scan::default())
         }
 
+        fn hash_file(
+            &self,
+            directory: &Path,
+            mount_point: Option<&str>,
+            name: &str,
+        ) -> Result<Vec<u8>, ReadError> {
+            self.read_document(directory, mount_point, name)
+                .map(|contents| contents.file.hash)
+        }
+
         fn read_document(
             &self,
             _: &Path,
@@ -1832,7 +2182,7 @@ mod tests {
         let names = ["a", "refused"];
         catalog.apply_scan("/a", scan(&names)).unwrap();
         assert!(process(&mut catalog, "/a", &names).is_err());
-        assert_eq!(catalog.store.documents("/a").unwrap(), ["a".into()].into());
+        assert_eq!(registered_names(&mut catalog, "/a"), ["a"]);
         assert_eq!(catalog.items()[0].document_count, 1);
     }
 
@@ -2210,6 +2560,7 @@ mod tests {
         Status,
         Trace,
         Count,
+        Formats,
     }
 
     impl Failing {
@@ -2252,7 +2603,7 @@ mod tests {
         fn set_mount_point(&mut self, path: &str, mount_point: Option<&str>) -> io::Result<()> {
             self.store.set_mount_point(path, mount_point)
         }
-        fn documents(&mut self, path: &str) -> io::Result<HashSet<String>> {
+        fn documents(&mut self, path: &str) -> io::Result<HashMap<String, Registered>> {
             self.store.documents(path)
         }
         fn add_document(
@@ -2263,6 +2614,38 @@ mod tests {
         ) -> io::Result<()> {
             self.fail_if(Fails::Documents)?;
             self.store.add_document(path, document, approach)
+        }
+        fn replace_document(
+            &mut self,
+            path: &str,
+            document: &Document,
+            approach: &str,
+        ) -> io::Result<()> {
+            self.fail_if(Fails::Documents)?;
+            self.store.replace_document(path, document, approach)
+        }
+        fn rename_document(
+            &mut self,
+            path: &str,
+            from: &str,
+            to: &str,
+            file: &FileState,
+        ) -> io::Result<()> {
+            self.fail_if(Fails::Documents)?;
+            self.store.rename_document(path, from, to, file)
+        }
+        fn confirm_files(&mut self, path: &str, files: &[(String, FileState)]) -> io::Result<()> {
+            self.fail_if(Fails::Documents)?;
+            self.store.confirm_files(path, files)
+        }
+        fn keep_documents(
+            &mut self,
+            path: &str,
+            files: &[(String, FileState)],
+            action: &Action,
+        ) -> io::Result<ActionId> {
+            self.fail_if(Fails::Documents)?;
+            self.store.keep_documents(path, files, action)
         }
         fn remove_document(&mut self, path: &str, name: &str) -> io::Result<()> {
             self.fail_if(Fails::Removal)?;
@@ -2315,6 +2698,13 @@ mod tests {
         }
         fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()> {
             self.store.set_quit_on_close(quit)
+        }
+        fn formats(&mut self) -> io::Result<Option<Formats>> {
+            self.store.formats()
+        }
+        fn set_formats(&mut self, formats: Formats) -> io::Result<()> {
+            self.fail_if(Fails::Formats)?;
+            self.store.set_formats(formats)
         }
         fn add_action(&mut self, action: &Action) -> io::Result<ActionId> {
             self.store.add_action(action)
@@ -2591,7 +2981,7 @@ mod tests {
         let embedder = Titled(name.clone());
         let mut catalog = Catalog::load(store, FakeSource(None), embedder).unwrap();
         let found = Scan {
-            names: [name.clone()].into(),
+            names: [(name.clone(), stamp(&name))].into(),
             ..Scan::default()
         };
         catalog.start_processing("/a").unwrap();
@@ -2599,7 +2989,9 @@ mod tests {
         let Step::Embed(job) = catalog.process_next("/a").unwrap() else {
             panic!("the document has to be embedded");
         };
-        let document = job().unwrap();
+        let Embedded::Document(document) = job().unwrap() else {
+            panic!("the document is new");
+        };
         assert_eq!(document.name, name);
         let mut lengths = HashSet::new();
         for chunk in document.chunks {
@@ -2607,6 +2999,221 @@ mod tests {
             lengths.insert(chunk.range.len());
         }
         assert!(lengths.len() > 1, "mixed up chunks wouldn't be noticed");
+    }
+
+    #[test]
+    fn changed_files_are_updated_and_moved_ones_renamed() {
+        use TraceKind::*;
+
+        let mut store = MockStore::empty();
+        store
+            .add_item(&idle_item("A", "/a"), &Action::example())
+            .unwrap();
+        let mut catalog = catalog_from(store);
+        process(&mut catalog, "/a", &["a.md", "b.md"]).unwrap();
+        // The file of a.md has other bytes, but the same text. b.md was moved.
+        let mut changed = scan(&["a.md", "c.md"]).unwrap();
+        changed.names.get_mut("a.md").unwrap().size += 1;
+        changed.hashes = [
+            ("a.md".into(), b"other bytes".to_vec()),
+            ("c.md".into(), b"b.md".to_vec()),
+        ]
+        .into();
+        catalog.apply_scan("/a", Ok(changed.clone())).unwrap();
+        let pending = Pending {
+            modified: 1,
+            renamed: 1,
+            ..Pending::default()
+        };
+        assert_eq!(catalog.check("/a"), Some(&Ok(pending)));
+        assert_eq!(catalog.items()[0].status, Status::Idle);
+
+        catalog.start_processing("/a").unwrap();
+        catalog.plan_processing("/a", Ok(changed)).unwrap();
+        assert!(matches!(catalog.process_next("/a"), Ok(Step::Continue)));
+        let Step::Embed(job) = catalog.process_next("/a").unwrap() else {
+            panic!("a.md has to be read again");
+        };
+        let Ok(Embedded::Unchanged(file)) = job() else {
+            panic!("the text of a.md is the same");
+        };
+        catalog
+            .finish_document("/a", Ok(Embedded::Unchanged(file.clone())))
+            .unwrap();
+        assert!(matches!(catalog.process_next("/a"), Ok(Step::Done)));
+        assert_eq!(catalog.items()[0].status, Status::Enabled);
+        assert_eq!(catalog.items()[0].document_count, 2);
+        assert_eq!(catalog.check("/a"), Some(&Ok(Pending::default())));
+
+        assert_eq!(registered_names(&mut catalog, "/a"), ["a.md", "c.md"]);
+        let a = catalog
+            .store
+            .documents("/a")
+            .unwrap()
+            .remove("a.md")
+            .unwrap();
+        assert_eq!(a.file, Some(file));
+        assert_eq!(
+            traced(&mut catalog),
+            [Started, Scanned, DocumentRenamed, DocumentUpdated, Finished]
+        );
+        let action = catalog.actions()[0].id;
+        let messages: Vec<_> = catalog.trace(action).unwrap().events[1..4]
+            .iter()
+            .map(|event| event.message.split(" (").next().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "Scanned: 0 documents to register, 1 document to update, \
+                 1 document to rename and 0 documents to remove",
+                "Renamed b.md to c.md",
+                "Kept the chunks of a.md, as its text didn't change",
+            ]
+        );
+    }
+
+    #[test]
+    fn modified_documents_can_be_kept_as_they_are() {
+        let mut store = MockStore::empty();
+        store
+            .add_item(&idle_item("A", "/a"), &Action::example())
+            .unwrap();
+        let mut catalog = catalog_from(store);
+        process(&mut catalog, "/a", &["a.md", "b.md"]).unwrap();
+        let mut changed = scan(&["a.md", "b.md"]).unwrap();
+        for name in ["a.md", "b.md"] {
+            changed.names.get_mut(name).unwrap().size += 1;
+            changed.hashes.insert(name.into(), b"other bytes".to_vec());
+        }
+        catalog.apply_scan("/a", Ok(changed.clone())).unwrap();
+        assert_eq!(catalog.modified_documents("/a"), ["a.md", "b.md"]);
+
+        let unknown = ["c.md".to_owned()];
+        assert!(catalog.keep_documents("/a", &unknown).is_err());
+        catalog.start_processing("/a").unwrap();
+        assert!(catalog.keep_documents("/a", &["a.md".into()]).is_err());
+        catalog.interrupt_processing();
+        let actions = catalog.actions().len();
+        catalog.keep_documents("/a", &["a.md".into()]).unwrap();
+        assert_eq!(catalog.actions().len(), actions + 1);
+        assert_eq!(catalog.actions()[0].action.kind, ActionKind::KeepDocuments);
+        // It's scanned again to tell what is left.
+        assert_eq!(catalog.check("/a"), None);
+        let a = catalog
+            .store
+            .documents("/a")
+            .unwrap()
+            .remove("a.md")
+            .unwrap();
+        let a = a.file.unwrap();
+        assert_eq!(
+            (a.stamp, a.hash),
+            (changed.names["a.md"], b"other bytes".to_vec())
+        );
+
+        // Only its file changing again makes it modified once more.
+        catalog.apply_scan("/a", Ok(changed.clone())).unwrap();
+        assert_eq!(catalog.modified_documents("/a"), ["b.md"]);
+        assert_eq!(catalog.items()[0].status, Status::Idle);
+        changed
+            .hashes
+            .insert("a.md".into(), b"edited again".to_vec());
+        catalog.apply_scan("/a", Ok(changed.clone())).unwrap();
+        assert_eq!(catalog.modified_documents("/a"), ["a.md", "b.md"]);
+
+        // Processed ones are no longer modified.
+        catalog.start_processing("/a").unwrap();
+        catalog.plan_processing("/a", Ok(changed)).unwrap();
+        while take_step(&mut catalog, "/a").unwrap() {}
+        assert!(catalog.modified_documents("/a").is_empty());
+        assert_eq!(catalog.items()[0].status, Status::Enabled);
+    }
+
+    #[test]
+    fn documents_found_modified_are_not_read_again_while_their_files_stay_so() {
+        /// Has a PDF whose text differs from that registered, and counts how
+        /// often it's read.
+        struct EditedPdf(Arc<Mutex<usize>>);
+
+        impl DocumentSource for EditedPdf {
+            fn check_directory(&self, _: &Path, _: Option<&str>) -> Result<(), ScanError> {
+                Ok(())
+            }
+
+            fn scan(&self, _: &Path, _: Option<&str>) -> Result<Scan, ScanError> {
+                let Scan { names, .. } = scan(&["a.pdf"])?;
+                let started_at = contents("a.pdf").file.seen_at;
+                Ok(Scan {
+                    names,
+                    started_at,
+                    ..Scan::default()
+                })
+            }
+
+            fn hash_file(&self, _: &Path, _: Option<&str>, _: &str) -> Result<Vec<u8>, ReadError> {
+                Ok(b"a.pdf".to_vec())
+            }
+
+            fn read_document(
+                &self,
+                _: &Path,
+                _: Option<&str>,
+                _: &str,
+            ) -> Result<Contents, ReadError> {
+                *self.0.lock().unwrap() += 1;
+                Ok(Contents {
+                    hash: b"edited".to_vec(),
+                    ..contents("a.pdf")
+                })
+            }
+        }
+
+        let mut store = MockStore::empty();
+        store
+            .add_item(&item("A", "/a"), &Action::example())
+            .unwrap();
+        // Registered before what its file was like was kept.
+        let old = Document {
+            name: "a.pdf".into(),
+            hash: b"a.pdf".to_vec(),
+            ..Document::default()
+        };
+        store.add_document("/a", &old, "x").unwrap();
+        let reads = Arc::new(Mutex::new(0));
+        let source = EditedPdf(Arc::clone(&reads));
+        let mut catalog = Catalog::load(store, source, MockEmbedder).unwrap();
+        catalog.set_format(Format::Pdf, true).unwrap();
+        for _ in 0..2 {
+            let scan = catalog.scan_job("/a")();
+            catalog.apply_scan("/a", scan).unwrap();
+            assert_eq!(catalog.modified_documents("/a"), ["a.pdf"]);
+        }
+        assert_eq!(*reads.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn files_found_unchanged_are_kept_as_they_are_now() {
+        let mut store = MockStore::empty();
+        store
+            .add_item(&idle_item("A", "/a"), &Action::example())
+            .unwrap();
+        let mut catalog = catalog_from(store);
+        process(&mut catalog, "/a", &["a.md"]).unwrap();
+        let mut touched = scan(&["a.md"]).unwrap();
+        let later: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        touched.names.get_mut("a.md").unwrap().modified = later;
+        touched.hashes = [("a.md".into(), b"a.md".to_vec())].into();
+        catalog.apply_scan("/a", Ok(touched)).unwrap();
+        assert_eq!(catalog.check("/a"), Some(&Ok(Pending::default())));
+        assert_eq!(catalog.items()[0].status, Status::Enabled);
+        let a = catalog
+            .store
+            .documents("/a")
+            .unwrap()
+            .remove("a.md")
+            .unwrap();
+        assert_eq!(a.file.unwrap().stamp.modified, later);
     }
 
     #[test]
@@ -2960,10 +3567,33 @@ mod tests {
             fn set_mount_point(&mut self, _: &str, _: Option<&str>) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
-            fn documents(&mut self, _: &str) -> io::Result<HashSet<String>> {
-                Ok(HashSet::new())
+            fn documents(&mut self, _: &str) -> io::Result<HashMap<String, Registered>> {
+                Ok(HashMap::new())
             }
             fn add_document(&mut self, _: &str, _: &Document, _: &str) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn replace_document(&mut self, _: &str, _: &Document, _: &str) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn rename_document(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &FileState,
+            ) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn confirm_files(&mut self, _: &str, _: &[(String, FileState)]) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn keep_documents(
+                &mut self,
+                _: &str,
+                _: &[(String, FileState)],
+                _: &Action,
+            ) -> io::Result<ActionId> {
                 Err(io::ErrorKind::StorageFull.into())
             }
             fn remove_document(&mut self, _: &str, _: &str) -> io::Result<()> {
@@ -3011,6 +3641,12 @@ mod tests {
                 Ok(None)
             }
             fn set_quit_on_close(&mut self, _: bool) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn formats(&mut self) -> io::Result<Option<Formats>> {
+                Ok(None)
+            }
+            fn set_formats(&mut self, _: Formats) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
             fn add_action(&mut self, _: &Action) -> io::Result<ActionId> {
@@ -3167,11 +3803,34 @@ mod tests {
             fn set_mount_point(&mut self, _: &str, _: Option<&str>) -> io::Result<()> {
                 self.fail_if(Self::MountPoint)
             }
-            fn documents(&mut self, _: &str) -> io::Result<HashSet<String>> {
-                self.fail_if(Self::Documents).map(|()| HashSet::new())
+            fn documents(&mut self, _: &str) -> io::Result<HashMap<String, Registered>> {
+                self.fail_if(Self::Documents).map(|()| HashMap::new())
             }
             fn add_document(&mut self, _: &str, _: &Document, _: &str) -> io::Result<()> {
                 Ok(())
+            }
+            fn replace_document(&mut self, _: &str, _: &Document, _: &str) -> io::Result<()> {
+                Ok(())
+            }
+            fn rename_document(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &FileState,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn confirm_files(&mut self, _: &str, _: &[(String, FileState)]) -> io::Result<()> {
+                Ok(())
+            }
+            fn keep_documents(
+                &mut self,
+                _: &str,
+                _: &[(String, FileState)],
+                _: &Action,
+            ) -> io::Result<ActionId> {
+                Ok(ActionId(1))
             }
             fn remove_document(&mut self, _: &str, _: &str) -> io::Result<()> {
                 Ok(())
@@ -3218,6 +3877,12 @@ mod tests {
                 Ok(None)
             }
             fn set_quit_on_close(&mut self, _: bool) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn formats(&mut self) -> io::Result<Option<Formats>> {
+                Ok(None)
+            }
+            fn set_formats(&mut self, _: Formats) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
             fn add_action(&mut self, _: &Action) -> io::Result<ActionId> {

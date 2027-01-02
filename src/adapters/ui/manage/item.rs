@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, FocusHandle, InteractiveElement, IntoElement, ParentElement, RenderOnce, Rgba,
-    StatefulInteractiveElement, Styled, Window, div, rgb,
+    AnyElement, App, ClickEvent, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, Rgba, StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 
 use super::tag::{tag_badge, tag_color};
@@ -74,6 +74,8 @@ pub struct Item {
     on_open: ClickListener,
     on_edit: ClickListener,
     on_toggle: ClickListener,
+    /// Shown below the process button.
+    review: Option<AnyElement>,
 }
 
 impl Item {
@@ -99,7 +101,14 @@ impl Item {
             on_open: Box::new(on_open),
             on_edit: Box::new(on_edit),
             on_toggle: Box::new(on_toggle),
+            review: None,
         }
+    }
+
+    /// Shows `review`, such as a popover, below the process button.
+    pub fn with_review(mut self, review: AnyElement) -> Self {
+        self.review = Some(review);
+        self
     }
 }
 
@@ -111,12 +120,16 @@ fn count_documents(registered: usize, check: Option<&Check>) -> String {
     // Deleted documents are still registered, but no longer on disk.
     let registered = registered.saturating_sub(pending.deleted);
     let total = registered + pending.new;
-    let count = format!("{registered} / {total} registered");
-    if pending.deleted > 0 {
-        format!("{count} · {} deleted", pending.deleted)
-    } else {
-        count
+    let mut count = format!("{registered} / {total} registered");
+    let changes = [
+        (pending.modified, "modified"),
+        (pending.renamed, "renamed"),
+        (pending.deleted, "deleted"),
+    ];
+    for (changed, how) in changes.into_iter().filter(|(changed, _)| *changed > 0) {
+        count.push_str(&format!(" · {changed} {how}"));
     }
+    count
 }
 
 /// Why documents of an item can't be found, if that's the case.
@@ -203,13 +216,14 @@ impl RenderOnce for Item {
             } else {
                 (Status::Enabled.icon(), "Process")
             };
-            button(
+            let button = button(
                 "process",
                 Label::with_icon(icon, label),
                 label,
                 process_locked,
                 self.on_process,
-            )
+            );
+            div().relative().child(button).children(self.review)
         });
         // This changes nothing, so it's never locked.
         let open_label = Label::with_icon(Icon::new(OPEN_ICON, theme::TEXT), "Open");
@@ -277,9 +291,16 @@ mod tests {
             Some(Ok(Pending {
                 new,
                 deleted,
-                unreadable: 0,
+                ..Pending::default()
             }))
         };
+        let changed = Some(Ok(Pending {
+            new: 1,
+            deleted: 1,
+            modified: 2,
+            renamed: 3,
+            unreadable: 0,
+        }));
         for (registered, check, expected) in [
             (3, None, "3 registered"),
             (
@@ -291,6 +312,12 @@ mod tests {
             (3, pending(0, 0), "3 / 3 registered"),
             (3, pending(2, 0), "3 / 5 registered"),
             (3, pending(2, 1), "2 / 4 registered · 1 deleted"),
+            // Modified and renamed documents are still registered and on disk.
+            (
+                6,
+                changed,
+                "5 / 6 registered · 2 modified · 3 renamed · 1 deleted",
+            ),
         ] {
             assert_eq!(count_documents(registered, check.as_ref()), expected);
         }
