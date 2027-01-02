@@ -186,14 +186,13 @@ impl Settings {
 
     fn render_formats(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let formats = self.catalog.read(cx).formats();
-        let checkboxes = Format::OPTIONAL.map(|format| {
+        let choices = [
+            (Format::Pdf, "format-pdf", "PDF (.pdf)"),
+            (Format::Xlsx, "format-xlsx", "Excel workbooks (.xlsx)"),
+            (Format::Docx, "format-docx", "Word documents (.docx)"),
+        ];
+        let checkboxes = choices.map(|(format, id, label)| {
             let allowed = formats.allows(format);
-            let (id, label) = match format {
-                Format::Pdf => ("format-pdf", "PDF (.pdf)"),
-                Format::Xlsx => ("format-xlsx", "Excel workbooks (.xlsx)"),
-                Format::Docx => ("format-docx", "Word documents (.docx)"),
-                Format::Text => ("format-text", "Text (.txt, .md, .json)"),
-            };
             checkbox(id, label, allowed)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_format(format, !allowed, cx)))
         });

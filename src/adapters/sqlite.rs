@@ -111,7 +111,8 @@ impl From<StatusName> for Status {
 }
 
 /// How [`Formats`] are written in the database: the names of those allowed,
-/// separated by commas. Text is always allowed, so it has no name.
+/// separated by commas. Text is always allowed, so it has no name. Names that
+/// aren't known, such as those of a later version, are left out when reading.
 struct FormatNames(Formats);
 
 impl FormatNames {
@@ -133,21 +134,15 @@ impl fmt::Display for FormatNames {
 }
 
 impl FromStr for FormatNames {
-    type Err = String;
+    type Err = std::convert::Infallible;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let names = value.split(',').filter(|name| !name.is_empty());
-        names
-            .map(|name| {
-                let known = Self::NAMES.iter().find(|(_, known)| *known == name);
-                known
-                    .map(|(format, _)| *format)
-                    .ok_or_else(|| format!("Unknown format {name}"))
-            })
-            .try_fold(Formats::default(), |formats, format| {
-                Ok(formats.with(format?, true))
-            })
-            .map(Self)
+        let names: Vec<_> = value.split(',').collect();
+        let known = Self::NAMES.iter().filter(|(_, name)| names.contains(name));
+        let formats = known.fold(Formats::default(), |formats, (format, _)| {
+            formats.with(*format, true)
+        });
+        Ok(Self(formats))
     }
 }
 
@@ -1483,8 +1478,8 @@ mod tests {
     }
 
     #[test]
-    fn formats_are_saved_by_name_and_unknown_ones_are_ignored() {
-        let all = Format::OPTIONAL
+    fn formats_are_saved_by_name_and_unknown_names_are_ignored() {
+        let all = [Format::Pdf, Format::Xlsx, Format::Docx]
             .into_iter()
             .fold(Formats::default(), |formats, format| {
                 formats.with(format, true)
@@ -1495,15 +1490,17 @@ mod tests {
             let FormatNames(read) = FormatNames(formats).to_string().parse().unwrap();
             assert_eq!(read, formats);
         }
-        assert!("pdf,pptx".parse::<FormatNames>().is_err());
+        let FormatNames(read) = "pdf,pptx".parse().unwrap();
+        assert_eq!(read, Formats::default().with(Format::Pdf, true));
 
         let mut store = SqliteStore::in_memory();
         assert_eq!(store.formats().unwrap(), None);
         store.set_formats(Formats::default()).unwrap();
         assert_eq!(store.formats().unwrap(), Some(Formats::default()));
-        // A value from a later version is no reason not to start.
+        // A value from a later version keeps the formats this one knows.
         store.set_setting(FORMATS_SETTING, "pdf,pptx").unwrap();
-        assert_eq!(store.formats().unwrap(), None);
+        let pdf = Formats::default().with(Format::Pdf, true);
+        assert_eq!(store.formats().unwrap(), Some(pdf));
     }
 
     #[test]

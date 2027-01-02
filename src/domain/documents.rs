@@ -18,9 +18,6 @@ pub enum Format {
 }
 
 impl Format {
-    /// Those that the user can choose not to register.
-    pub const OPTIONAL: [Self; 3] = [Self::Pdf, Self::Xlsx, Self::Docx];
-
     /// The extensions of its files, in lowercase. Directories with files of a
     /// type added here become idle the next time they're scanned.
     fn extensions(self) -> &'static [&'static str] {
@@ -246,7 +243,7 @@ mod tests {
         assert_eq!(scan.changes(&none, Formats::default()).new, ["a.md"]);
         let pdf = Formats::default().with(Format::Pdf, true);
         assert_eq!(scan.changes(&none, pdf).new, ["a.md", "b.pdf"]);
-        let all = Format::OPTIONAL
+        let all = [Format::Pdf, Format::Xlsx, Format::Docx]
             .into_iter()
             .fold(Formats::default(), |formats, format| {
                 formats.with(format, true)

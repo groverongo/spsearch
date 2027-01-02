@@ -19,6 +19,11 @@ use crate::domain::Format;
 /// Where a Word document keeps its main text.
 const DOCX_BODY: &str = "word/document.xml";
 
+/// How much an XLSX or DOCX file may unpack to. A small archive can unpack to
+/// gigabytes, which would all be held in memory.
+const MAX_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
+const TOO_BIG: &str = "it unpacks to more than can be read";
+
 /// The text of a file of `format`, or why it can't be read, as a message for the
 /// user. Text files are returned as they are, with characters that aren't valid
 /// replaced.
@@ -33,7 +38,8 @@ pub fn extract(format: Format, bytes: &[u8]) -> Result<String, String> {
 
 fn pdf(bytes: &[u8]) -> Result<String, String> {
     // The library panics on some files it doesn't understand. That must only skip
-    // the document, not take the worker down.
+    // the document, not take the worker down. This needs `panic = "unwind"`, the
+    // default.
     let extracted = panic::catch_unwind(AssertUnwindSafe(|| {
         pdf_extract::extract_text_from_mem(bytes)
     }));
@@ -45,13 +51,26 @@ fn pdf(bytes: &[u8]) -> Result<String, String> {
 }
 
 /// Each sheet starts with its name on a line, followed by a line for each row,
-/// with its cells separated by tabs.
+/// with its cells separated by tabs. Sheets that can't be read are left out,
+/// unless none can.
 fn xlsx(bytes: &[u8]) -> Result<String, String> {
-    let couldnt_read = |error: calamine::XlsxError| format!("Couldn't read the workbook: {error}");
-    let mut workbook: Xlsx<_> = open_workbook_from_rs(Cursor::new(bytes)).map_err(couldnt_read)?;
+    let couldnt_read = |error: String| format!("Couldn't read the workbook: {error}");
+    let archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| couldnt_read(e.to_string()))?;
+    check_unpacked_size(&archive, MAX_UNPACKED_BYTES).map_err(couldnt_read)?;
+    let mut workbook: Xlsx<_> = open_workbook_from_rs(Cursor::new(bytes))
+        .map_err(|error: calamine::XlsxError| couldnt_read(error.to_string()))?;
     let mut text = String::new();
+    let mut failure = None;
+    let mut any_read = false;
     for name in workbook.sheet_names() {
-        let range = workbook.worksheet_range(&name).map_err(couldnt_read)?;
+        let range = match workbook.worksheet_range(&name) {
+            Ok(range) => range,
+            Err(error) => {
+                failure = Some(couldnt_read(format!("{name}: {error}")));
+                continue;
+            }
+        };
+        any_read = true;
         if !text.is_empty() {
             text.push('\n');
         }
@@ -63,7 +82,33 @@ fn xlsx(bytes: &[u8]) -> Result<String, String> {
             text.push('\n');
         }
     }
-    Ok(text)
+    match failure {
+        Some(error) if !any_read => Err(error),
+        _ => Ok(text),
+    }
+}
+
+/// Refuses archives whose files would unpack to more than `limit`, going by the
+/// sizes they give.
+fn check_unpacked_size(archive: &ZipArchive<Cursor<&[u8]>>, limit: u64) -> Result<(), String> {
+    let total = archive.decompressed_size().unwrap_or(u128::MAX);
+    if total > u128::from(limit) {
+        return Err(TOO_BIG.into());
+    }
+    Ok(())
+}
+
+/// Reads all of `file`, unless it's longer than `limit`. The sizes in an archive
+/// may be wrong, so this doesn't go by them alone.
+fn read_at_most(file: impl Read, limit: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err(TOO_BIG.into());
+    }
+    Ok(bytes)
 }
 
 /// Each paragraph is on a line of its own. Tables have a paragraph in each cell,
@@ -72,35 +117,43 @@ fn docx(bytes: &[u8]) -> Result<String, String> {
     let couldnt_read = |error: String| format!("Couldn't read the Word document: {error}");
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).map_err(|error| couldnt_read(error.to_string()))?;
-    let mut body = Vec::new();
-    archive
+    check_unpacked_size(&archive, MAX_UNPACKED_BYTES).map_err(couldnt_read)?;
+    let file = archive
         .by_name(DOCX_BODY)
-        .map_err(|error| couldnt_read(error.to_string()))?
-        .read_to_end(&mut body)
         .map_err(|error| couldnt_read(error.to_string()))?;
+    let body = read_at_most(file, MAX_UNPACKED_BYTES).map_err(couldnt_read)?;
     docx_body(&body).map_err(couldnt_read)
 }
 
 /// The text in `word/document.xml`: that of `w:t` elements, with tabs and breaks.
+/// Only those in runs count: paragraph settings have `w:tab` elements too, for
+/// where tabs stop.
 fn docx_body(xml: &[u8]) -> Result<String, String> {
     let mut reader = quick_xml::Reader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut text = String::new();
     let mut in_text = false;
+    let mut in_run = false;
     loop {
         let event = reader
             .read_event_into(&mut buffer)
             .map_err(|error| error.to_string())?;
         match event {
-            Event::Start(element) if element.local_name().as_ref() == "t" => in_text = true,
+            Event::Start(element) => match element.local_name().as_ref() {
+                "t" => in_text = true,
+                "r" => in_run = true,
+                _ => {}
+            },
             Event::End(element) => match element.local_name().as_ref() {
                 "t" => in_text = false,
+                "r" => in_run = false,
                 "p" => text.push('\n'),
                 _ => {}
             },
             Event::Empty(element) => match element.local_name().as_ref() {
-                "tab" => text.push('\t'),
-                "br" | "cr" | "p" => text.push('\n'),
+                "tab" if in_run => text.push('\t'),
+                "br" | "cr" if in_run => text.push('\n'),
+                "p" => text.push('\n'),
                 _ => {}
             },
             Event::Text(content) if in_text => text.push_str(&content.xml10_content()),
@@ -234,6 +287,27 @@ pub mod tests {
         );
         let text = extract(Format::Docx, &document).unwrap();
         assert_eq!(text, "Tom & Jerry\t run\ncafé\nnext\n\n");
+    }
+
+    #[test]
+    fn tab_stops_of_paragraphs_are_not_tabs() {
+        let document = docx_with(
+            "<w:p><w:pPr><w:tabs><w:tab w:val=\"left\" w:pos=\"720\"/></w:tabs></w:pPr>\
+             <w:r><w:t>a</w:t><w:tab/><w:t>b</w:t></w:r></w:p>",
+        );
+        assert_eq!(extract(Format::Docx, &document).unwrap(), "a\tb\n");
+    }
+
+    #[test]
+    fn archives_that_unpack_to_too_much_are_refused() {
+        let contents = "x".repeat(100);
+        let bytes = zip_with(&[("a.xml", &contents)]);
+        let archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        assert_eq!(check_unpacked_size(&archive, 99), Err(TOO_BIG.into()));
+        assert_eq!(check_unpacked_size(&archive, 100), Ok(()));
+        let read = |limit| read_at_most(contents.as_bytes(), limit);
+        assert_eq!(read(99), Err(TOO_BIG.into()));
+        assert_eq!(read(100).unwrap().len(), 100);
     }
 
     #[test]

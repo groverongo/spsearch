@@ -144,6 +144,7 @@ pub fn checkbox(
     } else {
         Icon::new(UNCHECKED_ICON, theme::MUTED_TEXT)
     };
+    // This replaces the role of a button.
     button(id, label.clone(), theme::HOVERED)
         .role(Role::CheckBox)
         .aria_toggled(if checked {
