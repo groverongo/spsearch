@@ -6,9 +6,9 @@ use std::{collections::HashSet, io, path::Path};
 use jiff::Timestamp;
 
 use crate::domain::{
-    Action, ActionId, Contents, Document, DocumentMatch, ItemRecord, Notification, NotificationId,
-    QueryId, ReadError, SavedAction, SavedNotification, SavedQuery, Scan, ScanError, Status, Tag,
-    TraceEvent,
+    Action, ActionId, Contents, Document, DocumentMatch, Formats, ItemRecord, Notification,
+    NotificationId, QueryId, ReadError, SavedAction, SavedNotification, SavedQuery, Scan,
+    ScanError, Status, Tag, TraceEvent,
 };
 
 /// Keeps items, their documents with chunks, tags, past queries, what the user
@@ -90,6 +90,10 @@ pub trait Store {
     fn quit_on_close(&mut self) -> io::Result<Option<bool>>;
     /// Changes whether closing the window quits the app.
     fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()>;
+    /// Which formats new documents are registered in, if the user chose that.
+    fn formats(&mut self) -> io::Result<Option<Formats>>;
+    /// Changes which formats new documents are registered in.
+    fn set_formats(&mut self, formats: Formats) -> io::Result<()>;
     /// Keeps an action that changes nothing else in the store.
     fn add_action(&mut self, action: &Action) -> io::Result<ActionId>;
     /// Up to `limit` actions, starting with the last one added, or with the one

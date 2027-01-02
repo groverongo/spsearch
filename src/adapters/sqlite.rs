@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
+    fmt, fs, io,
     path::{Path, PathBuf},
     str::FromStr,
     time::{Duration, Instant},
@@ -20,9 +20,9 @@ use crate::domain::Chunk;
 use crate::{
     application::ports::{ChunksJob, SavedChunk, Store},
     domain::{
-        Action, ActionId, ActionKind, Color, Document, DocumentMatch, FailureReason, ItemRecord,
-        Notification, NotificationId, NotificationKind, QueryId, SavedAction, SavedNotification,
-        SavedQuery, Status, Tag, TraceEvent, TraceKind,
+        Action, ActionId, ActionKind, Color, Document, DocumentMatch, FailureReason, Format,
+        Formats, ItemRecord, Notification, NotificationId, NotificationKind, QueryId, SavedAction,
+        SavedNotification, SavedQuery, Status, Tag, TraceEvent, TraceKind,
     },
 };
 
@@ -36,6 +36,8 @@ const PARALLEL_EMBEDS_SETTING: &str = "parallel_embeds";
 const RESULT_LIMIT_SETTING: &str = "result_limit";
 const QUERY_BATCH_SIZE_SETTING: &str = "query_batch_size";
 const QUIT_ON_CLOSE_SETTING: &str = "quit_on_close";
+/// The formats that new documents are registered in, as [`FormatNames`].
+const FORMATS_SETTING: &str = "document_formats";
 
 /// How long to wait while another program is writing to the database. Saving
 /// blocks the window, so this is much shorter than the default of 5 seconds.
@@ -105,6 +107,47 @@ impl From<StatusName> for Status {
             StatusName::Idle => Self::Idle,
             StatusName::Disabled => Self::Disabled,
         }
+    }
+}
+
+/// How [`Formats`] are written in the database: the names of those allowed,
+/// separated by commas. Text is always allowed, so it has no name.
+struct FormatNames(Formats);
+
+impl FormatNames {
+    const NAMES: [(Format, &str); 3] = [
+        (Format::Pdf, "pdf"),
+        (Format::Xlsx, "xlsx"),
+        (Format::Docx, "docx"),
+    ];
+}
+
+impl fmt::Display for FormatNames {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let allowed = Self::NAMES
+            .iter()
+            .filter(|(format, _)| self.0.allows(*format));
+        let names: Vec<_> = allowed.map(|(_, name)| *name).collect();
+        formatter.write_str(&names.join(","))
+    }
+}
+
+impl FromStr for FormatNames {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let names = value.split(',').filter(|name| !name.is_empty());
+        names
+            .map(|name| {
+                let known = Self::NAMES.iter().find(|(_, known)| *known == name);
+                known
+                    .map(|(format, _)| *format)
+                    .ok_or_else(|| format!("Unknown format {name}"))
+            })
+            .try_fold(Formats::default(), |formats, format| {
+                Ok(formats.with(format?, true))
+            })
+            .map(Self)
     }
 }
 
@@ -487,6 +530,15 @@ impl Store for SqliteStore {
 
     fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()> {
         self.set_setting(QUIT_ON_CLOSE_SETTING, quit)
+    }
+
+    fn formats(&mut self) -> io::Result<Option<Formats>> {
+        let names: Option<FormatNames> = self.setting(FORMATS_SETTING)?;
+        Ok(names.map(|FormatNames(formats)| formats))
+    }
+
+    fn set_formats(&mut self, formats: Formats) -> io::Result<()> {
+        self.set_setting(FORMATS_SETTING, FormatNames(formats))
     }
 
     fn add_action(&mut self, action: &Action) -> io::Result<ActionId> {
@@ -1428,6 +1480,30 @@ mod tests {
             let saved = SqliteStore::open_at(directory.path()).api_key().unwrap();
             assert_eq!(saved.as_deref(), key);
         }
+    }
+
+    #[test]
+    fn formats_are_saved_by_name_and_unknown_ones_are_ignored() {
+        let all = Format::OPTIONAL
+            .into_iter()
+            .fold(Formats::default(), |formats, format| {
+                formats.with(format, true)
+            });
+        assert_eq!(FormatNames(all).to_string(), "pdf,xlsx,docx");
+        assert_eq!(FormatNames(Formats::default()).to_string(), "");
+        for formats in [all, Formats::default().with(Format::Docx, true)] {
+            let FormatNames(read) = FormatNames(formats).to_string().parse().unwrap();
+            assert_eq!(read, formats);
+        }
+        assert!("pdf,pptx".parse::<FormatNames>().is_err());
+
+        let mut store = SqliteStore::in_memory();
+        assert_eq!(store.formats().unwrap(), None);
+        store.set_formats(Formats::default()).unwrap();
+        assert_eq!(store.formats().unwrap(), Some(Formats::default()));
+        // A value from a later version is no reason not to start.
+        store.set_setting(FORMATS_SETTING, "pdf,pptx").unwrap();
+        assert_eq!(store.formats().unwrap(), None);
     }
 
     #[test]

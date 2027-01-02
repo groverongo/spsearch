@@ -17,7 +17,7 @@ use super::{
 use crate::domain::{
     ACTION_BATCH_SIZE, Action, ActionId, ActionKind, Chunk, Color, Contents,
     DEFAULT_PARALLEL_EMBEDS, DEFAULT_QUERY_BATCH_SIZE, DEFAULT_RESULT_LIMIT, Document,
-    DocumentMatch, Event, FailureReason, Formats, ItemRecord, NOTIFICATION_BATCH_SIZE,
+    DocumentMatch, Event, FailureReason, Format, Formats, ItemRecord, NOTIFICATION_BATCH_SIZE,
     Notification, NotificationId, Outcome, PARALLEL_EMBEDS, QUERY_BATCH_SIZES, QueryId,
     RESULT_LIMITS, Ranking, ReadError, SavedAction, SavedNotification, SavedQuery, Scan, ScanError,
     Status, Tag, Trace, TraceStep, check_details, check_query, simplified_path, split,
@@ -73,6 +73,8 @@ pub struct Catalog {
     new_notifications: Vec<Rc<SavedNotification>>,
     /// Whether closing the window quits the app instead of keeping it running.
     quit_on_close: bool,
+    /// Which formats new documents are registered in.
+    formats: Formats,
     /// The steps of processing and searches, by the action that started them.
     tracer: Tracer,
 }
@@ -193,6 +195,7 @@ impl Catalog {
         let query_batch_size = store.query_batch_size()?;
         let query_batch_size = query_batch_size.filter(|size| QUERY_BATCH_SIZES.contains(size));
         let quit_on_close = store.quit_on_close()?.unwrap_or(false);
+        let formats = store.formats()?.unwrap_or_default();
         // The Inbox works without it, so this isn't a reason not to start.
         let notification_count = store.count_notifications().ok();
         Ok(Self {
@@ -217,6 +220,7 @@ impl Catalog {
             notification_count,
             new_notifications: Vec::new(),
             quit_on_close,
+            formats,
             tracer: Tracer::default(),
         })
     }
@@ -306,6 +310,30 @@ impl Catalog {
             .set_quit_on_close(quit)
             .map_err(|error| format!("Couldn't save the window close behavior: {error}"))?;
         self.quit_on_close = quit;
+        Ok(())
+    }
+
+    /// Which formats new documents are registered in.
+    pub fn formats(&self) -> Formats {
+        self.formats
+    }
+
+    /// Saves whether new documents of `format` are registered. Documents that
+    /// were registered before are kept either way.
+    ///
+    /// Items are checked again, as what counts as new has changed. Those being
+    /// processed keep what they planned, and their check, until they're done.
+    pub fn set_format(&mut self, format: Format, allowed: bool) -> Result<(), String> {
+        let formats = self.formats.with(format, allowed);
+        if formats == self.formats {
+            return Ok(());
+        }
+        self.store
+            .set_formats(formats)
+            .map_err(|error| format!("Couldn't save the document formats: {error}"))?;
+        self.formats = formats;
+        let processing = &self.processing;
+        self.checks.retain(|path, _| processing.contains_key(path));
         Ok(())
     }
 
@@ -902,7 +930,7 @@ impl Catalog {
             Rc::make_mut(item).mount_point = scan.mount_point.clone();
         }
 
-        let changes = scan.changes(&registered, Formats::default());
+        let changes = scan.changes(&registered, self.formats);
         let pending = Pending {
             new: changes.new.len(),
             deleted: changes.deleted.len(),
@@ -1439,6 +1467,85 @@ mod tests {
         assert_eq!(scanned(&["1", "2"]), (Status::Enabled, 0, 0));
         assert_eq!(scanned(&["2", "3"]), (Status::Idle, 1, 1));
         assert_eq!(scanned(&[]), (Status::Idle, 0, 2));
+    }
+
+    #[test]
+    fn formats_allow_only_text_until_chosen_and_persist() {
+        let mut catalog = empty_catalog();
+        assert_eq!(catalog.formats(), Formats::default());
+        catalog.set_format(Format::Pdf, true).unwrap();
+        assert!(catalog.formats().allows(Format::Pdf));
+        let mut store = MockStore::empty();
+        store
+            .set_formats(Formats::default().with(Format::Docx, true))
+            .unwrap();
+        let formats = catalog_from(store).formats();
+        assert!(formats.allows(Format::Docx) && !formats.allows(Format::Pdf));
+    }
+
+    #[test]
+    fn formats_decide_what_is_new_but_never_remove_what_was_registered() {
+        let mut catalog = empty_catalog();
+        catalog.add_item(idle_item("A", "/a")).unwrap();
+        let names = ["a.md", "b.pdf"];
+        let scanned = |catalog: &mut Catalog| {
+            catalog.apply_scan("/a", scan(&names)).unwrap();
+            let pending = catalog.check("/a").unwrap().clone().unwrap();
+            (catalog.items()[0].status, pending.new, pending.deleted)
+        };
+        assert_eq!(scanned(&mut catalog), (Status::Idle, 1, 0));
+        process(&mut catalog, "/a", &names).unwrap();
+        assert_eq!(catalog.items()[0].document_count, 1);
+        assert_eq!(scanned(&mut catalog), (Status::Enabled, 0, 0));
+
+        // Items are checked again, and the PDF is new now.
+        catalog.set_format(Format::Pdf, true).unwrap();
+        assert_eq!(catalog.check("/a"), None);
+        assert_eq!(scanned(&mut catalog), (Status::Idle, 1, 0));
+        process(&mut catalog, "/a", &names).unwrap();
+        assert_eq!(catalog.items()[0].document_count, 2);
+
+        // Leaving PDFs out again keeps the one registered.
+        catalog.set_format(Format::Pdf, false).unwrap();
+        assert_eq!(scanned(&mut catalog), (Status::Enabled, 0, 0));
+        assert_eq!(catalog.store.documents("/a").unwrap().len(), 2);
+        // Until its file is gone.
+        catalog.apply_scan("/a", scan(&["a.md"])).unwrap();
+        let pending = catalog.check("/a").unwrap().clone().unwrap();
+        assert_eq!((pending.new, pending.deleted), (0, 1));
+    }
+
+    #[test]
+    fn items_being_processed_keep_their_plan_when_formats_change() {
+        let mut catalog = empty_catalog();
+        catalog.add_item(idle_item("A", "/a")).unwrap();
+        catalog.add_item(item("B", "/b")).unwrap();
+        catalog.apply_scan("/a", scan(&["a.md", "b.pdf"])).unwrap();
+        catalog.apply_scan("/b", scan(&[])).unwrap();
+        catalog.start_processing("/a").unwrap();
+        catalog
+            .plan_processing("/a", scan(&["a.md", "b.pdf"]))
+            .unwrap();
+        catalog.set_format(Format::Pdf, true).unwrap();
+        assert!(catalog.check("/a").is_some());
+        assert_eq!(catalog.check("/b"), None);
+        while take_step(&mut catalog, "/a").unwrap() {}
+        let a = catalog.items().iter().find(|item| item.path == "/a");
+        assert_eq!(a.unwrap().document_count, 1);
+    }
+
+    #[test]
+    fn formats_that_cannot_be_saved_stay_as_they_were() {
+        let store = Failing {
+            store: MockStore::empty(),
+            fails: Fails::Formats,
+        };
+        let mut catalog = catalog_from(store);
+        catalog.add_item(item("A", "/a")).unwrap();
+        catalog.apply_scan("/a", scan(&[])).unwrap();
+        assert!(catalog.set_format(Format::Pdf, true).is_err());
+        assert_eq!(catalog.formats(), Formats::default());
+        assert!(catalog.check("/a").is_some());
     }
 
     #[test]
@@ -2210,6 +2317,7 @@ mod tests {
         Status,
         Trace,
         Count,
+        Formats,
     }
 
     impl Failing {
@@ -2315,6 +2423,13 @@ mod tests {
         }
         fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()> {
             self.store.set_quit_on_close(quit)
+        }
+        fn formats(&mut self) -> io::Result<Option<Formats>> {
+            self.store.formats()
+        }
+        fn set_formats(&mut self, formats: Formats) -> io::Result<()> {
+            self.fail_if(Fails::Formats)?;
+            self.store.set_formats(formats)
         }
         fn add_action(&mut self, action: &Action) -> io::Result<ActionId> {
             self.store.add_action(action)
@@ -3013,6 +3128,12 @@ mod tests {
             fn set_quit_on_close(&mut self, _: bool) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
+            fn formats(&mut self) -> io::Result<Option<Formats>> {
+                Ok(None)
+            }
+            fn set_formats(&mut self, _: Formats) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
             fn add_action(&mut self, _: &Action) -> io::Result<ActionId> {
                 if self.saves_actions {
                     Ok(ActionId(1))
@@ -3218,6 +3339,12 @@ mod tests {
                 Ok(None)
             }
             fn set_quit_on_close(&mut self, _: bool) -> io::Result<()> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn formats(&mut self) -> io::Result<Option<Formats>> {
+                Ok(None)
+            }
+            fn set_formats(&mut self, _: Formats) -> io::Result<()> {
                 Err(io::ErrorKind::StorageFull.into())
             }
             fn add_action(&mut self, _: &Action) -> io::Result<ActionId> {

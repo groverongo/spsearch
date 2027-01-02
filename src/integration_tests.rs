@@ -15,8 +15,8 @@ use crate::{
         ports::{DocumentSource, Embedder, Store},
     },
     domain::{
-        Action, ActionId, Chunk, Color, Document, DocumentMatch, FailureReason, ItemRecord,
-        Notification, NotificationId, QueryId, Status, Tag, TraceEvent, TraceKind,
+        Action, ActionId, Chunk, Color, Document, DocumentMatch, FailureReason, Format, Formats,
+        ItemRecord, Notification, NotificationId, QueryId, Status, Tag, TraceEvent, TraceKind,
     },
 };
 
@@ -230,7 +230,7 @@ fn stores_behave_the_same() {
     type Change = Box<dyn Fn(&mut dyn Store) -> std::io::Result<()>>;
     let (a, b) = (item("/a", &["2", "1"]), item("/b", &[]));
     // Whether each one should succeed.
-    let changes: [(bool, Change); 44] = [
+    let changes: [(bool, Change); 47] = [
         (
             true,
             Box::new(|store| store.add_tag(&tag("2"), &Action::example()).map(drop)),
@@ -340,6 +340,21 @@ fn stores_behave_the_same() {
         (true, Box::new(|store| store.set_quit_on_close(false))),
         (
             true,
+            Box::new(|store| store.set_formats(Formats::default().with(Format::Pdf, true))),
+        ),
+        (
+            true,
+            Box::new(|store| store.set_formats(Formats::default())),
+        ),
+        (
+            true,
+            Box::new(|store| {
+                let formats = Formats::default().with(Format::Xlsx, true);
+                store.set_formats(formats.with(Format::Docx, true))
+            }),
+        ),
+        (
+            true,
             Box::new(move |store| store.add_query("first", sent, &[]).map(drop)),
         ),
         (
@@ -429,6 +444,8 @@ fn stores_behave_the_same() {
         assert_eq!(sizes.0.unwrap(), sizes.1.unwrap(), "change {index}");
         let quits = (mock.quit_on_close(), sqlite.quit_on_close());
         assert_eq!(quits.0.unwrap(), quits.1.unwrap(), "change {index}");
+        let formats = (mock.formats(), sqlite.formats());
+        assert_eq!(formats.0.unwrap(), formats.1.unwrap(), "change {index}");
         for before in [None, Some(QueryId(2)), Some(QueryId(1))] {
             for limit in [1, 10] {
                 let queries = (mock.queries(before, limit), sqlite.queries(before, limit));

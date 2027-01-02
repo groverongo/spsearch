@@ -11,9 +11,9 @@ use serde::Deserialize;
 use crate::{
     application::ports::{ChunksJob, Embedder, SavedChunk, Store},
     domain::{
-        Action, ActionId, Color, Document, DocumentMatch, FailureReason, ItemRecord, Notification,
-        NotificationId, NotificationKind, QueryId, SavedAction, SavedNotification, SavedQuery,
-        Status, Tag, TraceEvent,
+        Action, ActionId, Color, Document, DocumentMatch, FailureReason, Formats, ItemRecord,
+        Notification, NotificationId, NotificationKind, QueryId, SavedAction, SavedNotification,
+        SavedQuery, Status, Tag, TraceEvent,
     },
 };
 
@@ -37,6 +37,7 @@ pub struct MockStore {
     queries: Vec<(SavedQuery, Vec<DocumentMatch>)>,
     query_batch_size: Option<usize>,
     quit_on_close: Option<bool>,
+    formats: Option<Formats>,
     /// Starting with the first one.
     actions: Vec<SavedAction>,
     /// Starting with the first one.
@@ -223,6 +224,7 @@ impl MockStore {
             queries: Vec::new(),
             query_batch_size: None,
             quit_on_close: None,
+            formats: None,
             actions: Vec::new(),
             notifications: mock_notifications(),
             trace_events: Vec::new(),
@@ -242,6 +244,7 @@ impl MockStore {
             queries: Vec::new(),
             query_batch_size: None,
             quit_on_close: None,
+            formats: None,
             actions: Vec::new(),
             notifications: Vec::new(),
             trace_events: Vec::new(),
@@ -418,6 +421,15 @@ impl Store for MockStore {
 
     fn set_quit_on_close(&mut self, quit: bool) -> io::Result<()> {
         self.quit_on_close = Some(quit);
+        Ok(())
+    }
+
+    fn formats(&mut self) -> io::Result<Option<Formats>> {
+        Ok(self.formats)
+    }
+
+    fn set_formats(&mut self, formats: Formats) -> io::Result<()> {
+        self.formats = Some(formats);
         Ok(())
     }
 
