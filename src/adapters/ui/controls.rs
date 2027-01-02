@@ -42,6 +42,9 @@ const LOCKED_OPACITY: f32 = 0.5;
 const BACKDROP_PRIORITY: usize = 1;
 const POPOVER_PRIORITY: usize = 2;
 
+const UNCHECKED_ICON: &[u8] = include_bytes!("../../../assets/icons/square.svg");
+const CHECKED_ICON: &[u8] = include_bytes!("../../../assets/icons/square-check.svg");
+
 pub type ClickListener = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// An SVG drawn in a single color.
@@ -126,6 +129,33 @@ pub fn toggle_button(
     } else {
         Toggled::False
     })
+}
+
+/// A box followed by `label`, which is ticked while `checked`. Clicking it
+/// should change that.
+pub fn checkbox(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    checked: bool,
+) -> Stateful<Div> {
+    let label = label.into();
+    let icon = if checked {
+        Icon::new(CHECKED_ICON, theme::ACCENT)
+    } else {
+        Icon::new(UNCHECKED_ICON, theme::MUTED_TEXT)
+    };
+    button(id, label.clone(), theme::HOVERED)
+        .role(Role::CheckBox)
+        .aria_toggled(if checked {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .gap_2()
+        .px_2()
+        .py_1()
+        .child(icon)
+        .child(label)
 }
 
 /// A labelled button that does something once per click.
