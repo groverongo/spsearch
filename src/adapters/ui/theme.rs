@@ -18,6 +18,9 @@ pub const ERROR: u32 = 0xf38ba8;
 /// Active filters and the ends of a date range.
 pub const ACCENT: u32 = 0xd7b377;
 pub const ACCENT_TEXT: u32 = 0x1b2230;
+/// Counts next to an entry of the sidebar, such as of notifications.
+pub const BADGE: u32 = ACCENT;
+pub const BADGE_TEXT: u32 = ACCENT_TEXT;
 
 /// Colors to choose from when creating a tag.
 pub const TAG_COLORS: [u32; 10] = [

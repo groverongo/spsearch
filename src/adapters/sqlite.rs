@@ -516,6 +516,14 @@ impl Store for SqliteStore {
         block_on(removed).map(drop).map_err(io_error)
     }
 
+    fn count_notifications(&mut self) -> io::Result<usize> {
+        let count: (i64,) = block_on(
+            query_as("SELECT COUNT(*) FROM notifications").fetch_one(&mut self.connection),
+        )
+        .map_err(io_error)?;
+        usize::try_from(count.0).map_err(io::Error::other)
+    }
+
     fn add_trace_events(&mut self, events: &[TraceEvent]) -> io::Result<()> {
         block_on(insert_trace_events(&mut self.connection, events)).map_err(io_error)
     }

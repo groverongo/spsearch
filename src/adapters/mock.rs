@@ -11,13 +11,15 @@ use serde::Deserialize;
 use crate::{
     application::ports::{ChunksJob, Embedder, SavedChunk, Store},
     domain::{
-        Action, ActionId, Color, Document, DocumentMatch, ItemRecord, Notification, NotificationId,
-        QueryId, SavedAction, SavedNotification, SavedQuery, Status, Tag, TraceEvent,
+        Action, ActionId, Color, Document, DocumentMatch, FailureReason, ItemRecord, Notification,
+        NotificationId, NotificationKind, QueryId, SavedAction, SavedNotification, SavedQuery,
+        Status, Tag, TraceEvent,
     },
 };
 
 const ITEMS: &[u8] = include_bytes!("../../mock/items.json");
 const TAGS: &[u8] = include_bytes!("../../mock/tags.json");
+const NOTIFICATIONS: &[u8] = include_bytes!("../../mock/notifications.json");
 /// Relative paths of mock items start here, so that their files can be found.
 const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/mock");
 
@@ -111,6 +113,71 @@ struct MockTag {
     color: String,
 }
 
+/// A notification in `mock/notifications.json`, which the Inbox starts with.
+#[derive(Deserialize)]
+struct MockNotification {
+    kind: MockNotificationKind,
+    /// Only for `processing_failed`.
+    #[serde(default)]
+    reason: Option<MockFailureReason>,
+    message: String,
+    created_at: Timestamp,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MockNotificationKind {
+    Processed,
+    ProcessingFailed,
+    Searched,
+    SearchFailed,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "FailureReason", rename_all = "snake_case")]
+enum MockFailureReasonDef {
+    Scan,
+    UnreadableDocuments,
+    MissingDirectory,
+    Embedder,
+    Store,
+}
+
+#[derive(Deserialize)]
+struct MockFailureReason(#[serde(with = "MockFailureReasonDef")] FailureReason);
+
+impl MockNotification {
+    fn kind(&self) -> NotificationKind {
+        match (&self.kind, &self.reason) {
+            (MockNotificationKind::Processed, None) => NotificationKind::Processed,
+            (MockNotificationKind::ProcessingFailed, Some(reason)) => {
+                NotificationKind::ProcessingFailed(reason.0)
+            }
+            (MockNotificationKind::Searched, None) => NotificationKind::Searched,
+            (MockNotificationKind::SearchFailed, None) => NotificationKind::SearchFailed,
+            _ => panic!("mock notifications have a reason only if processing failed"),
+        }
+    }
+}
+
+/// The notifications the Inbox starts with, numbered from 1.
+fn mock_notifications() -> Vec<SavedNotification> {
+    let mock: Vec<MockNotification> =
+        serde_json::from_slice(NOTIFICATIONS).expect("mock notifications should be valid");
+    let numbered = (1..).zip(mock);
+    numbered
+        .map(|(id, mock)| SavedNotification {
+            id: NotificationId(id),
+            notification: Notification {
+                kind: mock.kind(),
+                message: mock.message,
+                action: None,
+                created_at: mock.created_at,
+            },
+        })
+        .collect()
+}
+
 impl MockStore {
     pub fn new() -> Self {
         let mock_items: Vec<MockItem> =
@@ -157,7 +224,7 @@ impl MockStore {
             query_batch_size: None,
             quit_on_close: None,
             actions: Vec::new(),
-            notifications: Vec::new(),
+            notifications: mock_notifications(),
             trace_events: Vec::new(),
         }
     }
@@ -404,6 +471,10 @@ impl Store for MockStore {
         Ok(())
     }
 
+    fn count_notifications(&mut self) -> io::Result<usize> {
+        Ok(self.notifications.len())
+    }
+
     fn add_trace_events(&mut self, events: &[TraceEvent]) -> io::Result<()> {
         // SQLite has a foreign key for this, and adds none if one fails.
         let known = |event: &TraceEvent| self.actions.iter().any(|saved| saved.id == event.action);
@@ -453,6 +524,24 @@ mod tests {
         for tag in items.iter().flat_map(|item| &item.tags) {
             assert!(tags.iter().any(|known| known.name == *tag), "{tag}");
         }
+    }
+
+    #[test]
+    fn the_inbox_starts_with_the_mock_notifications_newest_first() {
+        let mut store = MockStore::new();
+        let saved = store.notifications(None, 10).unwrap();
+        let kinds: Vec<_> = saved.iter().map(|saved| saved.notification.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                NotificationKind::Searched,
+                NotificationKind::ProcessingFailed(FailureReason::Embedder),
+                NotificationKind::Processed,
+            ]
+        );
+        assert_eq!(store.count_notifications().unwrap(), saved.len());
+        let next = store.add_notification(&Notification::example()).unwrap();
+        assert_eq!(next, NotificationId(saved.len() as i64 + 1));
     }
 
     #[test]

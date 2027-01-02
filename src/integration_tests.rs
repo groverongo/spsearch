@@ -451,6 +451,8 @@ fn stores_behave_the_same() {
                 assert_eq!(mock, sqlite, "change {index}");
             }
         }
+        let counts = (mock.count_notifications(), sqlite.count_notifications());
+        assert_eq!(counts.0.unwrap(), counts.1.unwrap(), "change {index}");
         for action in [1, 2, 999].map(ActionId) {
             let events = (mock.trace_events(action), sqlite.trace_events(action));
             assert_eq!(events.0.unwrap(), events.1.unwrap(), "change {index}");
